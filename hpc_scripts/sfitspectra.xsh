@@ -363,20 +363,8 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
-    "--subtract-captured-native-narrow-lines",
-    action=argparse.BooleanOptionalAction,
-    default=None,
-    help="Passed through to the joint backend (absent: not passed).",
-)
-parser.add_argument(
     "--narrow-line-extrapolation",
     choices=("template", "optical_only", "none"),
-    default=None,
-    help="Passed through to the joint backend (absent: not passed).",
-)
-parser.add_argument(
-    "--consistent-line-coverage",
-    action=argparse.BooleanOptionalAction,
     default=None,
     help="Passed through to the joint backend (absent: not passed).",
 )
@@ -420,11 +408,7 @@ fresh_run_options = (
     "--map-starts",
     "--line-extrapolation-anchor",
     "--line-extrapolation-ew-scope",
-    "--consistent-line-coverage",
-    "--no-consistent-line-coverage",
     "--narrow-line-extrapolation",
-    "--subtract-captured-native-narrow-lines",
-    "--no-subtract-captured-native-narrow-lines",
     "--resume",
     "--resume-only",
 )
@@ -462,9 +446,7 @@ map_starts_env = "" if cli_args.map_starts is None else str(cli_args.map_starts)
 joint_prediction_options = {
     "--line-extrapolation-anchor": cli_args.line_extrapolation_anchor,
     "--line-extrapolation-ew-scope": cli_args.line_extrapolation_ew_scope,
-    "--consistent-line-coverage": cli_args.consistent_line_coverage,
     "--narrow-line-extrapolation": cli_args.narrow_line_extrapolation,
-    "--subtract-captured-native-narrow-lines": cli_args.subtract_captured_native_narrow_lines,
 }
 joint_prediction_args = []
 for option, value in joint_prediction_options.items():
