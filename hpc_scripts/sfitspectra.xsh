@@ -352,6 +352,17 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
+    "--line-extrapolation-anchor",
+    choices=("fitted_lines", "continuum_ew"),
+    default="fitted_lines",
+    help=(
+        "Anchor for broad lines outside the fitted spectrum, passed to "
+        "fit_spectra_jaxsedfit_joint.py. 'continuum_ew' ties them to the fitted "
+        "disc continuum through QSOGEN equivalent widths; with --resume it "
+        "re-predicts the saved draws without resampling."
+    ),
+)
+parser.add_argument(
     "--resume",
     metavar="OLD_RUN_NAME",
     default="",
@@ -383,6 +394,7 @@ fresh_run_options = (
     "--fit-script",
     "--fit-bal",
     "--map-starts",
+    "--line-extrapolation-anchor",
     "--resume",
     "--resume-only",
 )
@@ -417,6 +429,13 @@ if cli_args.map_starts is not None:
     if cli_args.map_starts < 1:
         parser.error("--map-starts must be at least 1")
 map_starts_env = "" if cli_args.map_starts is None else str(cli_args.map_starts)
+if (
+    cli_args.line_extrapolation_anchor != "fitted_lines"
+    and fit_script != "fit_spectra_jaxsedfit_joint.py"
+):
+    parser.error(
+        "--line-extrapolation-anchor is supported only with fit_spectra_jaxsedfit_joint.py"
+    )
 if resume_run_name and fit_script != "fit_spectra_jaxsedfit_joint.py":
     parser.error("--resume is supported only with fit_spectra_jaxsedfit_joint.py")
 if resume_run_name:
@@ -663,6 +682,7 @@ export FIT_SCRIPT="{fit_script}"
 export FIT_MODULE="{fit_module}"
 export FIT_BAL="{int(cli_args.fit_bal)}"
 export MAP_STARTS="{map_starts_env}"
+export LINE_EXTRAPOLATION_ANCHOR="{cli_args.line_extrapolation_anchor}"
 export RESUME_ONLY="{int(cli_args.resume_only)}"
 export SED_PHOTOMETRY_PATH="{sed_photometry_path}"
 export OUTPUT_DIR="{output_dir}"
@@ -697,6 +717,7 @@ echo "PREFIX=$PREFIX"
 echo "FIT_SCRIPT=$FIT_SCRIPT"
 echo "FIT_MODULE=$FIT_MODULE"
 echo "FIT_BAL=$FIT_BAL"
+echo "LINE_EXTRAPOLATION_ANCHOR=$LINE_EXTRAPOLATION_ANCHOR"
 echo "SED_PHOTOMETRY_PATH=$SED_PHOTOMETRY_PATH"
 echo "OBJECT_IDS_FILE=$OBJECT_IDS_FILE"
 echo "OUTPUT_DIR=$OUTPUT_DIR"
@@ -715,6 +736,7 @@ fit_script = os.environ["FIT_SCRIPT"]
 fit_module = os.environ["FIT_MODULE"]
 fit_bal = os.environ["FIT_BAL"] == "1"
 map_starts = os.environ.get("MAP_STARTS", "")
+line_extrapolation_anchor = os.environ["LINE_EXTRAPOLATION_ANCHOR"]
 resume_only = os.environ["RESUME_ONLY"] == "1"
 sed_photometry_path = os.environ["SED_PHOTOMETRY_PATH"]
 output_dir = os.environ["OUTPUT_DIR"]
@@ -782,6 +804,7 @@ elif fit_script == "fit_spectra_jaxsedfit_joint.py":
         cmd.append("--fit-bal")
     if map_starts:
         cmd.extend(["--map-starts", map_starts])
+    cmd.extend(["--line-extrapolation-anchor", line_extrapolation_anchor])
     if resume_dir:
         cmd.extend([
             "--resume", resume_dir,
