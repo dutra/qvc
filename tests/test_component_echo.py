@@ -1,0 +1,252 @@
+"""Spectrally weighted line, Fe II and Balmer-continuum echoes."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from numpyro.infer.util import log_density
+from scipy.linalg import expm
+
+from qvc.light_curve import fit_light_curves as fit
+from qvc.light_curve import multiband_fit_utils as utils
+from qvc.light_curve.multiband_model_shared_latent_blr import (
+    SharedLatentDiskBLRQS,
+    shared_echo_kernel_kwargs,
+)
+
+jax.config.update("jax_enable_x64", True)
+
+BASE = dict(
+    tau_fast=jnp.array([15.0]),
+    tau_slow=jnp.array([180.0]),
+    lag_disk=jnp.array([2.0, 4.0]),
+    lag_blr=jnp.array([30.0, 70.0]),
+    amp_cont=jnp.array([0.10, 0.08]),
+    amp_blr=jnp.array([0.03, 0.02]),
+    disk_order=4,
+    blr_order=3,
+)
+ECHOES = dict(
+    lag_feii=jnp.array([80.0]),
+    lag_bc=jnp.array([15.0]),
+    amp_feii=jnp.array([0.004, 0.012]),
+    amp_bc=jnp.array([0.02, 0.0]),
+)
+FRACTIONS = {
+    "f_cont_psf_g": 0.6, "f_line_psf_g": 0.15, "f_feii_psf_g": 0.05, "f_bc_psf_g": 0.12,
+    "f_AGN_psf_g": 0.95,
+    "f_cont_psf_i": 0.5, "f_line_psf_i": 0.10, "f_feii_psf_i": 0.08, "f_bc_psf_i": 0.0,
+    "f_AGN_psf_i": 0.80,
+}
+
+
+def _pairs():
+    times = [0.0, 3.0, 10.0, 40.0, 95.0]
+    return [((t1, b1), (t2, b2)) for t1 in times for t2 in times for b1 in (0, 1) for b2 in (0, 1)]
+
+
+def test_zero_amplitude_echoes_leave_covariance_unchanged():
+    plain = SharedLatentDiskBLRQS(**BASE)
+    silent = SharedLatentDiskBLRQS(
+        **BASE, **{**ECHOES, "amp_feii": jnp.zeros(2), "amp_bc": jnp.zeros(2)}
+    )
+    for X1, X2 in _pairs():
+        np.testing.assert_allclose(
+            float(silent.evaluate(X1, X2)), float(plain.evaluate(X1, X2)), rtol=1e-10, atol=1e-14
+        )
+    np.testing.assert_allclose(silent.stationary_rms(), plain.stationary_rms(), rtol=1e-10)
+
+
+def test_echo_kernel_adds_two_shared_chains_and_solves_lyapunov():
+    kernel = SharedLatentDiskBLRQS(**BASE, **ECHOES)
+    expected = 2 + 2 * BASE["disk_order"] + 2 * BASE["blr_order"] + 2 * BASE["blr_order"]
+    A = np.asarray(kernel.design_matrix())
+    assert A.shape == (expected, expected)
+    P = np.asarray(kernel.stationary_covariance())
+    base = kernel._base()
+    A0, P0 = np.asarray(base.design_matrix()), np.asarray(base.stationary_covariance())
+    Q = np.zeros_like(P)
+    Q[:2, :2] = -(A0 @ P0 + P0 @ A0.T)
+    np.testing.assert_allclose(A @ P + P @ A.T + Q, 0.0, atol=2e-8)
+    analytic = np.asarray(kernel.transition_matrix((1.0, 0), (8.5, 1)))
+    np.testing.assert_allclose(analytic, expm(A * 7.5), rtol=2e-6, atol=2e-7)
+
+
+def test_echo_loadings_are_stationary_rms_normalized():
+    kernel = SharedLatentDiskBLRQS(**BASE, **ECHOES)
+    P = np.asarray(kernel.stationary_covariance())
+    slices, _ = kernel._chain_slices()
+    for band in range(2):
+        h = np.asarray(kernel.observation_model((0.0, band)))
+        for offset, amp in enumerate((ECHOES["amp_feii"], ECHOES["amp_bc"])):
+            endpoint = slices[4 + offset].stop - 1
+            rms = h[endpoint] * np.sqrt(P[endpoint, endpoint])
+            np.testing.assert_allclose(rms, np.asarray(amp)[band], rtol=2e-6, atol=1e-14)
+
+
+def test_echo_only_band_has_the_echo_rms():
+    tiny = dict(BASE, amp_cont=jnp.full(2, 1e-9), amp_blr=jnp.full(2, 1e-9))
+    kernel = SharedLatentDiskBLRQS(**tiny, **ECHOES)
+    # Band 1 has no Balmer continuum, so its RMS is the Fe II echo alone.
+    np.testing.assert_allclose(
+        kernel.stationary_rms()[1], float(ECHOES["amp_feii"][1]), rtol=1e-6
+    )
+
+
+def test_quasiseparable_covariance_matches_pairwise_kernel():
+    kernel = SharedLatentDiskBLRQS(**BASE, **ECHOES)
+    t = jnp.array([0.0, 2.0, 2.0, 9.0, 30.0, 31.0, 77.0])
+    b = jnp.array([0, 0, 1, 1, 0, 1, 0])
+    dense = np.asarray(kernel.to_symm_qsm((t, b)).to_dense())
+    pairwise = np.array(
+        [[float(kernel.evaluate((ti, bi), (tj, bj))) for tj, bj in zip(t, b)] for ti, bi in zip(t, b)]
+    )
+    np.testing.assert_allclose(dense, pairwise, rtol=1e-8, atol=1e-14)
+
+
+def test_fe_ii_echo_peaks_near_its_lag():
+    tiny = dict(BASE, amp_cont=jnp.array([0.1, 1e-9]), amp_blr=jnp.full(2, 1e-9))
+    echoes = dict(ECHOES, amp_bc=jnp.zeros(2))
+    kernel = SharedLatentDiskBLRQS(**tiny, **echoes)
+    lags = np.linspace(0.0, 200.0, 201)
+    cross = [float(kernel.evaluate((0.0, 0), (lag, 1))) for lag in lags]
+    peak = lags[int(np.argmax(cross))]
+    # An order-3 Erlang chain with mean lag 80 peaks before 80 and well after 0.
+    assert 30.0 < peak < 80.0
+
+
+@pytest.mark.parametrize("normalization,denominators", [
+    ("total", {"g": 1.0, "i": 1.0}),
+    ("agn", {"g": 0.95, "i": 0.80}),
+    ("continuum", {"g": 0.6, "i": 0.5}),
+])
+def test_component_echo_weights_divide_by_the_light_curve_normalization(normalization, denominators):
+    weights = fit.component_echo_weights(FRACTIONS, ("g", "i"), normalization=normalization)
+    for name in fit.COMPONENT_ECHO_NAMES:
+        expected = [FRACTIONS[f"f_{name}_psf_{band}"] / denominators[band] for band in ("g", "i")]
+        np.testing.assert_allclose(weights[name], expected)
+
+
+def test_component_echo_weights_reject_missing_fractions():
+    source = {k: v for k, v in FRACTIONS.items() if k != "f_feii_psf_i"}
+    with pytest.raises(ValueError, match="f_feii_psf_i"):
+        fit.component_echo_weights(source, ("g", "i"), normalization="continuum")
+    with pytest.raises(ValueError, match="normalization"):
+        fit.component_echo_weights(FRACTIONS, ("g", "i"), normalization="host")
+
+
+def _object():
+    X = (jnp.array([0., 1., 3., 5., 8., 13., 21., 34.]), jnp.array([0, 1, 0, 1, 0, 1, 0, 1]))
+    y = jnp.array([.01, -.02, .03, .02, -.01, .01, .02, -.01])
+    bands = ("g", "i")
+    obj = dict(
+        object_id="echo-test",
+        X=X,
+        y=y,
+        yerr=jnp.full(len(y), .03),
+        survey_idx=np.zeros(len(y), dtype=int),
+        z=1.0,
+        bands=bands,
+        clean_bands=bands,
+        mags_means=np.array([20.0, 20.0]),
+        log_jitter_active_mask=np.ones((2, 3), bool),
+        survey_offset_active_mask=np.zeros((2, 3), bool),
+        survey_names=("sdss", "ps1", "ztf"),
+        **FRACTIONS,
+    )
+    lam = jnp.array([utils.lambda_pivot[b] / 2 for b in bands])
+    return obj, lam
+
+
+def _build(normalization="continuum", **kwargs):
+    obj, lam = _object()
+    model = fit.build_single_object_model_mag_flux_linearized(
+        obj, lam, None, shared_latent=True, disk_order=1, erlang_order=1,
+        disable_linear_trend=True, component_echo_normalization=normalization, **kwargs,
+    )
+    return model, obj, lam
+
+
+def test_component_echo_model_builds_amplitudes_from_spectral_weights():
+    model, obj, _lam = _build()
+    sites = fit.trace(fit.seed(model, jax.random.PRNGKey(3))).get_trace()
+    value = lambda name: np.asarray(sites[name]["value"])  # noqa: E731
+    weights = fit.component_echo_weights(obj, obj["bands"], normalization="continuum")
+
+    for name in ("log_resp_line", "log_resp_feii", "log_resp_bc", "delta_log_amp_line",
+                 "log_lag_ratio_feii_to_line", "log_lag_ratio_bc_to_line"):
+        assert sites[name]["type"] == "sample"
+    assert "log_amp_ratio_blr_raw" not in sites
+    np.testing.assert_allclose(
+        value("dlog_amp_blr"),
+        np.log(weights["line"]) + value("log_resp_line") + value("delta_log_amp_line"),
+    )
+    sigma = np.exp(value("log_sigma_uv_relflux"))
+    for name, key in (("feii", "feii"), ("bc", "bc_shared")):
+        np.testing.assert_allclose(
+            value(f"amp_{key}_relflux"),
+            sigma * np.exp(value(f"log_resp_{name}")) * weights[name],
+        )
+        np.testing.assert_allclose(
+            value(f"lag_{key}"),
+            np.exp(np.mean(value("log_lag_blr")) + value(f"log_lag_ratio_{name}_to_line")),
+        )
+    logp, _ = log_density(model, (), {}, {k: v["value"] for k, v in sites.items() if v["type"] == "sample"})
+    assert np.isfinite(float(logp))
+
+
+def test_component_echo_changes_the_likelihood_kernel():
+    model, _obj, _lam = _build()
+    sites = fit.trace(fit.seed(model, jax.random.PRNGKey(5))).get_trace()
+    params = {k: v["value"] for k, v in sites.items() if v["type"] == "deterministic"}
+    kwargs = shared_echo_kernel_kwargs(params)
+    assert set(kwargs) == {"lag_feii", "amp_feii", "lag_bc", "amp_bc"}
+
+
+def test_legacy_model_has_no_component_echo_sites():
+    obj, lam = _object()
+    model = fit.build_single_object_model_mag_flux_linearized(
+        obj, lam, None, shared_latent=True, disk_order=1, erlang_order=1, disable_linear_trend=True,
+    )
+    sites = fit.trace(fit.seed(model, jax.random.PRNGKey(3))).get_trace()
+    assert "log_amp_ratio_blr_raw" in sites
+    assert not any(name in sites for name in fit.COMPONENT_ECHO_EXPLICIT_KEYS)
+    params = {k: v["value"] for k, v in sites.items() if v["type"] == "deterministic"}
+    assert shared_echo_kernel_kwargs(params) == {}
+
+
+def test_component_echo_requires_shared_latent_and_median_fractions():
+    obj, lam = _object()
+    with pytest.raises(ValueError, match="shared-latent"):
+        fit.build_single_object_model_mag_flux_linearized(
+            obj, lam, None, shared_latent=False, component_echo_normalization="total")
+    with pytest.raises(ValueError, match="median"):
+        _build(psf_fraction_mode="empirical")
+
+
+def test_prediction_summary_and_kls_carry_the_echoes():
+    model, obj, lam = _build()
+    sites = fit.trace(fit.seed(model, jax.random.PRNGKey(7))).get_trace()
+    raw = {k: np.asarray(v["value"]) for k, v in sites.items()
+           if v["type"] in {"sample", "deterministic"} and not v.get("is_observed", False)}
+    draws = {k: np.stack([v] * 16) for k, v in raw.items()}
+    draws["log_resp_feii"] = np.linspace(-2.5, -1.0, 16)
+    explicit = fit.add_model_prediction_params(
+        draws, lam, model_variant=fit.SHARED_LATENT_BLR_VARIANT, disk_order=1)
+    np.testing.assert_allclose(
+        explicit["amp_feii_relflux"][:, 1],
+        np.exp(explicit["log_sigma_uv_relflux"] + draws["log_resp_feii"]) * raw["echo_weight_feii"][1],
+    )
+    flat = utils.flatten_flat_samples_per_band(explicit, obj["bands"], obj["survey_names"])
+    for band in obj["bands"]:
+        assert f"lag_feii_{band}" in flat and f"amp_bc_shared_relflux_{band}" in flat
+    kls = fit.compute_parameter_kls(
+        flat, bands=obj["bands"], survey_names=obj["survey_names"], t_ref=obj["X"][0],
+        z=obj["z"], lambda_center_rf=float(raw["lambda_center_rf"]),
+        log_jitter_mean=np.full((2, 3), -4.), model_variant=fit.SHARED_LATENT_BLR_VARIANT,
+        disable_linear_trend=True)
+    for key in ("log_resp_line_kl", "log_resp_feii_kl", "log_resp_bc_kl",
+                "log_lag_ratio_feii_to_line_kl", "log_lag_ratio_bc_to_line_kl",
+                "delta_log_amp_line_g_kl"):
+        assert np.isfinite(kls[key]), key
+    assert "dlog_amp_blr_g_kl" not in kls

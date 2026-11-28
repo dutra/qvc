@@ -461,6 +461,39 @@ def attach_spectra_psf_fractions_to_objects(
     return attached
 
 
+def attach_spectra_rows_to_objects(
+    objs,
+    *,
+    spectra_fit_h5s,
+    fraction: str = "continuum",
+):
+    """Attach each object's scalar spectral columns without changing photometry.
+
+    ``fraction`` only selects which per-band fraction columns must exist. The
+    default requires the per-component fractions written by the joint
+    spectral fit (``f_cont_psf_<band>`` and its siblings).
+    """
+
+    spectra_rows = load_spectra_psf_fractions(spectra_fit_h5s, fraction=fraction)
+    attached = []
+    missing = []
+    for obj in objs:
+        object_id = normalize_object_id(obj.get("object_id"))
+        spectra_row = spectra_rows.get(object_id)
+        if spectra_row is None:
+            missing.append(object_id)
+            continue
+        merged = dict(obj)
+        merged.update(spectra_row)
+        attached.append(merged)
+    if missing:
+        preview = ", ".join(missing[:10])
+        raise ValueError(
+            f"No spectral fit rows for {len(missing)} light-curve object(s): {preview}"
+        )
+    return attached
+
+
 def print_constant_flux_correction_summary(summary):
     """Print a concise correction summary."""
 

@@ -1077,9 +1077,22 @@ def process_samples(
         amp_blr_draws = np.column_stack(
             [np.asarray(flat_samples[f"amp_blr_relflux_{band}"]) for band in bands]
         )
+        # Component-echo fits add shared Fe II and Balmer-continuum echoes.
+        echo_draws = {}
+        for name, lag_stem, amp_stem in (
+            ("feii", "lag_feii", "amp_feii_relflux"),
+            ("bc", "lag_bc_shared", "amp_bc_shared_relflux"),
+        ):
+            lag_key = f"{lag_stem}_{bands[0]}"
+            amp_keys = [f"{amp_stem}_{band}" for band in bands]
+            if lag_key in flat_samples and all(key in flat_samples for key in amp_keys):
+                echo_draws[f"lag_{name}"] = jnp.asarray(flat_samples[lag_key])[:, None]
+                echo_draws[f"amp_{name}"] = jnp.asarray(
+                    np.column_stack([np.asarray(flat_samples[key]) for key in amp_keys])
+                )
 
         def band_moments_one(
-            tau_fast, tau_slow, lag_disk, lag_blr, amp_cont, amp_blr
+            tau_fast, tau_slow, lag_disk, lag_blr, amp_cont, amp_blr, echoes
         ):
             kernel = SharedLatentDiskBLRQS(
                 tau_fast=jnp.atleast_1d(tau_fast),
@@ -1088,6 +1101,7 @@ def process_samples(
                 lag_blr=lag_blr,
                 amp_cont=amp_cont,
                 amp_blr=amp_blr,
+                **echoes,
                 disk_order=int(disk_order),
                 blr_order=int(erlang_order),
             )
@@ -1106,6 +1120,7 @@ def process_samples(
                 jnp.asarray(lag_blr_draws),
                 jnp.asarray(amp_cont_draws),
                 jnp.asarray(amp_blr_draws),
+                echo_draws,
             )
         )
         log_tau_band = np.log10(effective_tau_obs) - np.log10(1.0 + data["z"])
