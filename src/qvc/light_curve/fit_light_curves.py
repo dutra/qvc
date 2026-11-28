@@ -120,6 +120,7 @@ from qvc.light_curve.psf_constant_flux_correction import (
     PSF_FRACTION_PREFIXES,
     apply_constant_flux_correction_to_objects,
     attach_spectra_psf_fractions_to_objects,
+    attach_spectra_rows_to_objects,
     print_constant_flux_correction_summary,
 )
 from qvc.light_curve.variability_metrics import compute_variability_metrics_for_cleaned_lc
@@ -3210,6 +3211,107 @@ def log_lag_ratio_bc_to_blr_prior():
     )
 
 
+COMPONENT_ECHO_NAMES = ("line", "feii", "bc")
+COMPONENT_ECHO_NORMALIZATIONS = ("total", "agn", "continuum")
+# Per-band natural-log scatter of the line echo around the spectral prediction.
+# It absorbs errors in the spectral fractions and the different epoch and
+# aperture of the spectrum.
+COMPONENT_LINE_BAND_SCATTER = 0.3
+COMPONENT_ECHO_MIN_WEIGHT = 1e-6
+# Responsivity priors (median, natural-log width). The medians follow the
+# band-amplitude dilution fit (scripts/plot_band_amplitude_dilution.py).
+COMPONENT_RESPONSIVITY_PRIORS = {
+    "line": (0.5, 0.5),
+    "feii": (0.2, 0.7),
+    "bc": (0.6, 0.5),
+}
+LOG_RESPONSIVITY_LOW = np.log(1e-3)
+LOG_RESPONSIVITY_HIGH = np.log(2.0)
+# Fe II reverberates on a lag similar to or longer than H-beta (Barth et al.
+# 2013; Hu et al. 2015). The Balmer (diffuse) continuum comes from denser gas
+# at smaller radii (Korista & Goad 2001, 2019). Its ratio prior reaches the
+# line lag, wider than the legacy 0.1-0.3 cap.
+LOG_LAG_RATIO_FEII_TO_LINE_BOUNDS = (np.log(1.0), np.log(2.0))
+LOG_LAG_RATIO_BC_TO_LINE_BOUNDS = (np.log(0.1), np.log(1.0))
+
+
+def log_responsivity_prior(component):
+    median, width = COMPONENT_RESPONSIVITY_PRIORS[component]
+    return dist.TruncatedNormal(
+        loc=np.log(median),
+        scale=width,
+        low=LOG_RESPONSIVITY_LOW,
+        high=LOG_RESPONSIVITY_HIGH,
+    )
+
+
+def log_lag_ratio_feii_to_line_prior():
+    low, high = LOG_LAG_RATIO_FEII_TO_LINE_BOUNDS
+    return dist.TruncatedNormal(loc=np.log(1.4), scale=0.25, low=low, high=high)
+
+
+def log_lag_ratio_bc_to_line_prior():
+    low, high = LOG_LAG_RATIO_BC_TO_LINE_BOUNDS
+    return dist.TruncatedNormal(loc=np.log(0.4), scale=0.5, low=low, high=high)
+
+
+def component_echo_weights(source, bands, *, normalization="total"):
+    """Return each echo component's band flux relative to the light-curve mean.
+
+    ``source`` holds the spectral PSF fractions ``f_<component>_psf_<band>``
+    (fractions of the total PSF flux) from the joint spectral fit. The light
+    curve is normalized by its own mean flux, which is the total flux, the
+    variable-AGN flux (``--psf-fraction agn`` subtraction) or the continuum
+    flux (``--psf-fraction continuum`` subtraction). The weight of component c
+    in band b is ``f_c,b / f_norm,b``.
+    """
+
+    if normalization not in COMPONENT_ECHO_NORMALIZATIONS:
+        raise ValueError(
+            f"normalization must be one of {COMPONENT_ECHO_NORMALIZATIONS}, got {normalization!r}."
+        )
+    denominator_prefix = {"total": None, "agn": "f_AGN_psf_", "continuum": "f_cont_psf_"}[
+        normalization
+    ]
+    weights = {name: np.zeros(len(bands), dtype=float) for name in COMPONENT_ECHO_NAMES}
+    missing = []
+    for index, band in enumerate(bands):
+        denominator = 1.0
+        if denominator_prefix is not None:
+            denominator = float(source.get(f"{denominator_prefix}{band}", np.nan))
+            if not (np.isfinite(denominator) and denominator > 0.0):
+                missing.append(f"{denominator_prefix}{band}")
+                continue
+        for name in COMPONENT_ECHO_NAMES:
+            key = f"f_{name}_psf_{band}"
+            value = float(source.get(key, np.nan))
+            if not np.isfinite(value):
+                missing.append(key)
+                continue
+            weights[name][index] = max(value, 0.0) / denominator
+    if missing:
+        raise ValueError(
+            "Component echoes need finite spectral PSF fractions; missing or invalid: "
+            + ", ".join(missing)
+        )
+    return weights
+
+
+def sample_shared_echo_params():
+    """Sample the Fe II and Balmer-continuum responsivities and lag ratios."""
+
+    return {
+        "log_resp_feii": numpyro.sample("log_resp_feii", log_responsivity_prior("feii")),
+        "log_resp_bc": numpyro.sample("log_resp_bc", log_responsivity_prior("bc")),
+        "log_lag_ratio_feii_to_line": numpyro.sample(
+            "log_lag_ratio_feii_to_line", log_lag_ratio_feii_to_line_prior()
+        ),
+        "log_lag_ratio_bc_to_line": numpyro.sample(
+            "log_lag_ratio_bc_to_line", log_lag_ratio_bc_to_line_prior()
+        ),
+    }
+
+
 def sample_linear_trend_with_band_offsets(
     *,
     B,
@@ -3319,8 +3421,24 @@ def sample_flux_line_latent_params(
     disable_lag_blr=False,
     disable_lag_bc=False,
     n_blr_terms=1,
+    line_echo_weights=None,
 ):
-    """Sample flux-line parameters with independent per-band BLR lags."""
+    """Sample flux-line parameters with independent per-band BLR lags.
+
+    With ``line_echo_weights`` (the broad-line flux in each band relative to
+    the light-curve mean), the line echo amplitude in band b is
+    ``weight_b * responsivity * exp(delta_b)`` times the UV continuum RMS.
+    One responsivity is shared by all bands, and ``delta_b`` is a small
+    per-band correction. Lags stay independent per band.
+    """
+
+    if line_echo_weights is not None and (disable_lag_blr or n_blr_terms != 1):
+        raise ValueError("Line echo weights require one enabled BLR term per band.")
+    if line_echo_weights is not None:
+        log_resp_line = numpyro.sample("log_resp_line", log_responsivity_prior("line"))
+        log_line_weight = jnp.log(
+            jnp.maximum(jnp.asarray(line_echo_weights, dtype=float), COMPONENT_ECHO_MIN_WEIGHT)
+        )
 
     if disable_lag_blr or disable_lag_bc:
         dlog_amp_bc = None
@@ -3386,10 +3504,18 @@ def sample_flux_line_latent_params(
                 jnp.full(B, -9.0),
             )
         elif n_blr_terms <= 1:
-            log_amp_ratio_blr_raw = numpyro.sample(
-                "log_amp_ratio_blr_raw",
-                blr_amp_ratio_prior(),
-            )
+            if line_echo_weights is not None:
+                delta_log_amp_line = numpyro.sample(
+                    "delta_log_amp_line",
+                    dist.Normal(0.0, COMPONENT_LINE_BAND_SCATTER),
+                )
+                dlog_amp_blr_value = log_line_weight + log_resp_line + delta_log_amp_line
+            else:
+                log_amp_ratio_blr_raw = numpyro.sample(
+                    "log_amp_ratio_blr_raw",
+                    blr_amp_ratio_prior(),
+                )
+                dlog_amp_blr_value = log_amp_ratio_blr_raw - line_ratio_offsets["blr_band"]
             delta_log_lag_blr_raw = numpyro.sample(
                 "delta_log_lag_blr_raw",
                 relative_log_lag_blr_prior(z=z, log_lag0=log_lag0),
@@ -3397,7 +3523,7 @@ def sample_flux_line_latent_params(
             log_lag_blr_raw = delta_log_lag_blr_raw + log_lag0
             dlog_amp_blr = numpyro.deterministic(
                 "dlog_amp_blr",
-                log_amp_ratio_blr_raw - line_ratio_offsets["blr_band"],
+                dlog_amp_blr_value,
             )
             log_lag_blr = numpyro.deterministic(
                 "log_lag_blr",
@@ -3614,6 +3740,24 @@ def compute_parameter_kls(
             lambda x: _dist_log_prob_array(lag_beta_prior(), x),
         )
 
+    for component in COMPONENT_ECHO_NAMES:
+        key = f"log_resp_{component}"
+        if key in flat_samples:
+            prior = log_responsivity_prior(component)
+            kls[f"{key}_kl"] = kl_from_samples(
+                flat_samples[key],
+                lambda x, prior=prior: _dist_log_prob_array(prior, x),
+            )
+    for key, prior_fn in (
+        ("log_lag_ratio_feii_to_line", log_lag_ratio_feii_to_line_prior),
+        ("log_lag_ratio_bc_to_line", log_lag_ratio_bc_to_line_prior),
+    ):
+        if key in flat_samples:
+            prior = prior_fn()
+            kls[f"{key}_kl"] = kl_from_samples(
+                flat_samples[key],
+                lambda x, prior=prior: _dist_log_prob_array(prior, x),
+            )
     if not disable_lag_blr and not disable_lag_bc:
         if "dlog_amp_bc" in flat_samples:
             kls["dlog_amp_bc_kl"] = kl_from_samples(
@@ -3683,6 +3827,17 @@ def compute_parameter_kls(
         amp_keys = [f"dlog_amp_blr_{band}"]
         if n_blr_terms >= 2:
             amp_keys.append(f"dlog_amp_blr2_{band}")
+        delta_line_key = f"delta_log_amp_line_{band}"
+        if delta_line_key in flat_samples:
+            # Component echoes: the band amplitude is the spectral weight times
+            # a shared responsivity, so the per-band free parameter is delta.
+            amp_keys = []
+            kls[f"{delta_line_key}_kl"] = kl_from_samples(
+                flat_samples[delta_line_key],
+                lambda x: _dist_log_prob_array(
+                    dist.Normal(0.0, COMPONENT_LINE_BAND_SCATTER), x
+                ),
+            )
         for amp_key in amp_keys:
             if amp_key in flat_samples:
                 amp_prior = (
@@ -4174,6 +4329,11 @@ def build_explicit_model_params_relflux(
     else:
         amp_bc_relflux = jnp.zeros_like(amp_cont_relflux)
         lag_bc = jnp.zeros_like(lag_blr)
+    component_echo = component_echo_explicit_params(
+        raw_params,
+        log_sigma_uv_relflux_exp=log_sigma_uv_relflux_exp,
+        log_lag_blr=log_lag_blr,
+    )
     log_tau_scale = jnp.log(10.0) * log_single_pl(
         lam_rf,
         lambda_center_rf_exp,
@@ -4225,7 +4385,45 @@ def build_explicit_model_params_relflux(
     if has_bc_lag:
         explicit["dlog_amp_bc"] = dlog_amp_bc
         explicit["log_lag_ratio_bc_to_blr"] = log_lag_ratio_bc_to_blr
+    for key, value in component_echo.items():
+        explicit[key] = value
+        if key.startswith("amp_") and key.endswith("_relflux"):
+            explicit[key[: -len("_relflux")]] = scale * value
     return explicit
+
+
+COMPONENT_ECHO_EXPLICIT_KEYS = (
+    "lag_feii",
+    "lag_bc_shared",
+    "amp_feii_relflux",
+    "amp_bc_shared_relflux",
+    "amp_feii",
+    "amp_bc_shared",
+)
+
+
+def component_echo_explicit_params(raw_params, *, log_sigma_uv_relflux_exp, log_lag_blr):
+    """Return Fe II and Balmer-continuum echo lags and per-band amplitudes.
+
+    Both echoes are referenced to the band-averaged log line lag. Their
+    amplitudes are the spectral weight times the responsivity times the UV
+    continuum RMS. Returns an empty dict for models without component echoes.
+    """
+
+    if "log_resp_feii" not in raw_params:
+        return {}
+    log_lag_line_ref = jnp.mean(jnp.asarray(log_lag_blr), axis=-1)
+    out = {}
+    for name, key in (("feii", "feii"), ("bc", "bc_shared")):
+        weight = jnp.asarray(raw_params[f"echo_weight_{name}"])
+        log_resp = _expand_last(jnp.asarray(raw_params[f"log_resp_{name}"]))
+        log_ratio = jnp.asarray(raw_params[f"log_lag_ratio_{name}_to_line"])
+        out[f"lag_{key}"] = jnp.broadcast_to(
+            _expand_last(jnp.exp(log_lag_line_ref + log_ratio)),
+            jnp.shape(log_lag_blr),
+        )
+        out[f"amp_{key}_relflux"] = jnp.exp(log_sigma_uv_relflux_exp + log_resp) * weight
+    return out
 
 
 
@@ -4372,6 +4570,9 @@ def add_model_prediction_params(
             out["dlog_amp_blr2"] = np.asarray(explicit["dlog_amp_blr2"])
         if "log_lag_blr2" in explicit:
             out["log_lag_blr2"] = np.asarray(explicit["log_lag_blr2"])
+        for key in COMPONENT_ECHO_EXPLICIT_KEYS:
+            if key in explicit:
+                out[key] = np.asarray(explicit[key])
         out["lambda_center_rf"] = np.asarray(explicit["lambda_center_rf"])
         return scale_prediction_samples_by_fraction(out)
 
@@ -4458,10 +4659,27 @@ def build_single_object_model_mag_flux_linearized(
     enable_seeing_dependence=False,
     psf_fraction_mode=None,
     eta_prior_profile=DEFAULT_ETA_PRIOR_PROFILE,
+    component_echo_normalization=None,
 ):
-    """Return the relative-flux quasi-separable model for one object."""
+    """Return the relative-flux quasi-separable model for one object.
+
+    ``component_echo_normalization`` turns on spectrally weighted echoes (see
+    ``component_echo_weights``). The line echo amplitudes follow the
+    spectral line fractions, and Fe II and Balmer-continuum echoes with their
+    own lags are added. It requires the shared-latent model.
+    """
 
     _validate_eta_prior_profile(eta_prior_profile)
+    if component_echo_normalization is not None:
+        if not shared_latent:
+            raise ValueError("Component echoes require the shared-latent BLR model.")
+        if disable_lag_blr:
+            raise ValueError("Component echoes require the BLR echo.")
+        if psf_fraction_mode is not None:
+            raise ValueError(
+                "Component echoes support only median PSF constant-flux subtraction, "
+                "not fraction marginalization."
+            )
     if n_blr_terms != 1:
         raise ValueError(
             "model_variant='mag_flux_linearized' currently supports only n_blr_terms=1."
@@ -4487,6 +4705,14 @@ def build_single_object_model_mag_flux_linearized(
     else:
         log_igm_transmission_band = jnp.zeros(B, dtype=lam_rf.dtype)
     baseline_flux_by_band = reference_flux_from_mean_magnitudes(obj_dict["mags_means"])
+    echo_weights = None
+    if component_echo_normalization is not None:
+        echo_weights = {
+            name: jnp.asarray(value, dtype=lam_rf.dtype)
+            for name, value in component_echo_weights(
+                obj_dict, bands, normalization=component_echo_normalization
+            ).items()
+        }
     fraction_draws = None
     logit_normal_mean = None
     logit_normal_scale_tril = None
@@ -4656,7 +4882,15 @@ def build_single_object_model_mag_flux_linearized(
             disable_lag_blr=disable_lag_blr,
             disable_lag_bc=(True if use_erlang else disable_lag_bc),
             n_blr_terms=n_blr_terms,
+            line_echo_weights=(None if echo_weights is None else echo_weights["line"]),
         )
+        shared_echo_params = {}
+        if echo_weights is not None:
+            shared_echo_params = sample_shared_echo_params()
+            for name in COMPONENT_ECHO_NAMES:
+                shared_echo_params[f"echo_weight_{name}"] = numpyro.deterministic(
+                    f"echo_weight_{name}", echo_weights[name]
+                )
 
         _ = numpyro.deterministic("log_tau_fake", float(obj_dict.get("log_tau_fake", -99.0)))
         _ = numpyro.deterministic("log_sigma_fake", float(obj_dict.get("log_sigma_fake", -99.0)))
@@ -4687,6 +4921,7 @@ def build_single_object_model_mag_flux_linearized(
         if dlog_amp_bc is not None:
             raw_params["dlog_amp_bc"] = dlog_amp_bc
             raw_params["log_lag_ratio_bc_to_blr"] = log_lag_ratio_bc_to_blr
+        raw_params.update(shared_echo_params)
 
         params = build_explicit_model_params_relflux(
             raw_params,
@@ -4694,6 +4929,9 @@ def build_single_object_model_mag_flux_linearized(
             lam_lya_rf=lam_lya_rf,
             shared_latent=shared_latent,
         )
+        for key in COMPONENT_ECHO_EXPLICIT_KEYS:
+            if key in params:
+                numpyro.deterministic(key, params[key])
         if drw_parameterization:
             params["tau_drw_band"] = (
                 params["tau_fast_band"] + params["tau_slow_band"]
@@ -5108,6 +5346,7 @@ def run_iterated_mag_flux_linearized_inference(
     enable_seeing_dependence=False,
     psf_fraction_mode=None,
     eta_prior_profile=DEFAULT_ETA_PRIOR_PROFILE,
+    component_echo_normalization=None,
 ):
     """Iteratively refit the relative-flux QS model using local pseudo-data.
 
@@ -5162,6 +5401,7 @@ def run_iterated_mag_flux_linearized_inference(
         enable_seeing_dependence=enable_seeing_dependence,
         psf_fraction_mode=psf_fraction_mode,
         eta_prior_profile=eta_prior_profile,
+        component_echo_normalization=component_echo_normalization,
     )
 
     for iter_idx in range(int(refinement_iters)):
@@ -5699,6 +5939,18 @@ def main():
             "requires --psf-fraction-mode median."
         ),
     )
+    parser.add_argument(
+        "--component-echo",
+        action="store_true",
+        help=(
+            "Build the BLR echo from the spectral decomposition. Each band's line "
+            "echo is its spectral line fraction times one responsivity (with a "
+            "small per-band correction), and Fe II and Balmer-continuum echoes "
+            "with their own lags are added, weighted by their band fractions. "
+            "Requires --model_variant shared_latent_blr and --spectra_fit_h5 "
+            "with the per-band f_<component>_psf_<band> columns."
+        ),
+    )
     args = parser.parse_args()
     try:
         apply_only_light_curve_plot_policy(args)
@@ -5764,6 +6016,24 @@ def main():
                 objs,
                 spectra_fit_h5s=args.spectra_fit_h5,
             )
+
+    component_echo_normalization = None
+    if args.component_echo:
+        if args.model_variant != SHARED_LATENT_BLR_VARIANT:
+            raise ValueError("--component-echo requires --model_variant shared_latent_blr.")
+        if not args.spectra_fit_h5:
+            raise ValueError("--component-echo requires --spectra_fit_h5.")
+        if args.subtract_psf_constant_flux:
+            if args.psf_fraction_mode != "median":
+                raise ValueError(
+                    "--component-echo with --subtract_psf_constant_flux requires "
+                    "--psf-fraction-mode median."
+                )
+            # The light curve is then normalized by the retained variable flux.
+            component_echo_normalization = args.psf_fraction
+        else:
+            component_echo_normalization = "total"
+            objs = attach_spectra_rows_to_objects(objs, spectra_fit_h5s=args.spectra_fit_h5)
 
     if args.inject_random_fake_etas:
         rng = np.random.default_rng()
@@ -5987,6 +6257,7 @@ def main():
                                 else None
                             ),
                             eta_prior_profile=args.eta_prior_profile,
+                            component_echo_normalization=component_echo_normalization,
                         )
                 elif args.fit_method in ("nuts", "svi+nuts"):
                     if args.fit_method == "svi+nuts":
@@ -6369,6 +6640,11 @@ def main():
             )
             final_result["psf_fraction"] = (
                 args.psf_fraction if args.subtract_psf_constant_flux else "none"
+            )
+            final_result["component_echo"] = (
+                component_echo_normalization
+                if component_echo_normalization is not None
+                else "none"
             )
             used_fraction_prefix = PSF_FRACTION_PREFIXES[args.psf_fraction]
             final_result["psf_agn_fraction_valid_count"] = int(
