@@ -530,6 +530,36 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
+    "--config-variant",
+    metavar="PATH",
+    default=argparse.SUPPRESS,
+    help=(
+        "JSON file of FitConfig changes passed to fit_spectra_jaxsedfit_joint.py "
+        "--config-variant (checked with the fitter's loader before submission). "
+        "The tasks read a read-only copy saved next to the submission script. "
+        "Not allowed with --resume. Absent: not passed."
+    ),
+)
+parser.add_argument(
+    "--allow-missing-reference-chi2",
+    action="store_true",
+    default=argparse.SUPPRESS,
+    help=(
+        "Pass --allow-missing-reference-chi2 to fit_spectra_jaxsedfit_joint.py (fit "
+        "with a jaxsedfit without the reference chi-square; *_chi2_ref columns NaN). "
+        "Absent: not passed."
+    ),
+)
+parser.add_argument(
+    "--xla-memory-saving",
+    action="store_true",
+    default=argparse.SUPPRESS,
+    help=(
+        "Pass --xla-memory-saving to fit_spectra_jaxsedfit_joint.py (memory-saving "
+        "XLA flag; needs nproc 1). Absent: not passed."
+    ),
+)
+parser.add_argument(
     "--cpus-per-task",
     type=positive_int,
     default=cpus_per_task,
@@ -662,6 +692,9 @@ fresh_run_options = (
     "--resume-only",
     "--resume-compare-catalog",
     "--allow-resume-without-submission-record",
+    "--config-variant",
+    "--allow-missing-reference-chi2",
+    "--xla-memory-saving",
 )
 fresh_run_option_was_explicit = any(
     arg == option or arg.startswith(f"{option}=")
@@ -798,6 +831,42 @@ if cli_args.sed_photometry_path is not None:
         parser.error(f"--sed-photometry-path contains whitespace or shell characters: {photometry_file}")
     sed_photometry_path = str(photometry_file)
     sed_photometry_sha256 = file_sha256(photometry_file)
+config_variant_path = None
+config_variant_bytes = None
+config_variant_sha256 = None
+config_variant_frozen_path = None
+if getattr(cli_args, "config_variant", None) is not None:
+    if fit_script != "fit_spectra_jaxsedfit_joint.py":
+        parser.error("--config-variant is supported only with fit_spectra_jaxsedfit_joint.py")
+    if resume_run_name:
+        parser.error("--config-variant cannot be combined with --resume")
+    variant_file = repo_relative_path(cli_args.config_variant)
+    if not variant_file.is_file() or not os.access(variant_file, os.R_OK):
+        parser.error(f"--config-variant not found or not readable: {variant_file}")
+    if variant_file.suffix.lower() != ".json":
+        parser.error("--config-variant must be a .json file")
+    if UNSAFE_JOB_PATH_CHARS.search(str(variant_file)):
+        parser.error(f"--config-variant contains whitespace or shell characters: {variant_file}")
+    _, variant_fitter = import_fitter("--config-variant")
+    if not hasattr(variant_fitter, "load_config_variant"):
+        parser.error("--config-variant needs a fit_spectra_jaxsedfit_joint.py with load_config_variant")
+    try:
+        variant_fitter.load_config_variant(variant_file)
+    except Exception as exc:
+        parser.error(f"--config-variant is rejected by the fitter: {exc}")
+    config_variant_bytes = variant_file.read_bytes()
+    config_variant_path = str(variant_file)
+    config_variant_sha256 = hashlib.sha256(config_variant_bytes).hexdigest()
+for flag, attr in (
+    ("--allow-missing-reference-chi2", "allow_missing_reference_chi2"),
+    ("--xla-memory-saving", "xla_memory_saving"),
+):
+    if getattr(cli_args, attr, False):
+        if fit_script != "fit_spectra_jaxsedfit_joint.py":
+            parser.error(f"{flag} is supported only with fit_spectra_jaxsedfit_joint.py")
+        joint_prediction_args.append(flag)
+if getattr(cli_args, "xla_memory_saving", False) and nproc != 1:
+    parser.error("--xla-memory-saving requires nproc 1 in the settings block")
 if cli_args.require_sed_photometry and fit_script != "fit_spectra_jaxsedfit_joint.py":
     parser.error("--require-sed-photometry is supported only with fit_spectra_jaxsedfit_joint.py")
 if cli_args.require_sed_photometry and cli_args.resume_only:
@@ -842,6 +911,17 @@ if sdss_spectrum_selection_path:
             f"characters: {sdss_spectrum_selection_frozen_path}"
         )
     joint_prediction_args.extend(["--sdss-spectrum-selection-path", sdss_spectrum_selection_frozen_path])
+if config_variant_path:
+    # Tasks and --retry read a frozen read-only copy saved next to the submission script.
+    config_variant_frozen_path = str(
+        REPO_ROOT / "hpc_scripts" / "submit" / "jaxqsofit" / f"{prefix}_config_variant.json"
+    )
+    if UNSAFE_JOB_PATH_CHARS.search(config_variant_frozen_path):
+        parser.error(
+            "the frozen config variant path contains whitespace or shell "
+            f"characters: {config_variant_frozen_path}"
+        )
+    joint_prediction_args.extend(["--config-variant", config_variant_frozen_path])
 
 # Use the generated run identifier for every run-specific folder and file.
 output_dir = f"results/data/jaxqsofit/{prefix}"
@@ -1176,6 +1256,8 @@ existing_run_paths = [
 ]
 if sdss_spectrum_selection_frozen_path:
     existing_run_paths.append(Path(sdss_spectrum_selection_frozen_path))
+if config_variant_frozen_path:
+    existing_run_paths.append(Path(config_variant_frozen_path))
 if unphotometered_ids_file:
     existing_run_paths.append(REPO_ROOT / unphotometered_ids_file)
 already_exist = [str(path) for path in existing_run_paths if path.exists()]
@@ -1204,6 +1286,11 @@ if sdss_spectrum_selection_frozen_path:
     frozen_selection.write_bytes(sdss_spectrum_selection_bytes)
     frozen_selection.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
     print(f"Froze SDSS spectrum selection: {frozen_selection}")
+if config_variant_frozen_path:
+    frozen_variant = Path(config_variant_frozen_path)
+    frozen_variant.write_bytes(config_variant_bytes)
+    frozen_variant.chmod(stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+    print(f"Froze config variant: {frozen_variant} (sha256 {config_variant_sha256})")
 if unphotometered_ids_file:
     with open(unphotometered_ids_file, "w", encoding="utf-8") as f:
         for obj_id in unphotometered_ids:
@@ -1237,6 +1324,15 @@ submission = submission_record(
             "sdss_spectrum_selection_path": sdss_spectrum_selection_path,
             "sdss_spectrum_selection_sha256": sdss_spectrum_selection_sha256,
             "sdss_spectrum_selection_frozen_path": sdss_spectrum_selection_frozen_path,
+            **(
+                {
+                    "config_variant_path": config_variant_path,
+                    "config_variant_sha256": config_variant_sha256,
+                    "config_variant_frozen_path": config_variant_frozen_path,
+                }
+                if config_variant_path
+                else {}
+            ),
         },
         "sed_photometry_check": (
             None

@@ -1897,6 +1897,117 @@ def empty_joint_chi2_summary():
     return out
 
 
+# --config-variant: an opt-in JSON file of FitConfig changes applied after
+# build_joint_config. Absent (the default), nothing here runs. Keys:
+#   "set": {"agn.feii_group_windows": [...], "likelihood.x": value, ...}  dotted FitConfig fields
+#   "agn_priors": {"uv_slope": {"dist": "Normal", "loc": 0, "scale": 0.3}}  prior_config.agn fields
+#   "spectral_feature_priors": {...}   AGNConfig.spectral_feature_priors (replaced as a whole)
+#   "mask_rest": [[lo, hi], ...]       rest-frame Angstrom ranges whose spectral pixels are dropped
+#   "comment": free text
+CONFIG_VARIANT_KEYS = frozenset({"set", "agn_priors", "spectral_feature_priors", "mask_rest", "comment"})
+_CONFIG_VARIANT_CACHE = {}
+
+
+def load_config_variant(path):
+    """Read and check a --config-variant JSON file (cached per path and content)."""
+    raw = Path(path).read_bytes()
+    key = (str(path), hashlib.sha256(raw).hexdigest())
+    if key in _CONFIG_VARIANT_CACHE:
+        return _CONFIG_VARIANT_CACHE[key]
+    variant = json.loads(raw.decode("utf-8"))
+    if not isinstance(variant, dict):
+        raise ValueError(f"--config-variant {path}: top level must be a JSON object")
+    unknown = set(variant) - CONFIG_VARIANT_KEYS
+    if unknown:
+        raise ValueError(f"--config-variant {path}: unknown keys {sorted(unknown)}")
+    for name in ("set", "agn_priors", "spectral_feature_priors"):
+        if name in variant and not isinstance(variant[name], dict):
+            raise ValueError(f"--config-variant {path}: '{name}' must be an object")
+    for spec in (variant.get("agn_priors") or {}).values():
+        _config_variant_dist(spec)  # fail early on an unsupported distribution
+    for item in variant.get("mask_rest") or []:
+        if len(item) != 2 or not float(item[0]) < float(item[1]):
+            raise ValueError(f"--config-variant {path}: mask_rest entries must be [lo, hi] with lo < hi")
+    _CONFIG_VARIANT_CACHE[key] = variant
+    return variant
+
+
+def _config_variant_dist(spec):
+    d = dict(spec)
+    name = d.pop("dist", None)
+    if name == "Normal":
+        return dist.Normal(d["loc"], d["scale"])
+    if name == "LogNormal":
+        return dist.LogNormal(d["loc"], d["scale"])
+    if name == "TruncatedNormal":
+        return dist.TruncatedNormal(d["loc"], d["scale"], low=d.get("low"), high=d.get("high"))
+    if name == "TruncatedLogNormal":
+        from jaxsedfit.spectral_reparameterization import TruncatedLogNormal
+
+        return TruncatedLogNormal(d["loc"], d["scale"], d["high"])
+    if name == "Uniform":
+        return dist.Uniform(d["low"], d["high"])
+    raise ValueError(f"--config-variant: unsupported prior distribution {name!r}")
+
+
+def apply_config_variant(config, variant):
+    """Apply a --config-variant mapping to a built FitConfig (in place) and re-validate it."""
+    for dotted, value in (variant.get("set") or {}).items():
+        obj = config
+        parts = dotted.split(".")
+        for part in parts[:-1]:
+            obj = getattr(obj, part)
+        if not hasattr(obj, parts[-1]):
+            raise ValueError(f"--config-variant: no config field {dotted}")
+        setattr(obj, parts[-1], value)
+    for name, spec in (variant.get("agn_priors") or {}).items():
+        if not hasattr(config.prior_config.agn, name):
+            raise ValueError(f"--config-variant: no prior_config.agn field {name}")
+        setattr(config.prior_config.agn, name, _config_variant_dist(spec))
+    if variant.get("spectral_feature_priors"):
+        if not hasattr(config.agn, "spectral_feature_priors"):
+            raise ValueError("--config-variant: the installed jaxsedfit has no AGNConfig.spectral_feature_priors")
+        config.agn.spectral_feature_priors = dict(variant["spectral_feature_priors"])
+    # Coerce set values (for example an inline feii_template mapping) and normalize priors.
+    config.agn.__post_init__()
+    if variant.get("mask_rest"):
+        spec = config.spectroscopy
+        z = float(config.observation.redshift)
+        rest = np.asarray(spec.wave_obs, float) / (1.0 + z)
+        keep = np.ones(rest.size, bool)
+        for lo, hi in variant["mask_rest"]:
+            keep &= ~((rest >= float(lo)) & (rest <= float(hi)))
+        spec.wave_obs = [float(v) for v in np.asarray(spec.wave_obs)[keep]]
+        spec.fluxes = [float(v) for v in np.asarray(spec.fluxes)[keep]]
+        spec.errors = [float(v) for v in np.asarray(spec.errors)[keep]]
+        spec.mask = [bool(v) for v in np.asarray(spec.mask)[keep]]
+    config.validate()
+    return config
+
+
+def _compact_for_provenance(value, max_items=50):
+    """Replace long lists by their length and sha256 so the record stays small."""
+    if isinstance(value, dict):
+        return {str(k): _compact_for_provenance(v, max_items) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        if len(value) > max_items:
+            text = json.dumps(value, sort_keys=True, separators=(",", ":"))
+            return {"list_len": len(value), "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+        return [_compact_for_provenance(v, max_items) for v in value]
+    return value
+
+
+def config_variant_provenance(path):
+    """Provenance entry of a --config-variant file: path, sha256 and the content (long lists compacted)."""
+    raw = Path(path).read_bytes()
+    return {
+        "path": str(path),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "size_bytes": len(raw),
+        "content_compact": _compact_for_provenance(load_config_variant(path)),
+    }
+
+
 def reference_chi2_provenance(config):
     """Return the reference-chi-square variance floors a prediction used."""
     likelihood = config.likelihood
@@ -2860,6 +2971,8 @@ def annotate_posterior_bundle(
         ),
         "dsps_ssp": getattr(args, "dsps_ssp_fn", None),
     }
+    if getattr(args, "config_variant", None):
+        inputs["config_variant"] = args.config_variant
     record = build_run_record(
         "qvc.spectra.fit_spectra_jaxsedfit_joint",
         args,
@@ -2867,6 +2980,8 @@ def annotate_posterior_bundle(
         input_paths=inputs,
         event_type=event_type,
     )
+    if getattr(args, "config_variant", None):
+        record["config_variant"] = config_variant_provenance(args.config_variant)
     previous = None
     if source_path:
         try:
@@ -3472,6 +3587,8 @@ def run_one_fit(
             args,
             aperture_diameter_arcsec=aperture_diameter_arcsec,
         )
+        if getattr(args, "config_variant", None):
+            config = apply_config_variant(config, load_config_variant(args.config_variant))
         from jaxsedfit import JAXSEDFit
 
         fitter = JAXSEDFit(config)
@@ -4173,9 +4290,16 @@ def run_fit(args):
             ),
             "dr16q_catalog": args.dr16q_fits,
             "prepared_resume_records": getattr(args, "resume_records_path", None),
+            **(
+                {"config_variant": args.config_variant}
+                if getattr(args, "config_variant", None)
+                else {}
+            ),
         },
         event_type="catalog_shard",
     )
+    if getattr(args, "config_variant", None):
+        provenance["config_variant"] = config_variant_provenance(args.config_variant)
     validate_m2500_catalog_rows(rows)
     write_joint_fit_results_hdf5(args.fpath_out, rows, provenance=provenance)
     successful = sum(bool(row.get("fit_ok", False)) for row in rows)
@@ -4306,6 +4430,27 @@ def parse_args(argv=None):
             "Fit with a jaxsedfit that lacks the fixed-definition reference chi-square "
             "(for example upstream main): the *_chi2_ref columns and floors are NaN, so "
             "the rows cannot be used by the Hubble quality cuts. Off by default."
+        ),
+    )
+    parser.add_argument(
+        "--config-variant",
+        metavar="PATH",
+        default=argparse.SUPPRESS,
+        help=(
+            "JSON file of FitConfig changes applied after the wrapper builds each "
+            "object's configuration (keys: set, agn_priors, spectral_feature_priors, "
+            "mask_rest, comment); its path, sha256 and content are recorded in the "
+            "output provenance. Not allowed with --resume. Absent: nothing changes."
+        ),
+    )
+    parser.add_argument(
+        "--xla-memory-saving",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help=(
+            "Append --xla_disable_hlo_passes=simplify-while-loops to XLA_FLAGS before "
+            "the first fit (lower peak memory). Requires --nproc 1. Absent: XLA_FLAGS "
+            "is left as set at import."
         ),
     )
     parser.add_argument("--spectrum-scale-prior-sigma-dex", type=float, default=0.1)
@@ -4513,8 +4658,30 @@ def parse_args(argv=None):
         0.0 <= args.sub_lyman_max_fraction < 1.0
     ):
         parser.error("--sub-lyman-max-fraction must lie in [0, 1).")
+    if getattr(args, "config_variant", None) is not None:
+        if args.resume:
+            parser.error("--config-variant cannot be combined with --resume.")
+        try:
+            load_config_variant(args.config_variant)
+        except (OSError, ValueError) as exc:
+            parser.error(f"--config-variant rejected: {exc}")
+    if getattr(args, "xla_memory_saving", False) and args.nproc != 1:
+        parser.error("--xla-memory-saving requires --nproc 1 (worker processes reset XLA_FLAGS at import).")
     args.dense_mass = {"true": True, "false": False}.get(args.dense_mass, args.dense_mass)
     return args
+
+
+XLA_MEMORY_SAVING_FLAG = "--xla_disable_hlo_passes=simplify-while-loops"
+
+
+def apply_xla_memory_saving():
+    """Append the memory-saving XLA flag (fit_spectra overwrites XLA_FLAGS at import)."""
+    import os
+
+    current = os.environ.get("XLA_FLAGS", "")
+    if XLA_MEMORY_SAVING_FLAG not in current.split():
+        os.environ["XLA_FLAGS"] = (current + " " + XLA_MEMORY_SAVING_FLAG).strip()
+    return os.environ["XLA_FLAGS"]
 
 
 def main():
@@ -4524,6 +4691,8 @@ def main():
     if args.mode == "download":
         legacy.run_download(args)
     else:
+        if getattr(args, "xla_memory_saving", False):
+            apply_xla_memory_saving()
         run_fit(args)
 
 
