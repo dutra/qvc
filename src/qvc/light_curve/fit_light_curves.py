@@ -59,8 +59,8 @@ numpyro.enable_x64()
 numpyro.enable_validation(False)
 import numpyro.distributions as dist
 from numpyro.handlers import seed, substitute, trace
-from numpyro.infer import MCMC, NUTS, SVI, Trace_ELBO
-from numpyro.infer.autoguide import AutoNormal
+from numpyro.infer import MCMC, NUTS, SVI, Predictive, Trace_ELBO
+from numpyro.infer.autoguide import AutoLaplaceApproximation, AutoNormal
 from numpyro.infer.initialization import init_to_value
 from numpyro.optim import Adam
 
@@ -2943,7 +2943,7 @@ def summarize_final_hubble_nuts_posterior(
 
     if (
         resumed
-        or fit_method not in ("nuts", "svi+nuts")
+        or fit_method not in ("nuts", "svi+nuts", "map")
         or samples_per_chain is None
     ):
         print_numpyro_summary_dict({}, heading=heading)
@@ -5219,6 +5219,78 @@ def _run_nuts_inference(
     return samples_flat, samples_per_chain, diagnostics
 
 
+def _run_map_laplace_inference(
+    numpyro_model,
+    rng_key,
+    *,
+    init_values,
+    num_samples,
+    num_steps,
+    learning_rate,
+):
+    """MAP of the final refined likelihood plus draws from its Laplace approximation.
+
+    Used by ``--fit_method map`` in place of the final NUTS run. The mode is found
+    with numpyro's AutoLaplaceApproximation (Adam on the unconstrained latent
+    sites, started at the AutoNormal median ``init_values``); the covariance is
+    the inverse Hessian of the negative log joint at the mode, in the
+    unconstrained space. ``num_samples`` independent draws are returned as one
+    chain, with the model's deterministic sites added, so the downstream
+    summaries treat them like posterior draws. NUTS diagnostics are NaN except
+    ``num_divergences`` (0: no sampler). ``map_laplace_finite_fraction`` < 1 flags
+    a Hessian that is not positive definite (non-finite draws).
+    """
+
+    guide = AutoLaplaceApproximation(
+        numpyro_model, init_loc_fn=init_to_value(values=init_values)
+    )
+    svi = SVI(numpyro_model, guide, Adam(learning_rate), Trace_ELBO())
+    t0 = time.perf_counter()
+    svi_state = svi.init(rng_key)
+
+    def body_fn(_, carry):
+        state, _ = carry
+        state, loss = svi.update(state)
+        return state, loss
+
+    svi_state, final_loss = lax.fori_loop(
+        0,
+        int(num_steps),
+        body_fn,
+        (svi_state, jnp.array(jnp.nan, dtype=jnp.float64)),
+    )
+    params = svi.get_params(svi_state)
+    latent = guide.sample_posterior(
+        random.fold_in(rng_key, 1), params, sample_shape=(int(num_samples),)
+    )
+    model_trace = trace(seed(numpyro_model, rng_key)).get_trace()
+    deterministic = [
+        name for name, site in model_trace.items() if site["type"] == "deterministic"
+    ]
+    if deterministic:
+        extra = Predictive(
+            numpyro_model, posterior_samples=latent, return_sites=deterministic
+        )(random.fold_in(rng_key, 2))
+        latent = {**latent, **extra}
+    samples_flat = tree_map(lambda x: np.asarray(device_get(x)), latent)
+    samples_per_chain = tree_map(lambda x: x[None, ...], samples_flat)
+    elapsed = time.perf_counter() - t0
+    finite = [
+        np.isfinite(np.asarray(v, dtype=float)).reshape(len(v), -1).all(axis=1)
+        for v in samples_flat.values()
+        if np.issubdtype(np.asarray(v).dtype, np.number)
+    ]
+    finite_fraction = float(np.mean(np.all(finite, axis=0))) if finite else np.nan
+    diagnostics = unavailable_nuts_diagnostics()
+    diagnostics["num_divergences"] = 0
+    diagnostics["elapsed_sec"] = float(elapsed)
+    diagnostics["nuts_elapsed_sec"] = np.nan
+    diagnostics["map_final_loss"] = float(device_get(final_loss))
+    diagnostics["map_laplace_finite_fraction"] = finite_fraction
+    diagnostics["map_elapsed_sec"] = float(elapsed)
+    return samples_flat, samples_per_chain, diagnostics
+
+
 def _flux_linearized_fit_object(obj_dict, y_relflux, yerr_relflux):
     fit_obj = dict(obj_dict)
     fit_obj["y_relflux_fit"] = jnp.asarray(y_relflux, dtype=float)
@@ -5365,10 +5437,12 @@ def run_iterated_mag_flux_linearized_inference(
         raise ValueError(
             "refinement_strategy must be 'nuts_each' or 'svi_then_nuts'."
         )
-    if refinement_strategy == "svi_then_nuts" and fit_method != "svi+nuts":
+    if refinement_strategy == "svi_then_nuts" and fit_method not in ("svi+nuts", "map"):
         raise ValueError(
-            "refinement_strategy='svi_then_nuts' requires fit_method='svi+nuts'."
+            "refinement_strategy='svi_then_nuts' requires fit_method='svi+nuts' or 'map'."
         )
+    if fit_method == "map" and refinement_strategy != "svi_then_nuts":
+        raise ValueError("fit_method='map' requires refinement_strategy='svi_then_nuts'.")
 
     y_fit, yerr_fit = _flux_linearized_initial_arrays(obj_dict)
     samples_flat = None
@@ -5417,7 +5491,7 @@ def run_iterated_mag_flux_linearized_inference(
             refinement_strategy == "nuts_each"
             or iter_idx == int(refinement_iters) - 1
         )
-        if fit_method == "svi+nuts":
+        if fit_method in ("svi+nuts", "map"):
             svi_key, inference_key = random.split(iter_key)
             svi_start = time.perf_counter()
             init_values, svi_final_loss, svi_summary = run_svi_warm_start(
@@ -5447,19 +5521,31 @@ def run_iterated_mag_flux_linearized_inference(
             init_strategy = numpyro.infer.init_to_median()
 
         if run_nuts:
-            samples_flat, samples_per_chain, iter_diag = _run_nuts_inference(
-                iter_model,
-                inference_key,
-                num_warmup=num_warmup,
-                num_samples=num_samples,
-                num_chains=num_chains,
-                chain_method=chain_method,
-                progress_bar=progress_bar,
-                dense_mass=dense_mass,
-                max_tree_depth=max_tree_depth,
-                target_accept=target_accept,
-                init_strategy=init_strategy,
-            )
+            if fit_method == "map":
+                samples_flat, samples_per_chain, iter_diag = _run_map_laplace_inference(
+                    iter_model,
+                    inference_key,
+                    init_values=init_values,
+                    num_samples=num_samples,
+                    num_steps=svi_steps,
+                    learning_rate=svi_lr,
+                )
+                for name in ("map_final_loss", "map_laplace_finite_fraction", "map_elapsed_sec"):
+                    diagnostics[name] = iter_diag.pop(name)
+            else:
+                samples_flat, samples_per_chain, iter_diag = _run_nuts_inference(
+                    iter_model,
+                    inference_key,
+                    num_warmup=num_warmup,
+                    num_samples=num_samples,
+                    num_chains=num_chains,
+                    chain_method=chain_method,
+                    progress_bar=progress_bar,
+                    dense_mass=dense_mass,
+                    max_tree_depth=max_tree_depth,
+                    target_accept=target_accept,
+                    init_strategy=init_strategy,
+                )
             if model_variant == SHARED_LATENT_BLR_VARIANT:
                 samples_flat = add_model_prediction_params(
                     samples_flat,
@@ -5684,9 +5770,15 @@ def main():
     parser.add_argument(
         "--fit_method",
         type=str,
-        choices=("nuts", "svi+nuts"),
+        choices=("nuts", "svi+nuts", "map"),
         default="nuts",
-        help="Posterior fitting backend: HMC/NUTS or SVI warm-start plus NUTS.",
+        help=(
+            "Posterior fitting backend: HMC/NUTS or SVI warm-start plus NUTS. "
+            "'map' (opt-in; flux-linearized variants with "
+            "--flux_linearized_refinement_strategy svi_then_nuts only) runs the "
+            "same SVI refinement schedule and replaces the final NUTS run by the "
+            "MAP with --nsamp draws from its Laplace approximation."
+        ),
     )
     parser.add_argument("--inject_fake", action="store_true", help="Inject fake light curves.")
     parser.add_argument("--max_tree_depth", type=int, default=8, help="NUTS max tree depth.")
@@ -6057,11 +6149,19 @@ def main():
         )
     if (
         args.flux_linearized_refinement_strategy == "svi_then_nuts"
-        and args.fit_method != "svi+nuts"
+        and args.fit_method not in ("svi+nuts", "map")
     ):
         raise ValueError(
             "--flux_linearized_refinement_strategy svi_then_nuts requires "
-            "--fit_method svi+nuts."
+            "--fit_method svi+nuts or map."
+        )
+    if args.fit_method == "map" and (
+        args.model_variant not in FLUX_LINEARIZED_MODEL_VARIANTS
+        or args.flux_linearized_refinement_strategy != "svi_then_nuts"
+    ):
+        raise ValueError(
+            "--fit_method map requires a flux-linearized --model_variant and "
+            "--flux_linearized_refinement_strategy svi_then_nuts."
         )
     if args.erlang_order < 1:
         raise ValueError("--erlang_order must be at least 1.")
