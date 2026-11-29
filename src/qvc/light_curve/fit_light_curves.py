@@ -5220,7 +5220,8 @@ def _run_nuts_inference(
 
 
 LAPLACE_MIN_EIGENVALUE = 1.0
-LAPLACE_POLISH_MAXITER = 2000
+LAPLACE_POLISH_MAXITER = 5000
+LAPLACE_EXTRA_FLOORS = (0.1, 0.01)
 
 
 def _run_laplace_inference(
@@ -5232,14 +5233,18 @@ def _run_laplace_inference(
     num_steps,
     learning_rate,
     min_eigenvalue=LAPLACE_MIN_EIGENVALUE,
+    extra_floors=LAPLACE_EXTRA_FLOORS,
 ):
     """Laplace approximation of the final refined likelihood (``--fit_method laplace``).
 
     Replaces the final NUTS run. The MAP is found in the unconstrained space of the
     latent sites, potential U(u) = -(log joint + log|Jacobian|) (as numpyro's NUTS
     and jaxsedfit.approximate.laplace_draws): Adam for ``num_steps`` steps at
-    ``learning_rate`` from the AutoNormal median ``init_values``, then a BFGS
-    polish. The covariance is the inverse of the exact Hessian of U at the MAP;
+    ``learning_rate`` from the AutoNormal median ``init_values``, then an
+    L-BFGS-B polish (scipy, on the jitted value and gradient). If the exact
+    Hessian has non-finite entries, central differences of the gradient are used.
+    Draws at the extra floors ``extra_floors`` use the same random numbers and are
+    summarized (median, half 16-84% width) for the Hubble sites. The covariance is the inverse of the exact Hessian of U at the MAP;
     Hessian eigenvalues below ``min_eigenvalue`` (flat or non-convex directions)
     are raised to it (a unit-width Gaussian in those unconstrained directions, the
     jaxsedfit convention) and counted in ``laplace_n_eigen_floored``.
@@ -5249,7 +5254,7 @@ def _run_laplace_inference(
     ``num_divergences`` (0: no sampler).
     """
     from jax.flatten_util import ravel_pytree
-    from jax.scipy.optimize import minimize as jax_minimize
+    from scipy.optimize import minimize as scipy_minimize
     from numpyro.distributions.transforms import biject_to
     from numpyro.infer.util import log_density
 
@@ -5281,6 +5286,7 @@ def _run_laplace_inference(
         return -(log_density(numpyro_model, (), {}, params)[0] + logdet)
 
     value_and_grad = jax.jit(jax.value_and_grad(potential))
+    u_init_value = float(device_get(value_and_grad(uflat0)[0]))
     opt = Adam(learning_rate)
     opt_state = opt.init(uflat0)
 
@@ -5292,36 +5298,62 @@ def _run_laplace_inference(
     opt_state = lax.fori_loop(0, int(num_steps), body_fn, opt_state)
     u_adam = opt.get_params(opt_state)
     u_adam_value = float(device_get(value_and_grad(u_adam)[0]))
-    polish = jax_minimize(
-        potential, u_adam, method="BFGS", options={"maxiter": LAPLACE_POLISH_MAXITER}
+    def fun_and_grad(x):
+        v, g = value_and_grad(jnp.asarray(x))
+        v, g = float(device_get(v)), np.asarray(device_get(g), dtype=float)
+        if not np.isfinite(v) or not np.all(np.isfinite(g)):
+            return np.inf, np.zeros_like(g)
+        return v, g
+
+    polish = scipy_minimize(
+        fun_and_grad, np.asarray(device_get(u_adam), dtype=float), jac=True, method="L-BFGS-B",
+        options={"maxiter": LAPLACE_POLISH_MAXITER, "maxfun": 4 * LAPLACE_POLISH_MAXITER, "gtol": 1e-6, "ftol": 1e-14},
     )
-    u_map = polish.x
-    u_map_value = float(device_get(polish.fun))
+    u_map = jnp.asarray(polish.x)
+    u_map_value = float(polish.fun)
     if not np.isfinite(u_map_value) or u_map_value > u_adam_value:
         u_map, u_map_value = u_adam, u_adam_value
     grad_norm = float(device_get(jnp.linalg.norm(value_and_grad(u_map)[1])))
     hess = jax.hessian(potential)(u_map)
-    eigval, eigvec = jnp.linalg.eigh(0.5 * (hess + hess.T))
+    hessian_method = "exact"
+    if not bool(np.all(np.isfinite(np.asarray(device_get(hess))))):
+        # exact second derivatives can be NaN through where/clip branches; use central differences of the gradient
+        grad_fn = jax.grad(potential)
+        step = 1e-5 * jnp.maximum(1.0, jnp.abs(u_map))
+        shifts = jnp.eye(u_map.size) * step[:, None]
+        plus = jax.vmap(lambda e: grad_fn(u_map + e))(shifts)
+        minus = jax.vmap(lambda e: grad_fn(u_map - e))(shifts)
+        hess = (plus - minus) / (2.0 * step[:, None])
+        hessian_method = "finite_difference"
+    hess = 0.5 * (hess + hess.T)
+    eigval, eigvec = jnp.linalg.eigh(hess)
     eigval_np = np.asarray(device_get(eigval))
     eps = random.normal(random.fold_in(rng_key, 1), (int(num_samples), uflat0.size))
-    flat_draws = u_map + (eps / jnp.sqrt(jnp.maximum(eigval, min_eigenvalue))) @ eigvec.T
     to_constrained = lambda d: {k: t(unravel(d)[k]) for k, t in transforms.items()}  # noqa: E731
-    latent = jax.vmap(to_constrained)(flat_draws)
+
+    def draws_at(floor):
+        flat = u_map + (eps / jnp.sqrt(jnp.maximum(eigval, floor))) @ eigvec.T
+        lat = jax.vmap(to_constrained)(flat)
+        if deterministic:
+            lat = {
+                **lat,
+                **Predictive(numpyro_model, posterior_samples=lat, return_sites=deterministic)(
+                    random.fold_in(rng_key, 2)
+                ),
+            }
+        return tree_map(lambda x: np.asarray(device_get(x)), lat)
+
+    latent = draws_at(min_eigenvalue)
+    extra_draws = {float(f): draws_at(f) for f in extra_floors} if extra_floors else {}
     map_point = {k: v[None, ...] for k, v in to_constrained(u_map).items()}
     if deterministic:
-        latent = {
-            **latent,
-            **Predictive(numpyro_model, posterior_samples=latent, return_sites=deterministic)(
-                random.fold_in(rng_key, 2)
-            ),
-        }
         map_point = {
             **map_point,
             **Predictive(numpyro_model, posterior_samples=map_point, return_sites=deterministic)(
                 random.fold_in(rng_key, 3)
             ),
         }
-    samples_flat = tree_map(lambda x: np.asarray(device_get(x)), latent)
+    samples_flat = latent
     samples_per_chain = tree_map(lambda x: x[None, ...], samples_flat)
     map_point = tree_map(lambda x: np.asarray(device_get(x)), map_point)
     elapsed = time.perf_counter() - t0
@@ -5332,7 +5364,11 @@ def _run_laplace_inference(
     diagnostics["laplace_neg_log_joint"] = u_map_value
     diagnostics["laplace_adam_neg_log_joint"] = u_adam_value
     diagnostics["laplace_grad_norm"] = grad_norm
-    diagnostics["laplace_polish_converged"] = int(bool(device_get(polish.success)))
+    diagnostics["laplace_polish_converged"] = int(bool(polish.success))
+    diagnostics["laplace_hessian_finite_difference"] = int(hessian_method == "finite_difference")
+    diagnostics["laplace_n_eigen_nonpositive"] = int(np.sum(eigval_np <= 0.0))
+    for f in extra_floors or ():
+        diagnostics[f"laplace_n_eigen_below_{f:g}"] = int(np.sum(eigval_np < f))
     diagnostics["laplace_min_eigenvalue"] = float(eigval_np[0])
     diagnostics["laplace_n_eigen_floored"] = int(np.sum(eigval_np < min_eigenvalue))
     diagnostics["laplace_n_dim"] = int(uflat0.size)
@@ -5340,6 +5376,14 @@ def _run_laplace_inference(
     diagnostics["laplace_adam_steps"] = int(num_steps)
     diagnostics["laplace_adam_lr"] = float(learning_rate)
     diagnostics["laplace_elapsed_sec"] = float(elapsed)
+    logging.info(
+        "Laplace: U(init) %.6g, U(Adam) %.6g, U(MAP) %.6g, |grad| %.3g, BFGS converged %s, "
+        "dim %d, Hessian %s, min eigenvalue %.4g, eigenvalues floored at %.3g: %d, %.1f s",
+        u_init_value, u_adam_value, u_map_value, grad_norm, diagnostics["laplace_polish_converged"],
+        diagnostics["laplace_n_dim"], hessian_method, diagnostics["laplace_min_eigenvalue"], min_eigenvalue,
+        diagnostics["laplace_n_eigen_floored"], elapsed,
+    )
+    diagnostics["laplace_extra_draws"] = extra_draws
     return samples_flat, samples_per_chain, diagnostics, map_point
 
 
@@ -5582,8 +5626,25 @@ def run_iterated_mag_flux_linearized_inference(
                     num_steps=svi_steps,
                     learning_rate=svi_lr,
                 )
+                extra_draws = iter_diag.pop("laplace_extra_draws", {})
                 for name in [k for k in iter_diag if k.startswith("laplace_")]:
                     diagnostics[name] = iter_diag.pop(name)
+                for floor, extra in extra_draws.items():
+                    if model_variant == SHARED_LATENT_BLR_VARIANT:
+                        extra = add_model_prediction_params(
+                            extra, lam_rf, model_variant=model_variant,
+                            lam_lya_rf=lam_lya_rf, disk_order=disk_order,
+                        )
+                    for site in (*HUBBLE_POSTERIOR_SITE_NAMES, "eta_sigma"):
+                        if site in extra:
+                            v = np.asarray(extra[site], dtype=float).reshape(len(extra[site]), -1)[:, 0]
+                            fin = v[np.isfinite(v)]
+                            tag = f"laplace_floor{floor:g}_{site}"
+                            diagnostics[f"{tag}_finite_frac"] = float(fin.size / max(1, v.size))
+                            if fin.size:
+                                q16, q50, q84 = np.percentile(fin, [16, 50, 84])
+                                diagnostics[f"{tag}_median"] = float(q50)
+                                diagnostics[f"{tag}_halfwidth"] = float(0.5 * (q84 - q16))
                 if model_variant == SHARED_LATENT_BLR_VARIANT:
                     map_point = add_model_prediction_params(
                         map_point,
@@ -5592,7 +5653,7 @@ def run_iterated_mag_flux_linearized_inference(
                         lam_lya_rf=lam_lya_rf,
                         disk_order=disk_order,
                     )
-                for site in HUBBLE_POSTERIOR_SITE_NAMES:
+                for site in (*HUBBLE_POSTERIOR_SITE_NAMES, "eta_sigma"):
                     if site in map_point:
                         diagnostics[f"laplace_map_{site}"] = float(
                             np.asarray(map_point[site]).reshape(-1)[0]
@@ -5842,7 +5903,7 @@ def main():
             "'laplace' (opt-in; flux-linearized variants with "
             "--flux_linearized_refinement_strategy svi_then_nuts only) runs the "
             "same SVI refinement schedule and replaces the final NUTS run by the "
-            "MAP (Adam for --svi_steps at --svi_lr, then BFGS) and --nsamp draws "
+            "MAP (Adam for --svi_steps at --svi_lr, then L-BFGS-B) and --nsamp draws "
             "from the Gaussian with the inverse Hessian at the MAP (unconstrained "
             "space; eigenvalues below 1 raised to 1 and counted)."
         ),
