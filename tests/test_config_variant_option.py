@@ -221,7 +221,8 @@ def test_launcher_forwards_a_frozen_variant_and_the_flags(tmp_path, monkeypatch)
     variant = tmp_path / "variant.json"
     variant.write_text(json.dumps({"comment": "x", "set": {"likelihood.spectrum_student_t_df": 30.0}}))
     root, script_path, result = _launch(tmp_path, "--config-variant", str(variant),
-                                        "--allow-missing-reference-chi2", "--xla-memory-saving")
+                                        "--allow-missing-reference-chi2", "--xla-memory-saving",
+                                        "--fit-method", "optax")
     assert result.returncode == 0, result.stderr
     saved = L._only_sbatch(root)
     generated = saved.read_text()
@@ -232,6 +233,7 @@ def test_launcher_forwards_a_frozen_variant_and_the_flags(tmp_path, monkeypatch)
     command = L._generated_fit_command(root, script_path, generated, monkeypatch)
     assert command[command.index("--config-variant") + 1] == str(frozen)
     assert "--allow-missing-reference-chi2" in command and "--xla-memory-saving" in command
+    assert command[command.index("--fit-method") + 1] == "optax" and command.count("--fit-method") == 1
     inputs = L._submission_inputs(generated)
     import hashlib
 

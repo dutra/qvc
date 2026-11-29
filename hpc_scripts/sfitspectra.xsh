@@ -551,6 +551,15 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
+    "--fit-method",
+    choices=("optax", "nuts", "optax+nuts"),
+    default=argparse.SUPPRESS,
+    help=(
+        "Pass --fit-method to fit_spectra_jaxsedfit_joint.py (optax = MAP only). "
+        "Absent: not passed (the fitter's default, optax+nuts)."
+    ),
+)
+parser.add_argument(
     "--xla-memory-saving",
     action="store_true",
     default=argparse.SUPPRESS,
@@ -695,6 +704,7 @@ fresh_run_options = (
     "--config-variant",
     "--allow-missing-reference-chi2",
     "--xla-memory-saving",
+    "--fit-method",
 )
 fresh_run_option_was_explicit = any(
     arg == option or arg.startswith(f"{option}=")
@@ -865,6 +875,10 @@ for flag, attr in (
         if fit_script != "fit_spectra_jaxsedfit_joint.py":
             parser.error(f"{flag} is supported only with fit_spectra_jaxsedfit_joint.py")
         joint_prediction_args.append(flag)
+if getattr(cli_args, "fit_method", None) is not None:
+    if fit_script != "fit_spectra_jaxsedfit_joint.py":
+        parser.error("--fit-method is supported only with fit_spectra_jaxsedfit_joint.py")
+    joint_prediction_args.extend(["--fit-method", cli_args.fit_method])
 if getattr(cli_args, "xla_memory_saving", False) and nproc != 1:
     parser.error("--xla-memory-saving requires nproc 1 in the settings block")
 if cli_args.require_sed_photometry and fit_script != "fit_spectra_jaxsedfit_joint.py":
