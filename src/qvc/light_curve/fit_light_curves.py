@@ -60,7 +60,7 @@ numpyro.enable_validation(False)
 import numpyro.distributions as dist
 from numpyro.handlers import seed, substitute, trace
 from numpyro.infer import MCMC, NUTS, SVI, Predictive, Trace_ELBO
-from numpyro.infer.autoguide import AutoLaplaceApproximation, AutoNormal
+from numpyro.infer.autoguide import AutoNormal
 from numpyro.infer.initialization import init_to_value
 from numpyro.optim import Adam
 
@@ -2943,7 +2943,7 @@ def summarize_final_hubble_nuts_posterior(
 
     if (
         resumed
-        or fit_method not in ("nuts", "svi+nuts", "map")
+        or fit_method not in ("nuts", "svi+nuts", "laplace")
         or samples_per_chain is None
     ):
         print_numpyro_summary_dict({}, heading=heading)
@@ -5219,7 +5219,11 @@ def _run_nuts_inference(
     return samples_flat, samples_per_chain, diagnostics
 
 
-def _run_map_laplace_inference(
+LAPLACE_MIN_EIGENVALUE = 1.0
+LAPLACE_POLISH_MAXITER = 2000
+
+
+def _run_laplace_inference(
     numpyro_model,
     rng_key,
     *,
@@ -5227,68 +5231,116 @@ def _run_map_laplace_inference(
     num_samples,
     num_steps,
     learning_rate,
+    min_eigenvalue=LAPLACE_MIN_EIGENVALUE,
 ):
-    """MAP of the final refined likelihood plus draws from its Laplace approximation.
+    """Laplace approximation of the final refined likelihood (``--fit_method laplace``).
 
-    Used by ``--fit_method map`` in place of the final NUTS run. The mode is found
-    with numpyro's AutoLaplaceApproximation (Adam on the unconstrained latent
-    sites, started at the AutoNormal median ``init_values``); the covariance is
-    the inverse Hessian of the negative log joint at the mode, in the
-    unconstrained space. ``num_samples`` independent draws are returned as one
-    chain, with the model's deterministic sites added, so the downstream
-    summaries treat them like posterior draws. NUTS diagnostics are NaN except
-    ``num_divergences`` (0: no sampler). ``map_laplace_finite_fraction`` < 1 flags
-    a Hessian that is not positive definite (non-finite draws).
+    Replaces the final NUTS run. The MAP is found in the unconstrained space of the
+    latent sites, potential U(u) = -(log joint + log|Jacobian|) (as numpyro's NUTS
+    and jaxsedfit.approximate.laplace_draws): Adam for ``num_steps`` steps at
+    ``learning_rate`` from the AutoNormal median ``init_values``, then a BFGS
+    polish. The covariance is the inverse of the exact Hessian of U at the MAP;
+    Hessian eigenvalues below ``min_eigenvalue`` (flat or non-convex directions)
+    are raised to it (a unit-width Gaussian in those unconstrained directions, the
+    jaxsedfit convention) and counted in ``laplace_n_eigen_floored``.
+    ``num_samples`` draws are returned as one chain with the model's
+    deterministic sites added, so downstream summaries treat them like posterior
+    draws. The Gaussian centre equals the MAP. NUTS diagnostics are NaN except
+    ``num_divergences`` (0: no sampler).
     """
+    from jax.flatten_util import ravel_pytree
+    from jax.scipy.optimize import minimize as jax_minimize
+    from numpyro.distributions.transforms import biject_to
+    from numpyro.infer.util import log_density
 
-    guide = AutoLaplaceApproximation(
-        numpyro_model, init_loc_fn=init_to_value(values=init_values)
-    )
-    svi = SVI(numpyro_model, guide, Adam(learning_rate), Trace_ELBO())
     t0 = time.perf_counter()
-    svi_state = svi.init(rng_key)
-
-    def body_fn(_, carry):
-        state, _ = carry
-        state, loss = svi.update(state)
-        return state, loss
-
-    svi_state, final_loss = lax.fori_loop(
-        0,
-        int(num_steps),
-        body_fn,
-        (svi_state, jnp.array(jnp.nan, dtype=jnp.float64)),
-    )
-    params = svi.get_params(svi_state)
-    latent = guide.sample_posterior(
-        random.fold_in(rng_key, 1), params, sample_shape=(int(num_samples),)
-    )
     model_trace = trace(seed(numpyro_model, rng_key)).get_trace()
+    latent_sites = {
+        name: site
+        for name, site in model_trace.items()
+        if site["type"] == "sample"
+        and not site.get("is_observed", False)
+        and not site.get("infer", {}).get("is_auxiliary")
+    }
     deterministic = [
         name for name, site in model_trace.items() if site["type"] == "deterministic"
     ]
+    transforms = {name: biject_to(site["fn"].support) for name, site in latent_sites.items()}
+    u0 = {
+        name: t.inv(jnp.asarray(init_values[name], dtype=jnp.float64))
+        for name, t in transforms.items()
+    }
+    uflat0, unravel = ravel_pytree(u0)
+
+    def potential(uflat):
+        u = unravel(uflat)
+        params = {k: t(u[k]) for k, t in transforms.items()}
+        logdet = sum(
+            jnp.sum(t.log_abs_det_jacobian(u[k], params[k])) for k, t in transforms.items()
+        )
+        return -(log_density(numpyro_model, (), {}, params)[0] + logdet)
+
+    value_and_grad = jax.jit(jax.value_and_grad(potential))
+    opt = Adam(learning_rate)
+    opt_state = opt.init(uflat0)
+
+    def body_fn(_, state):
+        _, g = value_and_grad(opt.get_params(state))
+        g = jnp.where(jnp.isfinite(g), g, 0.0)
+        return opt.update(g, state)
+
+    opt_state = lax.fori_loop(0, int(num_steps), body_fn, opt_state)
+    u_adam = opt.get_params(opt_state)
+    u_adam_value = float(device_get(value_and_grad(u_adam)[0]))
+    polish = jax_minimize(
+        potential, u_adam, method="BFGS", options={"maxiter": LAPLACE_POLISH_MAXITER}
+    )
+    u_map = polish.x
+    u_map_value = float(device_get(polish.fun))
+    if not np.isfinite(u_map_value) or u_map_value > u_adam_value:
+        u_map, u_map_value = u_adam, u_adam_value
+    grad_norm = float(device_get(jnp.linalg.norm(value_and_grad(u_map)[1])))
+    hess = jax.hessian(potential)(u_map)
+    eigval, eigvec = jnp.linalg.eigh(0.5 * (hess + hess.T))
+    eigval_np = np.asarray(device_get(eigval))
+    eps = random.normal(random.fold_in(rng_key, 1), (int(num_samples), uflat0.size))
+    flat_draws = u_map + (eps / jnp.sqrt(jnp.maximum(eigval, min_eigenvalue))) @ eigvec.T
+    to_constrained = lambda d: {k: t(unravel(d)[k]) for k, t in transforms.items()}  # noqa: E731
+    latent = jax.vmap(to_constrained)(flat_draws)
+    map_point = {k: v[None, ...] for k, v in to_constrained(u_map).items()}
     if deterministic:
-        extra = Predictive(
-            numpyro_model, posterior_samples=latent, return_sites=deterministic
-        )(random.fold_in(rng_key, 2))
-        latent = {**latent, **extra}
+        latent = {
+            **latent,
+            **Predictive(numpyro_model, posterior_samples=latent, return_sites=deterministic)(
+                random.fold_in(rng_key, 2)
+            ),
+        }
+        map_point = {
+            **map_point,
+            **Predictive(numpyro_model, posterior_samples=map_point, return_sites=deterministic)(
+                random.fold_in(rng_key, 3)
+            ),
+        }
     samples_flat = tree_map(lambda x: np.asarray(device_get(x)), latent)
     samples_per_chain = tree_map(lambda x: x[None, ...], samples_flat)
+    map_point = tree_map(lambda x: np.asarray(device_get(x)), map_point)
     elapsed = time.perf_counter() - t0
-    finite = [
-        np.isfinite(np.asarray(v, dtype=float)).reshape(len(v), -1).all(axis=1)
-        for v in samples_flat.values()
-        if np.issubdtype(np.asarray(v).dtype, np.number)
-    ]
-    finite_fraction = float(np.mean(np.all(finite, axis=0))) if finite else np.nan
     diagnostics = unavailable_nuts_diagnostics()
     diagnostics["num_divergences"] = 0
     diagnostics["elapsed_sec"] = float(elapsed)
     diagnostics["nuts_elapsed_sec"] = np.nan
-    diagnostics["map_final_loss"] = float(device_get(final_loss))
-    diagnostics["map_laplace_finite_fraction"] = finite_fraction
-    diagnostics["map_elapsed_sec"] = float(elapsed)
-    return samples_flat, samples_per_chain, diagnostics
+    diagnostics["laplace_neg_log_joint"] = u_map_value
+    diagnostics["laplace_adam_neg_log_joint"] = u_adam_value
+    diagnostics["laplace_grad_norm"] = grad_norm
+    diagnostics["laplace_polish_converged"] = int(bool(device_get(polish.success)))
+    diagnostics["laplace_min_eigenvalue"] = float(eigval_np[0])
+    diagnostics["laplace_n_eigen_floored"] = int(np.sum(eigval_np < min_eigenvalue))
+    diagnostics["laplace_n_dim"] = int(uflat0.size)
+    diagnostics["laplace_eigen_floor"] = float(min_eigenvalue)
+    diagnostics["laplace_adam_steps"] = int(num_steps)
+    diagnostics["laplace_adam_lr"] = float(learning_rate)
+    diagnostics["laplace_elapsed_sec"] = float(elapsed)
+    return samples_flat, samples_per_chain, diagnostics, map_point
 
 
 def _flux_linearized_fit_object(obj_dict, y_relflux, yerr_relflux):
@@ -5437,12 +5489,12 @@ def run_iterated_mag_flux_linearized_inference(
         raise ValueError(
             "refinement_strategy must be 'nuts_each' or 'svi_then_nuts'."
         )
-    if refinement_strategy == "svi_then_nuts" and fit_method not in ("svi+nuts", "map"):
+    if refinement_strategy == "svi_then_nuts" and fit_method not in ("svi+nuts", "laplace"):
         raise ValueError(
-            "refinement_strategy='svi_then_nuts' requires fit_method='svi+nuts' or 'map'."
+            "refinement_strategy='svi_then_nuts' requires fit_method='svi+nuts' or 'laplace'."
         )
-    if fit_method == "map" and refinement_strategy != "svi_then_nuts":
-        raise ValueError("fit_method='map' requires refinement_strategy='svi_then_nuts'.")
+    if fit_method == "laplace" and refinement_strategy != "svi_then_nuts":
+        raise ValueError("fit_method='laplace' requires refinement_strategy='svi_then_nuts'.")
 
     y_fit, yerr_fit = _flux_linearized_initial_arrays(obj_dict)
     samples_flat = None
@@ -5491,7 +5543,7 @@ def run_iterated_mag_flux_linearized_inference(
             refinement_strategy == "nuts_each"
             or iter_idx == int(refinement_iters) - 1
         )
-        if fit_method in ("svi+nuts", "map"):
+        if fit_method in ("svi+nuts", "laplace"):
             svi_key, inference_key = random.split(iter_key)
             svi_start = time.perf_counter()
             init_values, svi_final_loss, svi_summary = run_svi_warm_start(
@@ -5521,8 +5573,8 @@ def run_iterated_mag_flux_linearized_inference(
             init_strategy = numpyro.infer.init_to_median()
 
         if run_nuts:
-            if fit_method == "map":
-                samples_flat, samples_per_chain, iter_diag = _run_map_laplace_inference(
+            if fit_method == "laplace":
+                samples_flat, samples_per_chain, iter_diag, map_point = _run_laplace_inference(
                     iter_model,
                     inference_key,
                     init_values=init_values,
@@ -5530,8 +5582,21 @@ def run_iterated_mag_flux_linearized_inference(
                     num_steps=svi_steps,
                     learning_rate=svi_lr,
                 )
-                for name in ("map_final_loss", "map_laplace_finite_fraction", "map_elapsed_sec"):
+                for name in [k for k in iter_diag if k.startswith("laplace_")]:
                     diagnostics[name] = iter_diag.pop(name)
+                if model_variant == SHARED_LATENT_BLR_VARIANT:
+                    map_point = add_model_prediction_params(
+                        map_point,
+                        lam_rf,
+                        model_variant=model_variant,
+                        lam_lya_rf=lam_lya_rf,
+                        disk_order=disk_order,
+                    )
+                for site in HUBBLE_POSTERIOR_SITE_NAMES:
+                    if site in map_point:
+                        diagnostics[f"laplace_map_{site}"] = float(
+                            np.asarray(map_point[site]).reshape(-1)[0]
+                        )
             else:
                 samples_flat, samples_per_chain, iter_diag = _run_nuts_inference(
                     iter_model,
@@ -5770,14 +5835,16 @@ def main():
     parser.add_argument(
         "--fit_method",
         type=str,
-        choices=("nuts", "svi+nuts", "map"),
+        choices=("nuts", "svi+nuts", "laplace"),
         default="nuts",
         help=(
             "Posterior fitting backend: HMC/NUTS or SVI warm-start plus NUTS. "
-            "'map' (opt-in; flux-linearized variants with "
+            "'laplace' (opt-in; flux-linearized variants with "
             "--flux_linearized_refinement_strategy svi_then_nuts only) runs the "
             "same SVI refinement schedule and replaces the final NUTS run by the "
-            "MAP with --nsamp draws from its Laplace approximation."
+            "MAP (Adam for --svi_steps at --svi_lr, then BFGS) and --nsamp draws "
+            "from the Gaussian with the inverse Hessian at the MAP (unconstrained "
+            "space; eigenvalues below 1 raised to 1 and counted)."
         ),
     )
     parser.add_argument("--inject_fake", action="store_true", help="Inject fake light curves.")
@@ -6149,18 +6216,18 @@ def main():
         )
     if (
         args.flux_linearized_refinement_strategy == "svi_then_nuts"
-        and args.fit_method not in ("svi+nuts", "map")
+        and args.fit_method not in ("svi+nuts", "laplace")
     ):
         raise ValueError(
             "--flux_linearized_refinement_strategy svi_then_nuts requires "
-            "--fit_method svi+nuts or map."
+            "--fit_method svi+nuts or laplace."
         )
-    if args.fit_method == "map" and (
+    if args.fit_method == "laplace" and (
         args.model_variant not in FLUX_LINEARIZED_MODEL_VARIANTS
         or args.flux_linearized_refinement_strategy != "svi_then_nuts"
     ):
         raise ValueError(
-            "--fit_method map requires a flux-linearized --model_variant and "
+            "--fit_method laplace requires a flux-linearized --model_variant and "
             "--flux_linearized_refinement_strategy svi_then_nuts."
         )
     if args.erlang_order < 1:
