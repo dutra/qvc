@@ -384,3 +384,23 @@ def test_resume_of_a_variant_run_is_refused(tmp_path):
                           "--resume", old)
     assert result.returncode != 0
     assert "used --config-variant" in result.stderr
+
+
+def test_launcher_pjrt_nproc_exported_only_when_given(tmp_path):
+    root, _, result = _launch(tmp_path / "a")
+    assert result.returncode == 0, result.stderr
+    assert "PJRT_NPROC" not in L._only_sbatch(root).read_text()
+    root, _, result = _launch(tmp_path / "b", "--nuts-chains", "4", "--cpus-per-task", "4", "--pjrt-nproc", "8")
+    assert result.returncode == 0, result.stderr
+    text = L._only_sbatch(root).read_text()
+    assert 'export PJRT_NPROC="8"\n' in text
+    import base64
+    import re
+
+    encoded = re.search(r'^export QVC_SUBMISSION_PROVENANCE_B64="([^"]*)"$', text, re.M).group(1)
+    assert json.loads(base64.b64decode(encoded))["resolved"]["resources"]["pjrt_nproc"] == 8
+
+
+def test_launcher_refuses_a_pool_that_would_deadlock(tmp_path):
+    _, _, result = _launch(tmp_path, "--nuts-chains", "4", "--cpus-per-task", "4", "--pjrt-nproc", "4")
+    assert result.returncode != 0 and "deadlock" in result.stderr

@@ -582,6 +582,19 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
+    "--pjrt-nproc",
+    type=positive_int,
+    default=argparse.SUPPRESS,
+    help=(
+        "Export PJRT_NPROC=N in the job: the size of XLA's CPU thread pool. With "
+        "parallel NUTS chains each chain's gradient callback holds one pool thread, so a "
+        "pool of chains or fewer threads deadlocks (jaxsedfit's upstream default is the "
+        "CPU count, e.g. 4 for --cpus-per-task 4) and chains + 1 leaves one thread for "
+        "all the work; cpus-per-task + chains keeps every CPU busy. Must exceed "
+        "--nuts-chains when chains > 1. Absent: not exported (jaxsedfit's default)."
+    ),
+)
+parser.add_argument(
     "--xla-memory-saving",
     action="store_true",
     default=argparse.SUPPRESS,
@@ -729,6 +742,7 @@ fresh_run_options = (
     "--allow-missing-reference-chi2",
     "--xla-memory-saving",
     "--fit-method",
+    "--pjrt-nproc",
 )
 fresh_run_option_was_explicit = any(
     arg == option or arg.startswith(f"{option}=")
@@ -903,6 +917,16 @@ if getattr(cli_args, "fit_method", None) is not None:
     if fit_script != "fit_spectra_jaxsedfit_joint.py":
         parser.error("--fit-method is supported only with fit_spectra_jaxsedfit_joint.py")
     joint_prediction_args.extend(["--fit-method", cli_args.fit_method])
+pjrt_nproc = getattr(cli_args, "pjrt_nproc", None)
+if pjrt_nproc is not None:
+    if fit_script != "fit_spectra_jaxsedfit_joint.py":
+        parser.error("--pjrt-nproc is supported only with fit_spectra_jaxsedfit_joint.py")
+    if cli_args.nuts_chains > 1 and pjrt_nproc <= cli_args.nuts_chains:
+        parser.error(
+            f"--pjrt-nproc {pjrt_nproc} <= --nuts-chains {cli_args.nuts_chains}: the NUTS "
+            "gradient callbacks would hold every pool thread and deadlock"
+        )
+pjrt_nproc_export = f'export PJRT_NPROC="{pjrt_nproc}"\n' if pjrt_nproc is not None else ""
 xla_memory_saving_export = (
     'export QVC_XLA_MEMORY_SAVING="1"\n' if getattr(cli_args, "xla_memory_saving", False) else ""
 )
@@ -1398,6 +1422,7 @@ submission = submission_record(
             "nproc": nproc,
             "chunk_size": chunk_size,
             "python_bin": python_bin,
+            **({"pjrt_nproc": pjrt_nproc} if pjrt_nproc is not None else {}),
         },
         "nuts": {
             "warmup": cli_args.nuts_warmup,
@@ -1448,7 +1473,7 @@ export {PROVENANCE_ENV}="{encoded_submission}"
 export TASK_ID="${{SLURM_ARRAY_TASK_ID:-0}}"
 
 export JAX_ENABLE_X64="True"
-{xla_memory_saving_export}export QT_QPA_PLATFORM="offscreen"
+{xla_memory_saving_export}{pjrt_nproc_export}export QT_QPA_PLATFORM="offscreen"
 export NUM_CORES="${{CPUS_PER_TASK}}"
 export QVC_DATA_DIR="${{QVC_DATA_DIR}}"
 
