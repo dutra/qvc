@@ -36,6 +36,10 @@ def test_laplace_recovers_gaussian_posterior_and_centre_is_map():
     assert diag["laplace_n_dim"] == 2
     assert diag["laplace_n_eigen_floored"] == 0
     assert diag["laplace_grad_norm"] < 1e-4
+    assert diag["laplace_n_eigen_nonpositive"] == 0
+    assert set(diag["laplace_extra_draws"]) == {0.1, 0.01}
+    # same random numbers at another floor: no eigenvalue is below 0.1 here, so the draws are identical
+    assert np.allclose(diag["laplace_extra_draws"][0.1]["latent"], x)
     summary = fit_lc.summarize_final_hubble_nuts_posterior(
         {"log_sigma_uv": samples_per_chain["latent"]}, fit_method="laplace", heading="test")
     assert "log_sigma_uv" in summary
