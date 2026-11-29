@@ -181,6 +181,24 @@ def frozen_selection_problem(inputs):
     return None
 
 
+def frozen_variant_problem(inputs):
+    """Return why a recorded frozen --config-variant copy is unusable, or None."""
+    frozen = (inputs or {}).get("config_variant_frozen_path")
+    if not frozen:
+        return None
+    frozen = Path(frozen)
+    if not frozen.is_file():
+        return f"its frozen config variant {frozen} is missing"
+    recorded = inputs.get("config_variant_sha256")
+    actual = hashlib.sha256(frozen.read_bytes()).hexdigest()
+    if actual != recorded:
+        return (
+            f"its frozen config variant {frozen} changed after submission "
+            f"(sha256 {actual}, recorded {recorded})"
+        )
+    return None
+
+
 def load_retry_artifacts(job_name):
     submit_dir = REPO_ROOT / "hpc_scripts" / "submit" / "jaxqsofit"
     saved_script = submit_dir / f"submit_{job_name}.sbatch"
@@ -316,7 +334,11 @@ def format_array_spec(task_ids):
 def retry_unsuccessful_tasks(job_name):
     saved_script, num_tasks = load_retry_artifacts(job_name)
     saved_inputs = saved_submission_inputs(saved_script.read_text(encoding="utf-8"))
-    problem = frozen_selection_problem(saved_inputs) or recorded_photometry_problem(saved_inputs)
+    problem = (
+        frozen_selection_problem(saved_inputs)
+        or frozen_variant_problem(saved_inputs)
+        or recorded_photometry_problem(saved_inputs)
+    )
     if problem:
         raise ValueError(
             f"Refusing to retry {job_name}: {problem}; the retried tasks would fit "
@@ -564,8 +586,10 @@ parser.add_argument(
     action="store_true",
     default=argparse.SUPPRESS,
     help=(
-        "Pass --xla-memory-saving to fit_spectra_jaxsedfit_joint.py (memory-saving "
-        "XLA flag; needs nproc 1). Absent: not passed."
+        "Memory-saving XLA flag for the fits: the job exports QVC_XLA_MEMORY_SAVING=1 "
+        "(read by qvc.spectra.fit_spectra when it sets XLA_FLAGS at import) and passes "
+        "--xla-memory-saving, which makes the fitter refuse to run if the flag is not "
+        "active. Absent: neither."
     ),
 )
 parser.add_argument(
@@ -879,8 +903,9 @@ if getattr(cli_args, "fit_method", None) is not None:
     if fit_script != "fit_spectra_jaxsedfit_joint.py":
         parser.error("--fit-method is supported only with fit_spectra_jaxsedfit_joint.py")
     joint_prediction_args.extend(["--fit-method", cli_args.fit_method])
-if getattr(cli_args, "xla_memory_saving", False) and nproc != 1:
-    parser.error("--xla-memory-saving requires nproc 1 in the settings block")
+xla_memory_saving_export = (
+    'export QVC_XLA_MEMORY_SAVING="1"\n' if getattr(cli_args, "xla_memory_saving", False) else ""
+)
 if cli_args.require_sed_photometry and fit_script != "fit_spectra_jaxsedfit_joint.py":
     parser.error("--require-sed-photometry is supported only with fit_spectra_jaxsedfit_joint.py")
 if cli_args.require_sed_photometry and cli_args.resume_only:
@@ -1010,6 +1035,12 @@ if resume_dir:
             file=sys.stderr,
         )
     else:
+        if resumed_inputs.get("config_variant_sha256"):
+            parser.error(
+                f"--resume {resume_run_name}: that run used --config-variant, which "
+                "resume does not support (the resumed rows would lose the variant). "
+                "Start a fresh run."
+            )
         problem = frozen_selection_problem(resumed_inputs)
         if problem:
             parser.error(
@@ -1417,7 +1448,7 @@ export {PROVENANCE_ENV}="{encoded_submission}"
 export TASK_ID="${{SLURM_ARRAY_TASK_ID:-0}}"
 
 export JAX_ENABLE_X64="True"
-export QT_QPA_PLATFORM="offscreen"
+{xla_memory_saving_export}export QT_QPA_PLATFORM="offscreen"
 export NUM_CORES="${{CPUS_PER_TASK}}"
 export QVC_DATA_DIR="${{QVC_DATA_DIR}}"
 

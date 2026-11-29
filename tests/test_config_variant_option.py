@@ -65,17 +65,60 @@ def test_parse_args_without_the_options_adds_no_attributes(tmp_path):
     assert args.allow_missing_reference_chi2 is False  # pre-existing option, unchanged
 
 
-def test_xla_flags_untouched_without_the_option(tmp_path, monkeypatch):
-    monkeypatch.setenv("XLA_FLAGS", "--xla_force_host_platform_device_count=1")
+def _import_flags(env_extra, code):
+    """Import qvc.spectra.fit_spectra in a fresh Python with the given environment; run code."""
+    env = {k: v for k, v in os.environ.items() if k not in ("XLA_FLAGS", "QVC_XLA_MEMORY_SAVING")}
+    env.update(NUM_CORES="2", PYTHONPATH=os.pathsep.join(sys.path), **env_extra)
+    return subprocess.run([sys.executable, "-c", "import qvc.spectra.fit_spectra as F; " + code],
+                          env=env, capture_output=True, text=True, check=False)
+
+
+def test_fit_spectra_xla_flags_default_unchanged():
+    from qvc.spectra import fit_spectra as F
+
+    assert F.xla_flags_for(4, {}) == "--xla_force_host_platform_device_count=4"
+    assert F.xla_flags_for(4, {"XLA_FLAGS": "--foo", "QVC_XLA_MEMORY_SAVING": "0"}) == (
+        "--xla_force_host_platform_device_count=4")
+    assert F.xla_flags_for(4, {"XLA_FLAGS": "--foo --xla_force_host_platform_device_count=9",
+                               "QVC_XLA_MEMORY_SAVING": "1"}) == (
+        "--foo --xla_force_host_platform_device_count=4 " + F.XLA_MEMORY_SAVING_FLAG)
+    out = _import_flags({}, "import os; print(os.environ['XLA_FLAGS'])")
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip().splitlines()[-1] == "--xla_force_host_platform_device_count=2"
+
+
+def test_memory_saving_flags_reach_xla():
+    """The kept flags really reach XLA: an unknown flag kept by the opt-in path makes the XLA
+    backend abort at start-up; on the default path the same flag is overwritten and JAX starts."""
+    pytest.importorskip("jax")
+    code = "import jax, os; print(jax.device_count(), os.environ['XLA_FLAGS'])"
+    bogus = {"XLA_FLAGS": "--xla_qvc_no_such_flag_for_test=1"}
+    on = _import_flags({**bogus, "QVC_XLA_MEMORY_SAVING": "1"}, code)
+    assert on.returncode != 0 and "xla_qvc_no_such_flag_for_test" in (on.stderr + on.stdout)
+    off = _import_flags(bogus, code)
+    assert off.returncode == 0, off.stderr
+    assert off.stdout.split()[-2:] == ["2", "--xla_force_host_platform_device_count=2"]
+    good = _import_flags({"QVC_XLA_MEMORY_SAVING": "1"}, code)
+    assert good.returncode == 0, good.stderr
+    from qvc.spectra import fit_spectra as F
+
+    assert good.stdout.strip().endswith(F.XLA_MEMORY_SAVING_FLAG) and good.stdout.split()[0] == "2"
+
+
+def test_wrapper_option_refuses_when_the_flag_is_not_active(tmp_path, monkeypatch):
+    from qvc.spectra import fit_spectra as F
+
     calls = []
-    monkeypatch.setattr(joint, "run_fit", lambda args: calls.append(os.environ["XLA_FLAGS"]))
+    monkeypatch.setattr(joint, "run_fit", lambda args: calls.append(1))
     monkeypatch.setattr(sys, "argv", ["x", *_common(tmp_path), "--output-dir", str(tmp_path / "o"),
-                                      "--fig-dir", str(tmp_path / "f")])
+                                      "--fig-dir", str(tmp_path / "f"), "--xla-memory-saving"])
+    monkeypatch.setenv("XLA_FLAGS", "--xla_force_host_platform_device_count=1")
+    with pytest.raises(SystemExit, match="QVC_XLA_MEMORY_SAVING=1"):
+        joint.main()
+    assert calls == []
+    monkeypatch.setenv("XLA_FLAGS", "--xla_force_host_platform_device_count=1 " + F.XLA_MEMORY_SAVING_FLAG)
     joint.main()
-    assert calls == ["--xla_force_host_platform_device_count=1"]
-    monkeypatch.setattr(sys, "argv", [*sys.argv, "--xla-memory-saving"])
-    joint.main()
-    assert calls[-1] == "--xla_force_host_platform_device_count=1 " + joint.XLA_MEMORY_SAVING_FLAG
+    assert calls == [1]
 
 
 def test_built_config_is_identical_when_the_option_is_absent(tmp_path, monkeypatch):
@@ -123,12 +166,50 @@ def test_config_variant_sets_fields_priors_and_masks(tmp_path):
     "variant, message",
     [({"sett": {}}, "unknown keys"), ({"set": []}, "must be an object"),
      ({"agn_priors": {"uv_slope": {"dist": "Cauchy"}}}, "unsupported prior"),
-     ({"mask_rest": [[3.0, 2.0]]}, "lo < hi"), ([1, 2], "JSON object")],
+     ({"mask_rest": [[3.0, 2.0]]}, "lo < hi"), ([1, 2], "JSON object"),
+     ({"set": {"agn.no_such_field": 1}}, "no config field agn.no_such_field"),
+     ({"set": {"nosection.x": 1}}, "no config field nosection.x"),
+     ({"set": {"agn.fit_lines.x": 1}}, "is not a config section"),
+     ({"agn_priors": {"no_such_prior": {"dist": "Normal", "loc": 0, "scale": 1}}}, "no prior_config.agn field"),
+     ({"agn_priors": {"uv_slope": {"dist": "Normal"}}}, "bad prior"),
+     ({"agn_priors": {"uv_slope": 3}}, "must be objects"),
+     ({"mask_rest": [["a", 2.0]]}, "lo < hi"), ({"mask_rest": 5}, "list of")],
 )
 def test_load_config_variant_rejects_bad_files(tmp_path, variant, message):
     path = tmp_path / "bad.json"
     path.write_text(json.dumps(variant))
     with pytest.raises(ValueError, match=message):
+        joint.load_config_variant(path)
+
+
+def test_malformed_json_gives_a_clean_error(tmp_path):
+    path = tmp_path / "bad.json"
+    path.write_text("{not json")
+    with pytest.raises(ValueError, match="not valid JSON"):
+        joint.load_config_variant(path)
+    with pytest.raises(SystemExit) as exit_info:
+        joint.parse_args([*_common(tmp_path), "--config-variant", str(path)])
+    assert exit_info.value.code == 2
+    path.write_bytes(b"\xff\xfe")
+    with pytest.raises(ValueError, match="UTF-8"):
+        joint.load_config_variant(path)
+
+
+def test_the_real_variants_pass_the_name_check(tmp_path):
+    """The two variant files the sample runs use (written here as in the run folders)."""
+    pytest.importorskip("jaxsedfit")
+    no_fe_jitter = {"set": {"likelihood.spectrum_jitter_priors": {"frac_fe_jitter": {"dist": "Delta", "value": 0.0}}}}
+    combo = {"set": {"agn.feii_group_windows": [[2200.0, 2600.0]], "agn.feii_group_log_scale_sigma": 1.0,
+                     "likelihood.spectrum_jitter_priors": {"frac_fe_jitter": {"dist": "Delta", "value": 0.0}}},
+             "spectral_feature_priors": {"balmer_te": {"dist": "TruncatedNormal", "loc": 1.5e4, "scale": 5e3}}}
+    import dataclasses
+    import jaxsedfit
+
+    if "feii_group_windows" not in {f.name for f in dataclasses.fields(jaxsedfit.AGNConfig)}:
+        pytest.skip("installed jaxsedfit lacks the opt-in Fe II group option")
+    for name, v in (("nofejit", no_fe_jitter), ("combo", combo)):
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(v))
         joint.load_config_variant(path)
 
 
@@ -151,8 +232,8 @@ def test_parse_args_checks_the_variant_and_refuses_resume(tmp_path):
     (tmp_path / "old" / "all").mkdir(parents=True)
     with pytest.raises(SystemExit):
         joint.parse_args([*_common(tmp_path), "--config-variant", str(good), "--resume", str(tmp_path / "old/all")])
-    with pytest.raises(SystemExit):
-        joint.parse_args([*_common(tmp_path), "--xla-memory-saving", "--nproc", "2"])
+    # worker processes re-import fit_spectra with the inherited QVC_XLA_MEMORY_SAVING, so nproc > 1 is fine
+    assert joint.parse_args([*_common(tmp_path), "--xla-memory-saving", "--nproc", "2"]).xla_memory_saving
 
 
 def test_provenance_records_path_hash_and_compact_content(tmp_path):
@@ -223,6 +304,7 @@ def test_launcher_forwards_a_frozen_variant_and_the_flags(tmp_path, monkeypatch)
     root, script_path, result = _launch(tmp_path, "--config-variant", str(variant),
                                         "--allow-missing-reference-chi2", "--xla-memory-saving",
                                         "--fit-method", "optax")
+    assert 'export QVC_XLA_MEMORY_SAVING="1"\n' in L._only_sbatch(root).read_text()
     assert result.returncode == 0, result.stderr
     saved = L._only_sbatch(root)
     generated = saved.read_text()
@@ -262,3 +344,43 @@ def test_launcher_refuses_variant_with_resume(tmp_path):
                           "--config-variant", str(variant))
     assert result.returncode != 0
     assert "--config-variant cannot be combined with --resume" in result.stderr
+
+
+def test_launcher_default_job_does_not_export_the_memory_flag(tmp_path):
+    root, _, result = _launch(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "QVC_XLA_MEMORY_SAVING" not in L._only_sbatch(root).read_text()
+
+
+def test_retry_refuses_a_changed_or_missing_frozen_variant(tmp_path):
+    variant = tmp_path / "variant.json"
+    variant.write_text(json.dumps({"comment": "x"}))
+    root, script_path, csv_path, calls_path, env = L._fresh_workspace(tmp_path)
+    L._use_full_qvc_package(root)
+    old = L._original_run(root, script_path, csv_path, env, "orig", "--config-variant", str(variant))
+    L._write_fake_sacct(root, old)
+    frozen = root / "hpc_scripts/submit/jaxqsofit" / f"{old}_config_variant.json"
+    variant.write_text(json.dumps({"comment": "edited original: does not matter"}))
+    retried = L._run_fresh(root, script_path, env, "--retry", old)
+    assert retried.returncode == 0, retried.stderr
+    frozen.chmod(0o644)
+    frozen.write_text(json.dumps({"comment": "y"}))
+    altered = L._run_fresh(root, script_path, env, "--retry", old)
+    assert altered.returncode != 0 and "frozen config variant" in altered.stderr
+    assert "changed after submission" in altered.stderr
+    frozen.unlink()
+    missing = L._run_fresh(root, script_path, env, "--retry", old)
+    assert missing.returncode != 0 and "is missing" in missing.stderr
+    assert len(L._sbatch_calls(calls_path)) == 2
+
+
+def test_resume_of_a_variant_run_is_refused(tmp_path):
+    variant = tmp_path / "variant.json"
+    variant.write_text(json.dumps({"comment": "x"}))
+    root, script_path, csv_path, _, env = L._fresh_workspace(tmp_path)
+    L._use_full_qvc_package(root)
+    old = L._original_run(root, script_path, csv_path, env, "orig", "--config-variant", str(variant))
+    result = L._run_fresh(root, script_path, env, "--chisq-csv", str(csv_path), "--description", "res",
+                          "--resume", old)
+    assert result.returncode != 0
+    assert "used --config-variant" in result.stderr

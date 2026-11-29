@@ -1914,7 +1914,12 @@ def load_config_variant(path):
     key = (str(path), hashlib.sha256(raw).hexdigest())
     if key in _CONFIG_VARIANT_CACHE:
         return _CONFIG_VARIANT_CACHE[key]
-    variant = json.loads(raw.decode("utf-8"))
+    try:
+        variant = json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"--config-variant {path}: not UTF-8 text ({exc})") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"--config-variant {path}: not valid JSON ({exc})") from exc
     if not isinstance(variant, dict):
         raise ValueError(f"--config-variant {path}: top level must be a JSON object")
     unknown = set(variant) - CONFIG_VARIANT_KEYS
@@ -1924,12 +1929,75 @@ def load_config_variant(path):
         if name in variant and not isinstance(variant[name], dict):
             raise ValueError(f"--config-variant {path}: '{name}' must be an object")
     for spec in (variant.get("agn_priors") or {}).values():
-        _config_variant_dist(spec)  # fail early on an unsupported distribution
-    for item in variant.get("mask_rest") or []:
-        if len(item) != 2 or not float(item[0]) < float(item[1]):
+        if not isinstance(spec, dict):
+            raise ValueError(f"--config-variant {path}: agn_priors entries must be objects")
+        try:
+            _config_variant_dist(spec)  # fail early on an unsupported distribution
+        except (KeyError, TypeError) as exc:
+            raise ValueError(f"--config-variant {path}: bad prior {spec!r} ({exc})") from exc
+    _check_config_variant_names(variant, path)
+    mask_rest = variant.get("mask_rest") or []
+    if not isinstance(mask_rest, list):
+        raise ValueError(f"--config-variant {path}: mask_rest must be a list of [lo, hi]")
+    for item in mask_rest:
+        try:
+            ok = len(item) == 2 and float(item[0]) < float(item[1])
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
             raise ValueError(f"--config-variant {path}: mask_rest entries must be [lo, hi] with lo < hi")
     _CONFIG_VARIANT_CACHE[key] = variant
     return variant
+
+
+def _dataclass_of(hint):
+    """The dataclass in a type hint (unwrapping Optional / Union), else None."""
+    import dataclasses
+    import typing
+
+    if dataclasses.is_dataclass(hint):
+        return hint
+    for arg in typing.get_args(hint):
+        if dataclasses.is_dataclass(arg):
+            return arg
+    return None
+
+
+def _check_config_variant_names(variant, path):
+    """Refuse dotted "set" names and agn_priors names that are not FitConfig fields.
+
+    Checked against jaxsedfit's dataclass definitions, so a typo is refused before
+    submission instead of failing every object at fit time.
+    """
+    import dataclasses
+    import typing
+
+    try:
+        from jaxsedfit import FitConfig
+    except ImportError as exc:
+        raise ValueError(f"--config-variant {path}: cannot import jaxsedfit to check field names ({exc})") from exc
+    for dotted in variant.get("set") or {}:
+        cls = FitConfig
+        parts = str(dotted).split(".")
+        for i, part in enumerate(parts):
+            names = {f.name for f in dataclasses.fields(cls)}
+            if part not in names:
+                raise ValueError(f"--config-variant {path}: no config field {dotted}")
+            if i < len(parts) - 1:
+                cls = _dataclass_of(typing.get_type_hints(cls)[part])
+                if cls is None:
+                    raise ValueError(f"--config-variant {path}: {'.'.join(parts[:i + 1])} is not a config section")
+    if variant.get("spectral_feature_priors"):
+        from jaxsedfit import AGNConfig
+
+        if "spectral_feature_priors" not in {f.name for f in dataclasses.fields(AGNConfig)}:
+            raise ValueError(f"--config-variant {path}: the installed jaxsedfit has no AGNConfig.spectral_feature_priors")
+    if variant.get("agn_priors"):
+        agn_priors = _dataclass_of(typing.get_type_hints(_dataclass_of(typing.get_type_hints(FitConfig)["prior_config"]))["agn"])
+        names = {f.name for f in dataclasses.fields(agn_priors)}
+        for name in variant["agn_priors"]:
+            if name not in names:
+                raise ValueError(f"--config-variant {path}: no prior_config.agn field {name}")
 
 
 def _config_variant_dist(spec):
@@ -4448,9 +4516,9 @@ def parse_args(argv=None):
         action="store_true",
         default=argparse.SUPPRESS,
         help=(
-            "Append --xla_disable_hlo_passes=simplify-while-loops to XLA_FLAGS before "
-            "the first fit (lower peak memory). Requires --nproc 1. Absent: XLA_FLAGS "
-            "is left as set at import."
+            "Require the memory-saving XLA flag (--xla_disable_hlo_passes=simplify-while-loops), "
+            "which qvc.spectra.fit_spectra adds at import when QVC_XLA_MEMORY_SAVING=1 is set "
+            "before Python starts; refuse to run when it is not active. Absent: no check."
         ),
     )
     parser.add_argument("--spectrum-scale-prior-sigma-dex", type=float, default=0.1)
@@ -4663,25 +4731,27 @@ def parse_args(argv=None):
             parser.error("--config-variant cannot be combined with --resume.")
         try:
             load_config_variant(args.config_variant)
-        except (OSError, ValueError) as exc:
+        except Exception as exc:  # any malformed file: a clean argparse error, not a traceback
             parser.error(f"--config-variant rejected: {exc}")
-    if getattr(args, "xla_memory_saving", False) and args.nproc != 1:
-        parser.error("--xla-memory-saving requires --nproc 1 (worker processes reset XLA_FLAGS at import).")
     args.dense_mass = {"true": True, "false": False}.get(args.dense_mass, args.dense_mass)
     return args
 
 
-XLA_MEMORY_SAVING_FLAG = "--xla_disable_hlo_passes=simplify-while-loops"
+def require_xla_memory_saving():
+    """--xla-memory-saving: check that the memory-saving flag reached XLA_FLAGS at import.
 
-
-def apply_xla_memory_saving():
-    """Append the memory-saving XLA flag (fit_spectra overwrites XLA_FLAGS at import)."""
+    The flag must be requested with QVC_XLA_MEMORY_SAVING=1 before Python starts;
+    qvc.spectra.fit_spectra then adds it when it sets XLA_FLAGS, before JAX starts.
+    """
     import os
 
-    current = os.environ.get("XLA_FLAGS", "")
-    if XLA_MEMORY_SAVING_FLAG not in current.split():
-        os.environ["XLA_FLAGS"] = (current + " " + XLA_MEMORY_SAVING_FLAG).strip()
-    return os.environ["XLA_FLAGS"]
+    flags = os.environ.get("XLA_FLAGS", "").split()
+    if legacy.XLA_MEMORY_SAVING_FLAG not in flags:
+        raise SystemExit(
+            "--xla-memory-saving: the memory-saving XLA flag is not active; start Python "
+            f"with {legacy.XLA_MEMORY_SAVING_ENV}=1 (setting it later has no effect)."
+        )
+    return " ".join(flags)
 
 
 def main():
@@ -4692,7 +4762,7 @@ def main():
         legacy.run_download(args)
     else:
         if getattr(args, "xla_memory_saving", False):
-            apply_xla_memory_saving()
+            require_xla_memory_saving()
         run_fit(args)
 
 
