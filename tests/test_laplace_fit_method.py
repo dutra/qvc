@@ -191,6 +191,47 @@ def test_fresh_laplace_fit_fills_the_catalog_from_the_draws(monkeypatch, tmp_pat
     record = read_hdf5_provenance(result["fit_result_path"])
     record = record.get("current", record)
     assert record["laplace"]["laplace_num_draws"] == 4
+    assert record["laplace"]["laplace_hessian_min_eigenvalue"] == 0.5
+    assert joint.saved_laplace_min_eigenvalue(result["fit_result_path"]) == 0.5
+
+
+@pytest.mark.parametrize("saved, requested, refused", [
+    ("laplace", "optax+nuts", True), ("optax+nuts", "laplace", True), ("optax", "laplace", True),
+    ("laplace", "laplace", False), ("optax+nuts", "optax+nuts", False), ("optax", "optax+nuts", False),
+    ("nuts", "optax", False),
+])
+def test_resume_refuses_mixing_laplace_with_another_method(saved, requested, refused):
+    config = SimpleNamespace(inference=SimpleNamespace(method=saved))
+    args = SimpleNamespace(fit_method=requested)
+    if refused:
+        with pytest.raises(joint.IncompatibleFitMethodResumeError, match="mix posterior methods"):
+            joint.check_resume_fit_method(config, args, "bundle.h5")
+    else:
+        joint.check_resume_fit_method(config, args, "bundle.h5")
+
+
+def test_hybrid_resume_does_not_fall_back_to_a_fresh_fit_on_a_method_mismatch(monkeypatch, tmp_path):
+    rec = _run_record()
+    args = _hybrid_args(tmp_path)
+    args.fit_method = "laplace"
+    source = joint.posterior_bundle_path(args.resume, rec)
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"x")
+
+    def refuse(*a, **k):
+        raise joint.IncompatibleFitMethodResumeError("mix posterior methods")
+
+    monkeypatch.setattr(joint, "_run_resumed_fit", refuse)
+    monkeypatch.setattr(joint, "run_one_fit", lambda *a, **k: pytest.fail("fresh fallback started"))
+    with pytest.raises(joint.IncompatibleFitMethodResumeError):
+        joint.run_hybrid_fit(rec, args)
+
+
+def test_saved_laplace_min_eigenvalue_is_nan_without_a_record(tmp_path):
+    path = tmp_path / "b.h5"
+    with h5py.File(path, "w"):
+        pass
+    assert np.isnan(joint.saved_laplace_min_eigenvalue(path))
 
 
 # ---------------------------------------------------------------- launcher
@@ -243,3 +284,18 @@ def test_launcher_forwards_laplace(tmp_path, monkeypatch):
 def test_launcher_rejects_unknown_method(tmp_path):
     root, _, result = _launch(tmp_path, "--fit-method", "svi")
     assert result.returncode != 0 and "invalid choice" in result.stderr
+
+
+@pytest.mark.parametrize("old_method, new_method, refused", [
+    ("laplace", None, True), (None, "laplace", True), ("optax", "laplace", True),
+    ("laplace", "laplace", False), (None, None, False), ("optax", None, False),
+])
+def test_launcher_resume_refuses_a_different_method_with_laplace(tmp_path, old_method, new_method, refused):
+    root, script_path, csv_path, _, env = L._fresh_workspace(tmp_path)
+    L._use_full_qvc_package(root)
+    old = L._original_run(root, script_path, csv_path, env, "orig",
+                          *(("--fit-method", old_method) if old_method else ()))
+    result = L._run_fresh(root, script_path, env, "--chisq-csv", str(csv_path), "--description", "res",
+                          "--resume", old, *(("--fit-method", new_method) if new_method else ()))
+    assert ("posterior methods" in result.stderr) is refused
+    assert (result.returncode != 0) is refused, result.stderr

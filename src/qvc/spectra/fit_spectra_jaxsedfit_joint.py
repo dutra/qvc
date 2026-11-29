@@ -127,6 +127,10 @@ class IncompatibleBalmerContinuumResumeError(RuntimeError):
     """Raised when a resume bundle disagrees with the active BC policy."""
 
 
+class IncompatibleFitMethodResumeError(RuntimeError):
+    """Raised when a resume would mix Laplace draws with another method's draws."""
+
+
 def requested_agn_options(args):
     """Return the explicitly requested prediction-only AGN options."""
     options = {}
@@ -2129,6 +2133,35 @@ def laplace_fit_columns(args, fitter=None):
     return out
 
 
+def check_resume_fit_method(config, args, source_path):
+    """Refuse a resume whose --fit-method differs from the bundle's, when Laplace is involved.
+
+    Only pairs with "laplace" on one side are refused, so resumes of MAP and NUTS
+    bundles behave exactly as before.
+    """
+    saved = str(getattr(getattr(config, "inference", None), "method", "") or "").lower()
+    requested = str(getattr(args, "fit_method", "") or "").lower()
+    if "laplace" in (saved, requested) and saved != requested:
+        raise IncompatibleFitMethodResumeError(
+            f"Posterior bundle {source_path} was made with method {saved!r}, this run "
+            f"requests --fit-method {requested!r}; resumed rows would mix posterior "
+            "methods. Pass the bundle's method or start a fresh run."
+        )
+
+
+def saved_laplace_min_eigenvalue(source_path):
+    """Smallest Hessian eigenvalue recorded in a Laplace bundle's provenance, else NaN."""
+    try:
+        record = read_hdf5_provenance(source_path) or {}
+    except (OSError, ValueError):
+        return np.nan
+    value = (record.get("laplace") or {}).get("laplace_hessian_min_eigenvalue")
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return np.nan
+
+
 def reference_chi2_provenance(config):
     """Return the reference-chi-square variance floors a prediction used."""
     likelihood = config.likelihood
@@ -3079,6 +3112,7 @@ def annotate_posterior_bundle(
     event_type="fit",
     source_path=None,
     sampled_agn_options=None,
+    laplace_min_eigenvalue=None,
 ):
     """Attach QVC provenance after JAXSEDFit has finished writing its bundle."""
     path = verify_new_posterior_bundle(path)
@@ -3105,6 +3139,8 @@ def annotate_posterior_bundle(
         record["config_variant"] = config_variant_provenance(args.config_variant)
     if uses_laplace(args):
         record["laplace"] = laplace_settings(args)
+        value = np.nan if laplace_min_eigenvalue is None else float(laplace_min_eigenvalue)
+        record["laplace"]["laplace_hessian_min_eigenvalue"] = value if np.isfinite(value) else None
     previous = None
     if source_path:
         try:
@@ -3847,6 +3883,11 @@ def run_one_fit(
                 rec,
                 event_type=execution_mode,
                 source_path=resumed_from_path or None,
+                **(
+                    {"laplace_min_eigenvalue": result["laplace_hessian_min_eigenvalue"]}
+                    if uses_laplace(args)
+                    else {}
+                ),
             )
         result["sed_fig_path"] = (
             str(sed_figure_path(args.fig_dir, rec)) if args.save_fig else ""
@@ -3920,6 +3961,9 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
         redshift=rec["z"],
     )
     config = fitter.config
+    check_resume_fit_method(config, args, source_path)
+    if uses_laplace(args):
+        result["laplace_hessian_min_eigenvalue"] = saved_laplace_min_eigenvalue(source_path)
     saved_name = str(config.observation.object_id)
     expected_name = joint_saved_name(rec)
     if saved_name != expected_name:
@@ -4102,6 +4146,11 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
                 event_type="resume",
                 source_path=source_path,
                 sampled_agn_options=sampled_options,
+                **(
+                    {"laplace_min_eigenvalue": result["laplace_hessian_min_eigenvalue"]}
+                    if uses_laplace(args)
+                    else {}
+                ),
             )
         )
     else:
@@ -4153,6 +4202,7 @@ def run_hybrid_fit(rec, args):
         IncompatibleHostCaptureResumeError,
         IncompatibleBALResumeError,
         IncompatibleBalmerContinuumResumeError,
+        IncompatibleFitMethodResumeError,
         M2500ReconstructionError,
     ):
         raise

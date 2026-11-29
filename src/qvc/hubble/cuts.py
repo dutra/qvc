@@ -511,6 +511,16 @@ AGN_TIER2_PARAMETER_CUTS = (
 
 # Tier-1 convergence diagnostics are mandatory when Tier 1 is active.
 ALLOW_MISSING_SCALAR_CUT_COLUMNS = frozenset()
+# Spectral fit method per row (spectra catalogues from --fit-method laplace
+# carry it; older catalogues lack it). Laplace draws have no chains, so their
+# spectral R-hat columns are NaN by construction: those two cuts pass NaN for
+# rows with fit_method == "laplace" only. Every other row, and any finite
+# value, is cut exactly as before.
+FIT_METHOD_COLUMN = "fit_method"
+NO_CHAIN_FIT_METHODS = frozenset({"laplace"})
+NO_CHAIN_EXEMPT_RHAT_COLUMNS = frozenset(
+    {"m_2500_dereddened_rhat", "m_2500_attenuated_model_rhat"}
+)
 
 # Fixed-definition ("reference") chi-square columns written by the joint
 # spectra wrapper (jaxsedfit ``*_chi2_ref`` sites). The stored columns use the

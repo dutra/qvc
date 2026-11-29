@@ -138,6 +138,18 @@ def saved_submission_inputs(script_content):
     return inputs if isinstance(inputs, dict) else None
 
 
+def saved_submission_fit_method(script_content):
+    """Return the --fit-method a saved script's run used (the fitter's default when not given), or None."""
+    try:
+        record = decode_record(parse_saved_export(script_content, PROVENANCE_ENV))
+    except ValueError:
+        return None
+    wrapper_args = ((record or {}).get("resolved") or {}).get("wrapper_args")
+    if not isinstance(wrapper_args, dict):
+        return None
+    return str(wrapper_args.get("fit_method") or "optax+nuts")
+
+
 def file_sha256(path):
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
@@ -1060,6 +1072,20 @@ if resume_dir:
             file=sys.stderr,
         )
     else:
+        # Laplace draws and NUTS/MAP draws must not be mixed in one catalogue:
+        # resumed rows keep the method their bundles were made with.
+        resumed_fit_method = saved_submission_fit_method(resumed_script.read_text(encoding="utf-8"))
+        this_fit_method = getattr(cli_args, "fit_method", None) or "optax+nuts"
+        if (
+            resumed_fit_method is not None
+            and "laplace" in (resumed_fit_method, this_fit_method)
+            and resumed_fit_method != this_fit_method
+        ):
+            parser.error(
+                f"--resume {resume_run_name} used --fit-method {resumed_fit_method}, this run "
+                f"{this_fit_method}; resumed and fresh fallback rows would use different "
+                "posterior methods. Pass the same --fit-method or start a fresh run."
+            )
         if resumed_inputs.get("config_variant_sha256"):
             parser.error(
                 f"--resume {resume_run_name}: that run used --config-variant, which "
