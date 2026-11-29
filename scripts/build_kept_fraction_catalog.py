@@ -27,6 +27,9 @@ Treatments (presets; numbers from the figure-26 fit, log entry 32-K):
                       outside: Mg II x1.0, C IV + C III] x0.5, Lya + UV x0.9, Balmer lines x0.5;
                       responsivities Fe II 0.05, Balmer continuum 0.85, Mg II 0.30, C IV + C III] 0.55,
                       Lya + UV 0.54, Balmer lines 0.60.
+  fe2                 baseline with the Fe II amount x2 (tune_amounts_responsivities.py, 29 Nov).
+  fe2_rfe0_mg13_civ07 Fe II amount x2 with responsivity 0, Mg II x1.3, C IV + C III] x0.7 (all redshifts),
+                      other responsivities literature (tune_amounts_responsivities.py, 29 Nov).
 
 usage:
   PYTHONPATH=<repo>/src python scripts/build_kept_fraction_catalog.py --spectra-h5 SPEC.h5 --ids IDS.csv \
@@ -62,6 +65,16 @@ TREATMENTS = {
         amount_inside=dict(MgII=1.0, CIV_CIII=1.0, Lya_UV=1.0, Balmer=1.0),
         amount_outside=dict(MgII=1.0, CIV_CIII=1.0, Lya_UV=1.0, Balmer=1.0),
         responsivity=dict(feii=0.20, bc=1.0, MgII=0.45, CIV_CIII=0.40, Lya_UV=0.45, Balmer=0.45)),
+    "fe2": dict(
+        feii_amount=2.0,
+        amount_inside=dict(MgII=1.0, CIV_CIII=1.0, Lya_UV=1.0, Balmer=1.0),
+        amount_outside=dict(MgII=1.0, CIV_CIII=1.0, Lya_UV=1.0, Balmer=1.0),
+        responsivity=dict(feii=0.20, bc=1.0, MgII=0.45, CIV_CIII=0.40, Lya_UV=0.45, Balmer=0.45)),
+    "fe2_rfe0_mg13_civ07": dict(
+        feii_amount=2.0,
+        amount_inside=dict(MgII=1.3, CIV_CIII=0.7, Lya_UV=1.0, Balmer=1.0),
+        amount_outside=dict(MgII=1.3, CIV_CIII=0.7, Lya_UV=1.0, Balmer=1.0),
+        responsivity=dict(feii=0.0, bc=1.0, MgII=0.45, CIV_CIII=0.40, Lya_UV=0.45, Balmer=0.45)),
     "forced_best_change": dict(
         feii_amount=2.0,
         amount_inside=dict(MgII=1.3, CIV_CIII=0.7, Lya_UV=1.2, Balmer=1.0),
