@@ -2076,6 +2076,59 @@ def config_variant_provenance(path):
     }
 
 
+def uses_laplace(args):
+    """True when the run fits with jaxsedfit's Laplace approximation."""
+    return str(getattr(args, "fit_method", "") or "").lower() == "laplace"
+
+
+def laplace_settings(args):
+    """Settings of a --fit-method laplace run, or None for every other method.
+
+    jaxsedfit's ``JAXSEDFit.fit`` runs the same staged MAP as ``optax`` (same
+    steps, learning rate and seed), then draws ``inference.num_samples``
+    (= --nuts-samples) points from a Gaussian in unconstrained space with the
+    exact (``jax.hessian``) inverse Hessian as covariance. Eigenvalues below
+    the floor are raised to the floor. The draws use PRNGKey(seed + 2).
+    """
+    if not uses_laplace(args):
+        return None
+    try:
+        from jaxsedfit.approximate import _MIN_EIGENVALUE as floor
+    except Exception:  # older jaxsedfit: the floor is not importable
+        floor = np.nan
+    seed = int(getattr(args, "seed", 0))
+    return {
+        "fit_method": "laplace",
+        "laplace_num_draws": int(getattr(args, "nuts_samples")),
+        "laplace_hessian": "exact",
+        "laplace_hessian_eigenvalue_floor": float(floor),
+        "laplace_map_seed": seed,
+        "laplace_draw_seed": seed + 2,
+    }
+
+
+def laplace_fit_columns(args, fitter=None):
+    """Per-row Laplace columns; empty (no columns) unless --fit-method laplace.
+
+    ``laplace_hessian_min_eigenvalue`` is the smallest eigenvalue of the
+    Hessian of the negative log posterior in unconstrained space; below
+    ``laplace_hessian_eigenvalue_floor`` at least one direction was floored
+    (flat, non-convex, or unconverged MAP). NaN when unavailable (failed or
+    resumed rows).
+    """
+    settings = laplace_settings(args)
+    if settings is None:
+        return {}
+    out = dict(settings)
+    out["laplace_hessian_min_eigenvalue"] = np.nan
+    approx = getattr(fitter, "approx_result", None) if fitter is not None else None
+    if isinstance(approx, dict) and approx.get("method") == "laplace":
+        value = approx.get("hessian_min_eigenvalue")
+        if value is not None:
+            out["laplace_hessian_min_eigenvalue"] = float(value)
+    return out
+
+
 def reference_chi2_provenance(config):
     """Return the reference-chi-square variance floors a prediction used."""
     likelihood = config.likelihood
@@ -3050,6 +3103,8 @@ def annotate_posterior_bundle(
     )
     if getattr(args, "config_variant", None):
         record["config_variant"] = config_variant_provenance(args.config_variant)
+    if uses_laplace(args):
+        record["laplace"] = laplace_settings(args)
     previous = None
     if source_path:
         try:
@@ -3407,6 +3462,8 @@ def _base_result(rec, args, *, execution_mode, resumed_from_path=""):
     )
     result["_joint_psf_photometry_draws"] = None
     result["_joint_psf_photometry_provenance"] = None
+    # --fit-method laplace only: method, settings and Hessian diagnostic.
+    result.update(laplace_fit_columns(args))
     return result
 
 
@@ -3661,6 +3718,7 @@ def run_one_fit(
 
         fitter = JAXSEDFit(config)
         fit_result = fit_with_saved_initialization_plots(fitter, rec, args)
+        result.update(laplace_fit_columns(args, fitter))
         prediction = predict_catalog_posterior(
             fitter,
             kind="plot",
@@ -4368,6 +4426,8 @@ def run_fit(args):
     )
     if getattr(args, "config_variant", None):
         provenance["config_variant"] = config_variant_provenance(args.config_variant)
+    if uses_laplace(args):
+        provenance["laplace"] = laplace_settings(args)
     validate_m2500_catalog_rows(rows)
     write_joint_fit_results_hdf5(args.fpath_out, rows, provenance=provenance)
     successful = sum(bool(row.get("fit_ok", False)) for row in rows)
@@ -4472,7 +4532,15 @@ def parse_args(argv=None):
     parser.add_argument("--skip", type=int)
     parser.add_argument("--filter_sdss_name", nargs="+")
     parser.add_argument("--filter_object_id", nargs="+")
-    parser.add_argument("--fit-method", choices=("optax", "nuts", "optax+nuts"), default="optax+nuts")
+    parser.add_argument(
+        "--fit-method",
+        choices=("optax", "nuts", "optax+nuts", "laplace"),
+        default="optax+nuts",
+        help=(
+            "optax = MAP only; laplace = the same MAP, then --nuts-samples draws from "
+            "jaxsedfit's Laplace approximation (exact Hessian; no R-hat)."
+        ),
+    )
     parser.add_argument("--dsps-ssp-fn", default="data/ssp_data_continuum_fsps_v3.2_lgmet_age.h5")
     parser.add_argument("--wave-min", type=float, default=1250.0)
     parser.add_argument("--wave-max", type=float, default=8000.0)

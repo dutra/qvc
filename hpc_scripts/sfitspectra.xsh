@@ -574,11 +574,12 @@ parser.add_argument(
 )
 parser.add_argument(
     "--fit-method",
-    choices=("optax", "nuts", "optax+nuts"),
+    choices=("optax", "nuts", "optax+nuts", "laplace"),
     default=argparse.SUPPRESS,
     help=(
-        "Pass --fit-method to fit_spectra_jaxsedfit_joint.py (optax = MAP only). "
-        "Absent: not passed (the fitter's default, optax+nuts)."
+        "Pass --fit-method to fit_spectra_jaxsedfit_joint.py (optax = MAP only; "
+        "laplace = the same MAP, then --nuts-samples draws from jaxsedfit's Laplace "
+        "approximation). Absent: not passed (the fitter's default, optax+nuts)."
     ),
 )
 parser.add_argument(
