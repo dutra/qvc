@@ -47,7 +47,28 @@ except ValueError:
     print(f"Invalid NUM_CORES value '{num_cores}', falling back to os.cpu_count().")
     num_cores = os.cpu_count() or 1
 
-os.environ["XLA_FLAGS"] = f"--xla_force_host_platform_device_count={num_cores}"
+# Opt-in memory-saving XLA setting: QVC_XLA_MEMORY_SAVING=1 must be set before Python
+# starts (the JAX backend is initialized during these imports, so a later change of
+# XLA_FLAGS does not reach XLA). Unset (the default), XLA_FLAGS is set exactly as before.
+XLA_MEMORY_SAVING_ENV = "QVC_XLA_MEMORY_SAVING"
+XLA_MEMORY_SAVING_FLAG = "--xla_disable_hlo_passes=simplify-while-loops"
+
+
+def xla_flags_for(num_cores, environ):
+    """XLA_FLAGS this module sets at import."""
+    device_flag = f"--xla_force_host_platform_device_count={num_cores}"
+    if environ.get(XLA_MEMORY_SAVING_ENV, "") != "1":
+        return device_flag
+    # Keep the caller's other flags; replace any device-count flag; add the memory flag once.
+    kept = [
+        flag
+        for flag in environ.get("XLA_FLAGS", "").split()
+        if not flag.startswith("--xla_force_host_platform_device_count=") and flag != XLA_MEMORY_SAVING_FLAG
+    ]
+    return " ".join([*kept, device_flag, XLA_MEMORY_SAVING_FLAG])
+
+
+os.environ["XLA_FLAGS"] = xla_flags_for(num_cores, os.environ)
 os.environ["JAX_PLATFORM_NAME"] = "cpu"
 
 from qvc.hubble.hubble_utils import match_radec, resolve_qvc_data_path

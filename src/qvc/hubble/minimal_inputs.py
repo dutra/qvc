@@ -117,10 +117,14 @@ SPECTRA_FIELDS = (
     # (NaN or absent = off); see qvc.hubble.cuts.check_photometry_exclusion_settings.
     "photometry_exclusion_rest_wavelength",
     "photometry_exclusion_max_fraction",
+    # Spectral fit method; written only by --fit-method laplace catalogs, whose
+    # R-hat columns are NaN by construction (see qvc.hubble.cuts.FIT_METHOD_COLUMN).
+    "fit_method",
 )
 OPTIONAL_SPECTRA_FIELDS = (
     "photometry_exclusion_rest_wavelength",
     "photometry_exclusion_max_fraction",
+    "fit_method",
     "pl_slope",
     "pl_slope_err",
     "sed_reduced_chi2_ref",
