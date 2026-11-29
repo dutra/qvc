@@ -542,6 +542,10 @@ REFERENCE_CHI2_FLOOR_FIELDS = (
     "reference_agn_floor",
 )
 DEFAULT_REFERENCE_SPECTRUM_FLOOR = 0.08
+# Set by run_fit from --allow-missing-reference-chi2: with a jaxsedfit that lacks
+# the reference chi-square (for example upstream main), fit without it and leave
+# the *_chi2_ref columns and floors NaN. Off by default (the guard then refuses).
+_ALLOW_MISSING_REFERENCE_CHI2 = False
 # Scalar deterministic sites that the legacy CSV writer received in-memory
 # from JAXSEDFit, but compact v2 posterior bundles intentionally do not retain.
 # Requesting them during prediction lets resume jobs reproduce the same flat
@@ -1567,8 +1571,14 @@ def build_joint_config(
             use_host_capture_model=True,
             systematics_width=args.photometry_systematics,
             spectrum_student_t_df=args.spectrum_student_t_df,
-            reference_spectrum_floor=float(
-                getattr(args, "reference_spectrum_floor", DEFAULT_REFERENCE_SPECTRUM_FLOOR)
+            **(
+                {}
+                if _ALLOW_MISSING_REFERENCE_CHI2 and not reference_chi2_supported()
+                else {
+                    "reference_spectrum_floor": float(
+                        getattr(args, "reference_spectrum_floor", DEFAULT_REFERENCE_SPECTRUM_FLOOR)
+                    )
+                }
             ),
             fit_spectrum_scale=True,
             spectrum_scale_prior_sigma_dex=args.spectrum_scale_prior_sigma_dex,
@@ -1859,6 +1869,8 @@ def summarize_joint_chi2(prediction):
     symmetric percentile half-width), the same convention for both families.
     """
     sites = JOINT_CHI2_SITES + REFERENCE_CHI2_SITES
+    if _ALLOW_MISSING_REFERENCE_CHI2 and not any(name in prediction for name in REFERENCE_CHI2_SITES):
+        sites = JOINT_CHI2_SITES
     missing = [name for name in sites if name not in prediction]
     if missing:
         raise ValueError(
@@ -1889,7 +1901,7 @@ def reference_chi2_provenance(config):
     """Return the reference-chi-square variance floors a prediction used."""
     likelihood = config.likelihood
     return {
-        field: float(getattr(likelihood, field))
+        field: float(getattr(likelihood, field, np.nan) if _ALLOW_MISSING_REFERENCE_CHI2 else getattr(likelihood, field))
         for field in REFERENCE_CHI2_FLOOR_FIELDS
     }
 
@@ -1999,6 +2011,16 @@ def reference_chi2_origin(execution_mode):
     }
 
 
+def reference_chi2_supported():
+    """True when the installed jaxsedfit has every reference chi-square floor field."""
+    import dataclasses
+
+    from jaxsedfit import LikelihoodConfig
+
+    fields = {field.name for field in dataclasses.fields(LikelihoodConfig)}
+    return all(name in fields for name in REFERENCE_CHI2_FLOOR_FIELDS)
+
+
 def require_reference_chi2_support():
     """Fail once, before any object, if jaxsedfit cannot report reference chi2."""
     import dataclasses
@@ -2007,6 +2029,13 @@ def require_reference_chi2_support():
 
     fields = {field.name for field in dataclasses.fields(LikelihoodConfig)}
     missing = [name for name in REFERENCE_CHI2_FLOOR_FIELDS if name not in fields]
+    if missing and _ALLOW_MISSING_REFERENCE_CHI2:
+        print(
+            "WARNING: the installed jaxsedfit lacks the reference chi-square "
+            f"({missing}); --allow-missing-reference-chi2 leaves the *_chi2_ref columns NaN.",
+            flush=True,
+        )
+        return
     if missing:
         raise SystemExit(
             "The installed jaxsedfit does not report the fixed-definition "
@@ -4092,6 +4121,8 @@ def require_supported_agn_options(args):
 
 
 def run_fit(args):
+    global _ALLOW_MISSING_REFERENCE_CHI2
+    _ALLOW_MISSING_REFERENCE_CHI2 = bool(getattr(args, "allow_missing_reference_chi2", False))
     require_supported_agn_options(args)
     require_reference_chi2_support()
     require_photometry_exclusion_support(args)
@@ -4266,6 +4297,15 @@ def parse_args(argv=None):
             "that the Hubble Tier-1 cuts use. Diagnostic only: it does not enter "
             "the likelihood. On --resume the saved draws are re-predicted with it "
             "(default: %(default)s)."
+        ),
+    )
+    parser.add_argument(
+        "--allow-missing-reference-chi2",
+        action="store_true",
+        help=(
+            "Fit with a jaxsedfit that lacks the fixed-definition reference chi-square "
+            "(for example upstream main): the *_chi2_ref columns and floors are NaN, so "
+            "the rows cannot be used by the Hubble quality cuts. Off by default."
         ),
     )
     parser.add_argument("--spectrum-scale-prior-sigma-dex", type=float, default=0.1)
