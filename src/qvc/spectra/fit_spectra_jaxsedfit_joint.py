@@ -1474,8 +1474,12 @@ def build_joint_config(
         PhotometryData,
         SpectroscopyData,
     )
-    from jaxsedfit.filters import load_filter_curves
-    from jaxsedfit.spectral_defaults import build_default_bal_components
+    try:  # jaxsedfit flat layout (before upstream #182)
+        from jaxsedfit.filters import load_filter_curves
+        from jaxsedfit.spectral_defaults import build_default_bal_components
+    except ImportError:  # jaxsedfit package layout (upstream #182 and later)
+        from jaxsedfit.data.filters import load_filter_curves
+        from jaxsedfit.spectral.defaults import build_default_bal_components
 
     del JAXSEDFit  # imported here as an early API/version check
     phot = add_qvc_psf_photometry(rec, phot)
@@ -2014,7 +2018,10 @@ def _config_variant_dist(spec):
     if name == "TruncatedNormal":
         return dist.TruncatedNormal(d["loc"], d["scale"], low=d.get("low"), high=d.get("high"))
     if name == "TruncatedLogNormal":
-        from jaxsedfit.spectral_reparameterization import TruncatedLogNormal
+        try:  # jaxsedfit flat layout (before upstream #182)
+            from jaxsedfit.spectral_reparameterization import TruncatedLogNormal
+        except ImportError:  # jaxsedfit package layout
+            from jaxsedfit.spectral.reparameterization import TruncatedLogNormal
 
         return TruncatedLogNormal(d["loc"], d["scale"], d["high"])
     if name == "Uniform":
@@ -2098,8 +2105,11 @@ def laplace_settings(args):
         return None
     try:
         from jaxsedfit.approximate import _MIN_EIGENVALUE as floor
-    except Exception:  # older jaxsedfit: the floor is not importable
-        floor = np.nan
+    except Exception:  # older jaxsedfit, or the package layout (upstream #182)
+        try:
+            from jaxsedfit.fitting.approximate import _MIN_EIGENVALUE as floor
+        except Exception:  # older jaxsedfit: the floor is not importable
+            floor = np.nan
     seed = int(getattr(args, "seed", 0))
     return {
         "fit_method": "laplace",
