@@ -39,6 +39,8 @@ in x at fixed L only) are both contained.
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
 from scipy.special import logsumexp
@@ -63,7 +65,24 @@ EIV_HYPER_PRIORS = (
 )
 EIV_ERR_SCALE_PRIOR = (EIV_LOG_ERR_SCALE_PARAM, (float(np.log(0.25)), float(np.log(4.0))))
 # In latent-lf mode log_f is the luminosity scatter at fixed x, which may vanish.
-EIV_LOG_F_PRIOR = (float(np.log(0.01)), float(np.log(1.5)))
+# Lower end (sigma_M floor, mag) can be changed with the environment variable QVC_EIV_SIGMA_M_FLOOR
+# (off by default: unset or empty keeps the default floor 0.01 mag); the upper end stays 1.5 mag.
+EIV_SIGMA_M_FLOOR_DEFAULT = 0.01
+EIV_SIGMA_M_MAX_DEFAULT = 1.5
+
+
+def _eiv_sigma_m_floor_from_env():
+    raw = os.environ.get("QVC_EIV_SIGMA_M_FLOOR", "").strip()
+    if not raw:
+        return EIV_SIGMA_M_FLOOR_DEFAULT
+    value = float(raw)
+    if not (np.isfinite(value) and 0.0 < value < EIV_SIGMA_M_MAX_DEFAULT):
+        raise ValueError(f"QVC_EIV_SIGMA_M_FLOOR must lie in (0, {EIV_SIGMA_M_MAX_DEFAULT:g}) mag, got {raw!r}.")
+    return value
+
+
+EIV_SIGMA_M_FLOOR = _eiv_sigma_m_floor_from_env()
+EIV_LOG_F_PRIOR = (float(np.log(EIV_SIGMA_M_FLOOR)), float(np.log(EIV_SIGMA_M_MAX_DEFAULT)))
 
 
 def eiv_log_f_prior(*, sigma_m_fixed=None, sigma_m_max=None):
