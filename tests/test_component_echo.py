@@ -276,8 +276,11 @@ def test_equal_line_group_responsivities_reproduce_the_shared_responsivity(prior
               if v["type"] == "sample" and not v["is_observed"]}
     log_resp = latent.pop("log_resp_line")
     split, _obj = _split_model(prior)
-    key, value = (("resp_line_", jnp.exp(log_resp)) if prior == "literature"
-                  else ("log_resp_line_", log_resp))
+    key, value = (("log_resp_line_", log_resp) if prior == "pr34-prior"
+                  else ("resp_line_", jnp.exp(log_resp)))
+    if prior == "tuned":
+        for name in ("feii", "bc"):
+            latent[f"resp_{name}"] = jnp.exp(latent.pop(f"log_resp_{name}"))
     for group in fit.COMPONENT_LINE_GROUPS:
         latent[key + group] = value
     split_sites = fit.trace(fit.substitute(fit.seed(split, jax.random.PRNGKey(11)), latent)).get_trace()
@@ -302,8 +305,50 @@ def test_line_group_amplitude_is_the_weighted_sum():
         sites["dlog_amp_blr"]["value"], expected + np.asarray(sites["delta_log_amp_line"]["value"]), rtol=1e-12)
 
 
+def test_tuned_priors_are_normal_in_linear_responsivity_and_used_for_the_kls():
+    centers = {"line_mgii": 0.0004, "line_civ": 0.9996, "line_ciii": 0.9933, "line_lineother": 0.7296,
+               "feii": 0.0, "bc": 0.7963}
+    model, obj = _split_model("tuned")
+    sites = fit.trace(fit.seed(model, jax.random.PRNGKey(4))).get_trace()
+    sampled = {k for k, v in sites.items() if "resp" in k and v["type"] == "sample"}
+    assert sampled == {f"resp_{k}" for k in centers}
+    for name, center in centers.items():
+        prior = sites[f"resp_{name}"]["fn"]
+        x = np.linspace(1e-6, 3.0, 400001)
+        pdf = np.exp(np.asarray(prior.log_prob(x)))
+        np.testing.assert_allclose(np.trapezoid(pdf, x), 1.0, atol=1e-4)
+        expected = np.exp(-0.5 * ((x - center) / 0.2) ** 2)
+        np.testing.assert_allclose(pdf / pdf.max(), expected / expected.max(), atol=1e-6)
+        assert float(np.min(prior.sample(jax.random.PRNGKey(0), (2000,)))) >= 0.0
+    for name in ("feii", "bc"):
+        np.testing.assert_allclose(sites[f"log_resp_{name}"]["value"], np.log(sites[f"resp_{name}"]["value"]))
+
+
 def test_line_groups_must_sum_to_the_line_fraction():
     with pytest.raises(ValueError, match="sum to"):
         _split_model("pr34-prior", {**GROUP_FRACTIONS, "f_civ_psf_g": 0.5})
     empty = {f"f_{g}_psf_g": 0.0 for g in (*fit.COMPONENT_LINE_GROUPS, "line")}
     np.testing.assert_allclose(fit.component_line_group_shares(empty, ("g",))[:, 0], [0, 0, 0, 1])
+
+
+def test_tuned_kls_use_the_tuned_priors_only():
+    model, obj = _split_model("tuned")
+    _unused, lam = _object()
+    sites = fit.trace(fit.seed(model, jax.random.PRNGKey(7))).get_trace()
+    raw = {k: np.asarray(v["value"]) for k, v in sites.items()
+           if v["type"] in {"sample", "deterministic"} and not v.get("is_observed", False)}
+    draws = {k: np.stack([v] * 4000) for k, v in raw.items()}
+    for name in fit.TUNED_RESPONSIVITY_CENTERS:
+        draws[f"resp_{name}"] = np.asarray(fit.tuned_responsivity_prior(name).sample(jax.random.PRNGKey(1), (4000,)))
+    explicit = fit.add_model_prediction_params(draws, lam, model_variant=fit.SHARED_LATENT_BLR_VARIANT, disk_order=1)
+    flat = utils.flatten_flat_samples_per_band(explicit, obj["bands"], obj["survey_names"])
+    kls = fit.compute_parameter_kls(
+        flat, bands=obj["bands"], survey_names=obj["survey_names"], t_ref=obj["X"][0],
+        z=obj["z"], lambda_center_rf=float(raw["lambda_center_rf"]),
+        log_jitter_mean=np.full((2, 3), -4.), model_variant=fit.SHARED_LATENT_BLR_VARIANT,
+        disable_linear_trend=True, component_echo_line_prior="tuned")
+    assert {k for k in kls if "resp" in k} == {f"resp_{n}_kl" for n in fit.TUNED_RESPONSIVITY_CENTERS}
+    for name in fit.TUNED_RESPONSIVITY_CENTERS:
+        # draws from the prior itself: KL 0, except that the estimator's Gaussian q is
+        # offset by about -0.18 for a half-normal (centers at 0)
+        assert abs(kls[f"resp_{name}_kl"]) < 0.2, name

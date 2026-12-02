@@ -3300,7 +3300,7 @@ def component_echo_weights(source, bands, *, normalization="total"):
 # Separate responsivities per line group (--component-echo-split-lines). The
 # group shares come from f_<group>_psf_<band> columns that sum to f_line_psf_<band>.
 COMPONENT_LINE_GROUPS = ("mgii", "civ", "ciii", "lineother")
-COMPONENT_LINE_GROUP_PRIORS = ("pr34-prior", "literature")
+COMPONENT_LINE_GROUP_PRIORS = ("pr34-prior", "literature", "tuned")
 # Literature line responsivities (center, width) in linear R, truncated to 0-1:
 # docs/notes/line_responsivity_literature.md, as tabulated in resp_nested_priors.csv.
 LITERATURE_LINE_RESPONSIVITY_PRIORS = {
@@ -3309,12 +3309,31 @@ LITERATURE_LINE_RESPONSIVITY_PRIORS = {
     "ciii": (0.40, 0.20),
     "lineother": (0.45, 0.20),
 }
+# 'tuned': linear R, normal, truncated to R >= 0, for the line groups, Fe II and the
+# Balmer continuum. Centers = the responsivities tuned on the Stripe 82 band-amplitude
+# ratios (MR16 full sample; those of the kept-fraction catalog kept_tunedR_mr16_full.h5),
+# so a fit with these priors is not an independent test of those ratios.
+TUNED_RESPONSIVITY_CENTERS = {
+    "line_mgii": 0.0004,
+    "line_civ": 0.9996,
+    "line_ciii": 0.9933,
+    "line_lineother": 0.7296,
+    "feii": 0.0,
+    "bc": 0.7963,
+}
+TUNED_RESPONSIVITY_WIDTH = 0.2
 COMPONENT_LINE_GROUP_SUM_TOLERANCE = 1e-6
 
 
 def literature_line_responsivity_prior(group):
     center, width = LITERATURE_LINE_RESPONSIVITY_PRIORS[group]
     return dist.TruncatedNormal(loc=center, scale=width, low=1e-3, high=1.0)
+
+
+def tuned_responsivity_prior(component):
+    return dist.TruncatedNormal(
+        loc=TUNED_RESPONSIVITY_CENTERS[component], scale=TUNED_RESPONSIVITY_WIDTH, low=0.0
+    )
 
 
 def component_line_group_shares(source, bands):
@@ -3352,18 +3371,28 @@ def sample_line_group_log_responsivity(line_group_shares, prior):
     for group in COMPONENT_LINE_GROUPS:
         if prior == "literature":
             value = numpyro.sample(f"resp_line_{group}", literature_line_responsivity_prior(group))
+        elif prior == "tuned":
+            value = numpyro.sample(f"resp_line_{group}", tuned_responsivity_prior(f"line_{group}"))
         else:
             value = jnp.exp(numpyro.sample(f"log_resp_line_{group}", log_responsivity_prior("line")))
         resp.append(value)
     return jnp.log(jnp.stack(resp) @ jnp.asarray(line_group_shares, dtype=float))
 
 
-def sample_shared_echo_params():
+def sample_shared_echo_params(prior=None):
     """Sample the Fe II and Balmer-continuum responsivities and lag ratios."""
 
+    def log_resp(name):
+        if prior == "tuned":
+            return numpyro.deterministic(
+                f"log_resp_{name}",
+                jnp.log(numpyro.sample(f"resp_{name}", tuned_responsivity_prior(name))),
+            )
+        return numpyro.sample(f"log_resp_{name}", log_responsivity_prior(name))
+
     return {
-        "log_resp_feii": numpyro.sample("log_resp_feii", log_responsivity_prior("feii")),
-        "log_resp_bc": numpyro.sample("log_resp_bc", log_responsivity_prior("bc")),
+        "log_resp_feii": log_resp("feii"),
+        "log_resp_bc": log_resp("bc"),
         "log_lag_ratio_feii_to_line": numpyro.sample(
             "log_lag_ratio_feii_to_line", log_lag_ratio_feii_to_line_prior()
         ),
@@ -3678,6 +3707,7 @@ def compute_parameter_kls(
     n_blr_terms=1,
     drw_parameterization=False,
     eta_prior_profile=DEFAULT_ETA_PRIOR_PROFILE,
+    component_echo_line_prior=None,
 ):
     """Return approximate KL(q||p) for sampled light-curve parameters."""
 
@@ -3808,7 +3838,16 @@ def compute_parameter_kls(
             lambda x: _dist_log_prob_array(lag_beta_prior(), x),
         )
 
-    for component in COMPONENT_ECHO_NAMES:
+    tuned = component_echo_line_prior == "tuned"
+    for component in TUNED_RESPONSIVITY_CENTERS if tuned else ():
+        key = f"resp_{component}"
+        if key in flat_samples:
+            prior = tuned_responsivity_prior(component)
+            kls[f"{key}_kl"] = kl_from_samples(
+                flat_samples[key],
+                lambda x, prior=prior: _dist_log_prob_array(prior, x),
+            )
+    for component in () if tuned else COMPONENT_ECHO_NAMES:
         key = f"log_resp_{component}"
         if key in flat_samples:
             prior = log_responsivity_prior(component)
@@ -3816,7 +3855,7 @@ def compute_parameter_kls(
                 flat_samples[key],
                 lambda x, prior=prior: _dist_log_prob_array(prior, x),
             )
-    for group in COMPONENT_LINE_GROUPS:
+    for group in () if tuned else COMPONENT_LINE_GROUPS:
         for key, prior in (
             (f"log_resp_line_{group}", log_responsivity_prior("line")),
             (f"resp_line_{group}", literature_line_responsivity_prior(group)),
@@ -4972,7 +5011,7 @@ def build_single_object_model_mag_flux_linearized(
         )
         shared_echo_params = {}
         if echo_weights is not None:
-            shared_echo_params = sample_shared_echo_params()
+            shared_echo_params = sample_shared_echo_params(component_echo_line_prior)
             for name in COMPONENT_ECHO_NAMES:
                 shared_echo_params[f"echo_weight_{name}"] = numpyro.deterministic(
                     f"echo_weight_{name}", echo_weights[name]
@@ -6267,7 +6306,9 @@ def main():
             "With --component-echo: one responsivity each for Mg II, C IV, C III] "
             "and the other lines in place of the single line responsivity. "
             "'pr34-prior' gives every group the single-responsivity prior; "
-            "'literature' uses published line responsivities. Requires "
+            "'literature' uses published line responsivities; 'tuned' uses normal priors "
+            "in linear R (R >= 0, width 0.2) centered on the responsivities tuned on the "
+            "Stripe 82 band ratios, also for Fe II and the Balmer continuum. Requires "
             "f_{mgii,civ,ciii,lineother}_psf_<band> columns. Off by default."
         ),
     )
@@ -6874,6 +6915,7 @@ def main():
                 n_blr_terms=args.n_blr_terms,
                 drw_parameterization=args.dho_drw_parameterization,
                 eta_prior_profile=args.eta_prior_profile,
+                component_echo_line_prior=args.component_echo_split_lines,
             )
 
             if args.plot:
