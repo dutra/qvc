@@ -99,6 +99,8 @@ def parse_args():
     )
     parser.add_argument("--only_light_curve_plot", "--only-light-curve-plot",
                         action="store_true", help="Only create light-curve fit figures with PSD; suppress merge comparison plots.")
+    parser.add_argument("--component-echo", action="store_true",
+                        help="Pass --component-echo to the fitter: spectrally weighted line, Fe II and Balmer-continuum echoes.")
     args, extra_fit_flags = parser.parse_known_args()
     if args.only_light_curve_plot:
         for flag in ("--disable_combined_plot", "--disable_plot_psd"):
@@ -499,6 +501,8 @@ def build_sbatch_script(
     base_flags.extend(job.extra_flags)
     if getattr(args, "only_light_curve_plot", False):
         base_flags.append("--only-light-curve-plot")
+    if getattr(args, "component_echo", False):
+        base_flags.append("--component-echo")
     base_flags.extend(getattr(args, "extra_fit_flags", ()))
     submission = submission_record(
         "hpc_scripts/sfitlc.py",
