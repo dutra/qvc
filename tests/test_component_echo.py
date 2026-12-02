@@ -268,6 +268,10 @@ def _split_model(prior, groups=GROUP_FRACTIONS):
     ), obj
 
 
+def _z_of_responsivity(value, center, width=0.2):
+    return -fit.ndtri(fit.ndtr((center - value) / width) / fit.ndtr(center / width))
+
+
 @pytest.mark.parametrize("prior", fit.COMPONENT_LINE_GROUP_PRIORS)
 def test_equal_line_group_responsivities_reproduce_the_shared_responsivity(prior):
     shared, _obj, _lam = _build()
@@ -283,6 +287,9 @@ def test_equal_line_group_responsivities_reproduce_the_shared_responsivity(prior
             latent[f"resp_{name}"] = jnp.exp(latent.pop(f"log_resp_{name}"))
     for group in fit.COMPONENT_LINE_GROUPS:
         latent[key + group] = value
+    if prior == "tuned-exact":
+        for name, center in fit.TUNED_RESPONSIVITY_CHOICES[prior].items():
+            latent[f"z_resp_{name}"] = _z_of_responsivity(latent.pop(f"resp_{name}"), center)
     split_sites = fit.trace(fit.substitute(fit.seed(split, jax.random.PRNGKey(11)), latent)).get_trace()
     assert {k for k, v in split_sites.items() if v["type"] == "sample" and not v["is_observed"]} == set(latent)
     for name, site in sites.items():
@@ -355,3 +362,26 @@ def test_tuned_kls_use_the_tuned_priors_only(choice):
         # draws from the prior itself: KL 0, except that the estimator's Gaussian q is
         # offset by about -0.18 for a half-normal (centers at 0)
         assert abs(kls[f"resp_{name}_kl"]) < 0.2, name
+
+
+def test_tuned_exact_has_the_tuned_prior_and_laplace_reproduces_it():
+    draws, laplace = {}, {}
+    for choice in ("tuned", "tuned-exact"):
+        def model(choice=choice):
+            for name in fit.TUNED_RESPONSIVITY_CENTERS:
+                fit.sample_tuned_responsivity(name, choice)
+
+        draws[choice] = fit.Predictive(model, num_samples=20000)(jax.random.PRNGKey(2))
+        start = {k: v["value"] * 0 + 0.3 for k, v in fit.trace(fit.seed(model, jax.random.PRNGKey(0))).get_trace().items()
+                 if v["type"] == "sample"}
+        laplace[choice], _, _, point = fit._run_laplace_inference(
+            model, jax.random.PRNGKey(0), init_values=start, num_samples=8000, num_steps=500, learning_rate=1e-2)
+        for name, center in fit.TUNED_RESPONSIVITY_CENTERS.items():
+            prior = fit.tuned_responsivity_prior(name)
+            mode = (0.5 * (center + np.sqrt(center**2 + 4 * 0.2**2)) if choice == "tuned" else float(prior.icdf(0.5)))
+            np.testing.assert_allclose(np.ravel(point[f"resp_{name}"])[0], mode, atol=1e-3)
+    for name in fit.TUNED_RESPONSIVITY_CENTERS:
+        quantiles = np.array([float(fit.tuned_responsivity_prior(name).icdf(q)) for q in (0.16, 0.5, 0.84)])
+        for x in (*[d[f"resp_{name}"] for d in draws.values()], laplace["tuned-exact"][f"resp_{name}"]):
+            assert np.min(x) >= 0
+            np.testing.assert_allclose(np.percentile(x, [16, 50, 84]), quantiles, atol=0.012)

@@ -61,6 +61,7 @@ import numpyro.distributions as dist
 from numpyro.handlers import seed, substitute, trace
 from numpyro.infer import MCMC, NUTS, SVI, Predictive, Trace_ELBO
 from numpyro.infer.autoguide import AutoNormal
+from jax.scipy.special import ndtr, ndtri
 from numpyro.infer.initialization import init_to_value
 from numpyro.optim import Adam
 
@@ -3327,7 +3328,13 @@ TUNED_RESPONSIVITY_CHOICES = {
     "tuned": TUNED_RESPONSIVITY_CENTERS,
     "tuned-feii": {**TUNED_RESPONSIVITY_CENTERS, "feii": 0.6},
     "tuned-feii-mgii": {**TUNED_RESPONSIVITY_CENTERS, "feii": 0.6, "line_mgii": 0.45},
+    "tuned-exact": TUNED_RESPONSIVITY_CENTERS,
 }
+# Choices that sample R through z ~ N(0, 1) and the inverse CDF of the truncated normal.
+# The prior on R is the same; the Laplace fit, Gaussian in unconstrained space, then
+# reproduces it exactly, while sampling R itself (a log transform) pulls the MAP of a
+# group centered at 0 up to R = width.
+TUNED_RESPONSIVITY_INVERSE_CDF_CHOICES = ("tuned-exact",)
 COMPONENT_LINE_GROUP_PRIORS = ("pr34-prior", "literature", *TUNED_RESPONSIVITY_CHOICES)
 COMPONENT_LINE_GROUP_SUM_TOLERANCE = 1e-6
 
@@ -3341,6 +3348,19 @@ def tuned_responsivity_prior(component, choice="tuned"):
     return dist.TruncatedNormal(
         loc=TUNED_RESPONSIVITY_CHOICES[choice][component], scale=TUNED_RESPONSIVITY_WIDTH, low=0.0
     )
+
+
+def sample_tuned_responsivity(component, choice):
+    """Sample ``resp_<component>`` from its tuned prior (directly or by inverse CDF)."""
+
+    name = f"resp_{component}"
+    if choice not in TUNED_RESPONSIVITY_INVERSE_CDF_CHOICES:
+        return numpyro.sample(name, tuned_responsivity_prior(component, choice))
+    center, width = TUNED_RESPONSIVITY_CHOICES[choice][component], TUNED_RESPONSIVITY_WIDTH
+    z = numpyro.sample(f"z_{name}", dist.Normal(0.0, 1.0))
+    # survival function of the truncated normal at R equals that of z
+    survival = ndtr(center / width) * ndtr(-z)
+    return numpyro.deterministic(name, jnp.maximum(center - width * ndtri(survival), 1e-12))
 
 
 def component_line_group_shares(source, bands):
@@ -3379,7 +3399,7 @@ def sample_line_group_log_responsivity(line_group_shares, prior):
         if prior == "literature":
             value = numpyro.sample(f"resp_line_{group}", literature_line_responsivity_prior(group))
         elif prior in TUNED_RESPONSIVITY_CHOICES:
-            value = numpyro.sample(f"resp_line_{group}", tuned_responsivity_prior(f"line_{group}", prior))
+            value = sample_tuned_responsivity(f"line_{group}", prior)
         else:
             value = jnp.exp(numpyro.sample(f"log_resp_line_{group}", log_responsivity_prior("line")))
         resp.append(value)
@@ -3393,7 +3413,7 @@ def sample_shared_echo_params(prior=None):
         if prior in TUNED_RESPONSIVITY_CHOICES:
             return numpyro.deterministic(
                 f"log_resp_{name}",
-                jnp.log(numpyro.sample(f"resp_{name}", tuned_responsivity_prior(name, prior))),
+                jnp.log(sample_tuned_responsivity(name, prior)),
             )
         return numpyro.sample(f"log_resp_{name}", log_responsivity_prior(name))
 
@@ -6316,7 +6336,8 @@ def main():
             "'literature' uses published line responsivities; 'tuned' uses normal priors "
             "in linear R (R >= 0, width 0.2) centered on the responsivities tuned on the "
             "Stripe 82 band ratios, also for Fe II and the Balmer continuum; 'tuned-feii' "
-            "is 'tuned' with the Fe II center at 0.6, 'tuned-feii-mgii' also has Mg II at 0.45. Requires "
+            "is 'tuned' with the Fe II center at 0.6, 'tuned-feii-mgii' also has Mg II at 0.45; 'tuned-exact' "
+            "is 'tuned' with R sampled by inverse CDF, so that the Laplace fit keeps the exact prior. Requires "
             "f_{mgii,civ,ciii,lineother}_psf_<band> columns. Off by default."
         ),
     )
