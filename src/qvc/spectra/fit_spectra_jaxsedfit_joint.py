@@ -1911,8 +1911,11 @@ def empty_joint_chi2_summary():
 #   "agn_priors": {"uv_slope": {"dist": "Normal", "loc": 0, "scale": 0.3}}  prior_config.agn fields
 #   "spectral_feature_priors": {...}   AGNConfig.spectral_feature_priors (replaced as a whole)
 #   "mask_rest": [[lo, hi], ...]       rest-frame Angstrom ranges whose spectral pixels are dropped
+#   "map_seeds": [3, 13, 23]           several MAP starts; the lowest final loss is kept (enable_map_starts)
 #   "comment": free text
-CONFIG_VARIANT_KEYS = frozenset({"set", "agn_priors", "spectral_feature_priors", "mask_rest", "comment"})
+CONFIG_VARIANT_KEYS = frozenset(
+    {"set", "agn_priors", "spectral_feature_priors", "mask_rest", "map_seeds", "comment"}
+)
 _CONFIG_VARIANT_CACHE = {}
 
 
@@ -1954,6 +1957,15 @@ def load_config_variant(path):
             ok = False
         if not ok:
             raise ValueError(f"--config-variant {path}: mask_rest entries must be [lo, hi] with lo < hi")
+    if "map_seeds" in variant:
+        seeds = variant["map_seeds"]
+        if not (
+            isinstance(seeds, list)
+            and seeds
+            and all(type(s) is int and s >= 0 for s in seeds)
+            and len(set(seeds)) == len(seeds)
+        ):
+            raise ValueError(f"--config-variant {path}: map_seeds must be a list of distinct non-negative integers")
     _CONFIG_VARIANT_CACHE[key] = variant
     return variant
 
@@ -2062,6 +2074,75 @@ def apply_config_variant(config, variant):
         spec.mask = [bool(v) for v in np.asarray(spec.mask)[keep]]
     config.validate()
     return config
+
+
+def enable_map_starts(fitter, seeds):
+    """Make ``fitter.fit_map`` run once per seed and keep the start with the lowest final loss.
+
+    The loss is the negative log posterior of the MAP optimization. Everything after
+    the MAP (Laplace draws, prediction) uses the unchanged ``inference.seed``. The
+    compiled optimizer step of each MAP stage is reused between starts: the model and
+    the data are the same, only the starting values and the random key differ.
+    Per-start losses and scalar parameters are kept in ``fitter.qvc_map_starts``.
+    """
+    import jax
+    import jaxsedfit.fitting.core as core
+    from numpyro.infer.svi import SVIRunResult
+
+    single_fit_map = fitter.fit_map
+
+    def fit_map(*args, **kwargs):
+        inference = fitter.config.inference
+        base_seed, original_steps, updates, starts = inference.seed, core._run_svi_steps, {}, []
+
+        def run_svi_steps(svi, rng_key, num_steps, *, progress_bar=False):
+            state = svi.init(rng_key)
+            update = updates.setdefault(svi.model.__name__, jax.jit(svi.update))
+            losses = []
+            for _ in range(int(num_steps)):
+                state, loss = update(state)
+                losses.append(loss)
+            return SVIRunResult(svi.get_params(state), state, jax.numpy.stack(losses))
+
+        core._run_svi_steps = run_svi_steps
+        try:
+            for seed in seeds:
+                inference.seed = seed
+                single_fit_map(*args, **kwargs)
+                starts.append((seed, fitter.map_result))
+        finally:
+            inference.seed, core._run_svi_steps = base_seed, original_steps
+        final = [float(r["losses"][-1]) for _, r in starts]
+        best = int(np.argmin(np.where(np.isfinite(final), final, np.inf)))
+        fitter.qvc_map_starts = {
+            "best_seed": starts[best][0],
+            "starts": [
+                {
+                    "seed": seed,
+                    "loss": loss,
+                    "parameters": {k: float(v) for k, v in r["median"].items() if np.ndim(v) == 0},
+                }
+                for (seed, r), loss in zip(starts, final)
+            ],
+        }
+        fitter._reset_fit_state()
+        fitter.map_result = starts[best][1]
+        fitter.samples = {k: np.asarray(v)[None, ...] for k, v in starts[best][1]["median"].items()}
+        fitter.predictive = None
+        return fitter._make_result(method="map")
+
+    fitter.fit_map = fit_map
+
+
+def map_starts_columns(fitter, output_dir, rec):
+    """Catalog columns of a "map_seeds" run, and its per-start file <name>_map_starts.json."""
+    starts = fitter.qvc_map_starts
+    path = Path(output_dir) / f"{joint_saved_name(rec)}_map_starts.json"
+    path.write_text(json.dumps({"object_id": str(rec["object_id"]), **starts}))
+    return {
+        "map_best_seed": starts["best_seed"],
+        **{f"map_loss_seed{s['seed']}": s["loss"] for s in starts["starts"]},
+    }
 
 
 def _compact_for_provenance(value, max_items=50):
@@ -3763,8 +3844,17 @@ def run_one_fit(
         from jaxsedfit import JAXSEDFit
 
         fitter = JAXSEDFit(config)
+        map_seeds = (
+            load_config_variant(args.config_variant).get("map_seeds")
+            if getattr(args, "config_variant", None)
+            else None
+        )
+        if map_seeds:
+            enable_map_starts(fitter, map_seeds)
         fit_result = fit_with_saved_initialization_plots(fitter, rec, args)
         result.update(laplace_fit_columns(args, fitter))
+        if map_seeds:
+            result.update(map_starts_columns(fitter, args.output_dir, rec))
         prediction = predict_catalog_posterior(
             fitter,
             kind="plot",
