@@ -3297,6 +3297,67 @@ def component_echo_weights(source, bands, *, normalization="total"):
     return weights
 
 
+# Separate responsivities per line group (--component-echo-split-lines). The
+# group shares come from f_<group>_psf_<band> columns that sum to f_line_psf_<band>.
+COMPONENT_LINE_GROUPS = ("mgii", "civ", "ciii", "lineother")
+COMPONENT_LINE_GROUP_PRIORS = ("pr34-prior", "literature")
+# Literature line responsivities (center, width) in linear R, truncated to 0-1:
+# docs/notes/line_responsivity_literature.md, as tabulated in resp_nested_priors.csv.
+LITERATURE_LINE_RESPONSIVITY_PRIORS = {
+    "mgii": (0.45, 0.15),
+    "civ": (0.40, 0.17),
+    "ciii": (0.40, 0.20),
+    "lineother": (0.45, 0.20),
+}
+COMPONENT_LINE_GROUP_SUM_TOLERANCE = 1e-6
+
+
+def literature_line_responsivity_prior(group):
+    center, width = LITERATURE_LINE_RESPONSIVITY_PRIORS[group]
+    return dist.TruncatedNormal(loc=center, scale=width, low=1e-3, high=1.0)
+
+
+def component_line_group_shares(source, bands):
+    """Return each line group's share of the band's line fraction, shape (group, band).
+
+    The shares of a band sum to one. A band without line flux is assigned to
+    the last group ("lineother"), where its weight is the PR's minimum weight.
+    """
+
+    shares = np.zeros((len(COMPONENT_LINE_GROUPS), len(bands)), dtype=float)
+    for index, band in enumerate(bands):
+        groups = np.array(
+            [float(source.get(f"f_{group}_psf_{band}", np.nan)) for group in COMPONENT_LINE_GROUPS]
+        )
+        line = float(source.get(f"f_line_psf_{band}", np.nan))
+        if not np.all(np.isfinite(groups)) or np.any(groups < 0.0) or not np.isfinite(line):
+            raise ValueError(f"Split line echoes need finite, non-negative group fractions in band {band}.")
+        if abs(groups.sum() - line) > COMPONENT_LINE_GROUP_SUM_TOLERANCE:
+            raise ValueError(
+                f"Line-group fractions sum to {groups.sum():.6g}, not f_line_psf_{band} = {line:.6g}."
+            )
+        if groups.sum() > 0.0:
+            shares[:, index] = groups / groups.sum()
+        else:
+            shares[-1, index] = 1.0
+    return shares
+
+
+def sample_line_group_log_responsivity(line_group_shares, prior):
+    """Sample one responsivity per line group and return the per-band log mixture."""
+
+    if prior not in COMPONENT_LINE_GROUP_PRIORS:
+        raise ValueError(f"prior must be one of {COMPONENT_LINE_GROUP_PRIORS}, got {prior!r}.")
+    resp = []
+    for group in COMPONENT_LINE_GROUPS:
+        if prior == "literature":
+            value = numpyro.sample(f"resp_line_{group}", literature_line_responsivity_prior(group))
+        else:
+            value = jnp.exp(numpyro.sample(f"log_resp_line_{group}", log_responsivity_prior("line")))
+        resp.append(value)
+    return jnp.log(jnp.stack(resp) @ jnp.asarray(line_group_shares, dtype=float))
+
+
 def sample_shared_echo_params():
     """Sample the Fe II and Balmer-continuum responsivities and lag ratios."""
 
@@ -3422,6 +3483,8 @@ def sample_flux_line_latent_params(
     disable_lag_bc=False,
     n_blr_terms=1,
     line_echo_weights=None,
+    line_group_shares=None,
+    line_group_prior=None,
 ):
     """Sample flux-line parameters with independent per-band BLR lags.
 
@@ -3429,13 +3492,18 @@ def sample_flux_line_latent_params(
     the light-curve mean), the line echo amplitude in band b is
     ``weight_b * responsivity * exp(delta_b)`` times the UV continuum RMS.
     One responsivity is shared by all bands, and ``delta_b`` is a small
-    per-band correction. Lags stay independent per band.
+    per-band correction. Lags stay independent per band. With
+    ``line_group_shares`` the shared responsivity becomes the share-weighted
+    mean of one responsivity per line group; echo and lag stay one per band.
     """
 
     if line_echo_weights is not None and (disable_lag_blr or n_blr_terms != 1):
         raise ValueError("Line echo weights require one enabled BLR term per band.")
     if line_echo_weights is not None:
-        log_resp_line = numpyro.sample("log_resp_line", log_responsivity_prior("line"))
+        if line_group_shares is None:
+            log_resp_line = numpyro.sample("log_resp_line", log_responsivity_prior("line"))
+        else:
+            log_resp_line = sample_line_group_log_responsivity(line_group_shares, line_group_prior)
         log_line_weight = jnp.log(
             jnp.maximum(jnp.asarray(line_echo_weights, dtype=float), COMPONENT_ECHO_MIN_WEIGHT)
         )
@@ -3748,6 +3816,16 @@ def compute_parameter_kls(
                 flat_samples[key],
                 lambda x, prior=prior: _dist_log_prob_array(prior, x),
             )
+    for group in COMPONENT_LINE_GROUPS:
+        for key, prior in (
+            (f"log_resp_line_{group}", log_responsivity_prior("line")),
+            (f"resp_line_{group}", literature_line_responsivity_prior(group)),
+        ):
+            if key in flat_samples:
+                kls[f"{key}_kl"] = kl_from_samples(
+                    flat_samples[key],
+                    lambda x, prior=prior: _dist_log_prob_array(prior, x),
+                )
     for key, prior_fn in (
         ("log_lag_ratio_feii_to_line", log_lag_ratio_feii_to_line_prior),
         ("log_lag_ratio_bc_to_line", log_lag_ratio_bc_to_line_prior),
@@ -4660,6 +4738,7 @@ def build_single_object_model_mag_flux_linearized(
     psf_fraction_mode=None,
     eta_prior_profile=DEFAULT_ETA_PRIOR_PROFILE,
     component_echo_normalization=None,
+    component_echo_line_prior=None,
 ):
     """Return the relative-flux quasi-separable model for one object.
 
@@ -4706,6 +4785,11 @@ def build_single_object_model_mag_flux_linearized(
         log_igm_transmission_band = jnp.zeros(B, dtype=lam_rf.dtype)
     baseline_flux_by_band = reference_flux_from_mean_magnitudes(obj_dict["mags_means"])
     echo_weights = None
+    line_group_shares = None
+    if component_echo_line_prior is not None:
+        if component_echo_normalization is None:
+            raise ValueError("Split line echoes require component echoes.")
+        line_group_shares = component_line_group_shares(obj_dict, bands)
     if component_echo_normalization is not None:
         echo_weights = {
             name: jnp.asarray(value, dtype=lam_rf.dtype)
@@ -4883,6 +4967,8 @@ def build_single_object_model_mag_flux_linearized(
             disable_lag_bc=(True if use_erlang else disable_lag_bc),
             n_blr_terms=n_blr_terms,
             line_echo_weights=(None if echo_weights is None else echo_weights["line"]),
+            line_group_shares=line_group_shares,
+            line_group_prior=component_echo_line_prior,
         )
         shared_echo_params = {}
         if echo_weights is not None:
@@ -5515,6 +5601,7 @@ def run_iterated_mag_flux_linearized_inference(
     psf_fraction_mode=None,
     eta_prior_profile=DEFAULT_ETA_PRIOR_PROFILE,
     component_echo_normalization=None,
+    component_echo_line_prior=None,
 ):
     """Iteratively refit the relative-flux QS model using local pseudo-data.
 
@@ -5572,6 +5659,7 @@ def run_iterated_mag_flux_linearized_inference(
         psf_fraction_mode=psf_fraction_mode,
         eta_prior_profile=eta_prior_profile,
         component_echo_normalization=component_echo_normalization,
+        component_echo_line_prior=component_echo_line_prior,
     )
 
     for iter_idx in range(int(refinement_iters)):
@@ -6171,6 +6259,18 @@ def main():
             "with the per-band f_<component>_psf_<band> columns."
         ),
     )
+    parser.add_argument(
+        "--component-echo-split-lines",
+        choices=COMPONENT_LINE_GROUP_PRIORS,
+        default=None,
+        help=(
+            "With --component-echo: one responsivity each for Mg II, C IV, C III] "
+            "and the other lines in place of the single line responsivity. "
+            "'pr34-prior' gives every group the single-responsivity prior; "
+            "'literature' uses published line responsivities. Requires "
+            "f_{mgii,civ,ciii,lineother}_psf_<band> columns. Off by default."
+        ),
+    )
     args = parser.parse_args()
     try:
         apply_only_light_curve_plot_policy(args)
@@ -6237,6 +6337,8 @@ def main():
                 spectra_fit_h5s=args.spectra_fit_h5,
             )
 
+    if args.component_echo_split_lines and not args.component_echo:
+        raise ValueError("--component-echo-split-lines requires --component-echo.")
     component_echo_normalization = None
     if args.component_echo:
         if args.model_variant != SHARED_LATENT_BLR_VARIANT:
@@ -6486,6 +6588,7 @@ def main():
                             ),
                             eta_prior_profile=args.eta_prior_profile,
                             component_echo_normalization=component_echo_normalization,
+                            component_echo_line_prior=args.component_echo_split_lines,
                         )
                 elif args.fit_method in ("nuts", "svi+nuts"):
                     if args.fit_method == "svi+nuts":
@@ -6869,6 +6972,7 @@ def main():
             final_result["psf_fraction"] = (
                 args.psf_fraction if args.subtract_psf_constant_flux else "none"
             )
+            final_result["component_echo_split_lines"] = args.component_echo_split_lines or "none"
             final_result["component_echo"] = (
                 component_echo_normalization
                 if component_echo_normalization is not None

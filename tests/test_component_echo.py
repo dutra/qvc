@@ -250,3 +250,60 @@ def test_prediction_summary_and_kls_carry_the_echoes():
                 "delta_log_amp_line_g_kl"):
         assert np.isfinite(kls[key]), key
     assert "dlog_amp_blr_g_kl" not in kls
+
+
+GROUP_FRACTIONS = {
+    f"f_{group}_psf_{band}": share * FRACTIONS[f"f_line_psf_{band}"]
+    for band, shares in (("g", (0.5, 0.2, 0.2, 0.1)), ("i", (0.0, 0.0, 0.3, 0.7)))
+    for group, share in zip(fit.COMPONENT_LINE_GROUPS, shares)
+}
+
+
+def _split_model(prior, groups=GROUP_FRACTIONS):
+    obj, lam = _object()
+    obj.update(groups)
+    return fit.build_single_object_model_mag_flux_linearized(
+        obj, lam, None, shared_latent=True, disk_order=1, erlang_order=1, disable_linear_trend=True,
+        component_echo_normalization="continuum", component_echo_line_prior=prior,
+    ), obj
+
+
+@pytest.mark.parametrize("prior", fit.COMPONENT_LINE_GROUP_PRIORS)
+def test_equal_line_group_responsivities_reproduce_the_shared_responsivity(prior):
+    shared, _obj, _lam = _build()
+    sites = fit.trace(fit.seed(shared, jax.random.PRNGKey(11))).get_trace()
+    latent = {k: v["value"] for k, v in sites.items()
+              if v["type"] == "sample" and not v["is_observed"]}
+    log_resp = latent.pop("log_resp_line")
+    split, _obj = _split_model(prior)
+    key, value = (("resp_line_", jnp.exp(log_resp)) if prior == "literature"
+                  else ("log_resp_line_", log_resp))
+    for group in fit.COMPONENT_LINE_GROUPS:
+        latent[key + group] = value
+    split_sites = fit.trace(fit.substitute(fit.seed(split, jax.random.PRNGKey(11)), latent)).get_trace()
+    assert {k for k, v in split_sites.items() if v["type"] == "sample" and not v["is_observed"]} == set(latent)
+    for name, site in sites.items():
+        if site["type"] == "deterministic":
+            np.testing.assert_allclose(split_sites[name]["value"], site["value"], rtol=1e-12, err_msg=name)
+    like = lambda s: sum(float(jnp.sum(v["fn"].log_prob(v["value"]))) for v in s.values()  # noqa: E731
+                         if v["type"] == "sample" and v["is_observed"])
+    factors = lambda s: [k for k, v in s.items() if v["type"] == "sample" and v["is_observed"]]  # noqa: E731
+    assert factors(sites) and factors(sites) == factors(split_sites)
+    np.testing.assert_allclose(like(split_sites), like(sites), rtol=1e-10)
+
+
+def test_line_group_amplitude_is_the_weighted_sum():
+    model, obj = _split_model("literature")
+    sites = fit.trace(fit.seed(model, jax.random.PRNGKey(4))).get_trace()
+    R = np.array([float(sites[f"resp_line_{g}"]["value"]) for g in fit.COMPONENT_LINE_GROUPS])
+    f = np.array([[obj[f"f_{g}_psf_{b}"] for b in obj["bands"]] for g in fit.COMPONENT_LINE_GROUPS])
+    expected = np.log(R @ f / np.array([obj[f"f_cont_psf_{b}"] for b in obj["bands"]]))
+    np.testing.assert_allclose(
+        sites["dlog_amp_blr"]["value"], expected + np.asarray(sites["delta_log_amp_line"]["value"]), rtol=1e-12)
+
+
+def test_line_groups_must_sum_to_the_line_fraction():
+    with pytest.raises(ValueError, match="sum to"):
+        _split_model("pr34-prior", {**GROUP_FRACTIONS, "f_civ_psf_g": 0.5})
+    empty = {f"f_{g}_psf_g": 0.0 for g in (*fit.COMPONENT_LINE_GROUPS, "line")}
+    np.testing.assert_allclose(fit.component_line_group_shares(empty, ("g",))[:, 0], [0, 0, 0, 1])
