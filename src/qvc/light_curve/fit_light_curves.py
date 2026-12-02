@@ -3300,7 +3300,6 @@ def component_echo_weights(source, bands, *, normalization="total"):
 # Separate responsivities per line group (--component-echo-split-lines). The
 # group shares come from f_<group>_psf_<band> columns that sum to f_line_psf_<band>.
 COMPONENT_LINE_GROUPS = ("mgii", "civ", "ciii", "lineother")
-COMPONENT_LINE_GROUP_PRIORS = ("pr34-prior", "literature", "tuned")
 # Literature line responsivities (center, width) in linear R, truncated to 0-1:
 # docs/notes/line_responsivity_literature.md, as tabulated in resp_nested_priors.csv.
 LITERATURE_LINE_RESPONSIVITY_PRIORS = {
@@ -3322,6 +3321,14 @@ TUNED_RESPONSIVITY_CENTERS = {
     "bc": 0.7963,
 }
 TUNED_RESPONSIVITY_WIDTH = 0.2
+# 'tuned' and test variants that move the Fe II center to 0.6 (a test value, from our own
+# within-redshift estimate 0.6-0.95) and, in addition, Mg II to 0.45 (literature).
+TUNED_RESPONSIVITY_CHOICES = {
+    "tuned": TUNED_RESPONSIVITY_CENTERS,
+    "tuned-feii": {**TUNED_RESPONSIVITY_CENTERS, "feii": 0.6},
+    "tuned-feii-mgii": {**TUNED_RESPONSIVITY_CENTERS, "feii": 0.6, "line_mgii": 0.45},
+}
+COMPONENT_LINE_GROUP_PRIORS = ("pr34-prior", "literature", *TUNED_RESPONSIVITY_CHOICES)
 COMPONENT_LINE_GROUP_SUM_TOLERANCE = 1e-6
 
 
@@ -3330,9 +3337,9 @@ def literature_line_responsivity_prior(group):
     return dist.TruncatedNormal(loc=center, scale=width, low=1e-3, high=1.0)
 
 
-def tuned_responsivity_prior(component):
+def tuned_responsivity_prior(component, choice="tuned"):
     return dist.TruncatedNormal(
-        loc=TUNED_RESPONSIVITY_CENTERS[component], scale=TUNED_RESPONSIVITY_WIDTH, low=0.0
+        loc=TUNED_RESPONSIVITY_CHOICES[choice][component], scale=TUNED_RESPONSIVITY_WIDTH, low=0.0
     )
 
 
@@ -3371,8 +3378,8 @@ def sample_line_group_log_responsivity(line_group_shares, prior):
     for group in COMPONENT_LINE_GROUPS:
         if prior == "literature":
             value = numpyro.sample(f"resp_line_{group}", literature_line_responsivity_prior(group))
-        elif prior == "tuned":
-            value = numpyro.sample(f"resp_line_{group}", tuned_responsivity_prior(f"line_{group}"))
+        elif prior in TUNED_RESPONSIVITY_CHOICES:
+            value = numpyro.sample(f"resp_line_{group}", tuned_responsivity_prior(f"line_{group}", prior))
         else:
             value = jnp.exp(numpyro.sample(f"log_resp_line_{group}", log_responsivity_prior("line")))
         resp.append(value)
@@ -3383,10 +3390,10 @@ def sample_shared_echo_params(prior=None):
     """Sample the Fe II and Balmer-continuum responsivities and lag ratios."""
 
     def log_resp(name):
-        if prior == "tuned":
+        if prior in TUNED_RESPONSIVITY_CHOICES:
             return numpyro.deterministic(
                 f"log_resp_{name}",
-                jnp.log(numpyro.sample(f"resp_{name}", tuned_responsivity_prior(name))),
+                jnp.log(numpyro.sample(f"resp_{name}", tuned_responsivity_prior(name, prior))),
             )
         return numpyro.sample(f"log_resp_{name}", log_responsivity_prior(name))
 
@@ -3838,11 +3845,11 @@ def compute_parameter_kls(
             lambda x: _dist_log_prob_array(lag_beta_prior(), x),
         )
 
-    tuned = component_echo_line_prior == "tuned"
+    tuned = component_echo_line_prior in TUNED_RESPONSIVITY_CHOICES
     for component in TUNED_RESPONSIVITY_CENTERS if tuned else ():
         key = f"resp_{component}"
         if key in flat_samples:
-            prior = tuned_responsivity_prior(component)
+            prior = tuned_responsivity_prior(component, component_echo_line_prior)
             kls[f"{key}_kl"] = kl_from_samples(
                 flat_samples[key],
                 lambda x, prior=prior: _dist_log_prob_array(prior, x),
@@ -6308,7 +6315,8 @@ def main():
             "'pr34-prior' gives every group the single-responsivity prior; "
             "'literature' uses published line responsivities; 'tuned' uses normal priors "
             "in linear R (R >= 0, width 0.2) centered on the responsivities tuned on the "
-            "Stripe 82 band ratios, also for Fe II and the Balmer continuum. Requires "
+            "Stripe 82 band ratios, also for Fe II and the Balmer continuum; 'tuned-feii' "
+            "is 'tuned' with the Fe II center at 0.6, 'tuned-feii-mgii' also has Mg II at 0.45. Requires "
             "f_{mgii,civ,ciii,lineother}_psf_<band> columns. Off by default."
         ),
     )
