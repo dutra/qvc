@@ -483,3 +483,25 @@ def test_only_light_curve_conflicts_rejected_before_submission(monkeypatch, conf
     with pytest.raises(SystemExit) as error:
         parse_args()
     assert error.value.code == 2
+
+
+def test_component_echo_flag_is_off_by_default_and_passed_on_request(monkeypatch):
+    argv = ["sfitlc.py", "--fit", "chisq", "--chisq-csv", "a.csv", "--spectra-fit-h5", "b.h5"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert parse_args().component_echo is False
+    monkeypatch.setattr(sys, "argv", [*argv, "--component-echo"])
+    args = parse_args()
+    assert args.component_echo is True
+    assert "--component-echo" not in args.extra_fit_flags
+
+    job = JobConfig(description="chisq", object_ids=["1"], use_psf_constant_flux=True)
+    for enabled in (False, True):
+        script = build_sbatch_script(
+            "dec02_0100am_test_chisq",
+            job,
+            _args(component_echo=enabled),
+            "a.csv",
+            "b.h5",
+            object_ids_path=Path("/tmp/probe_chisq_object_ids.txt"),
+        )
+        assert script.count("--component-echo") == int(enabled)
