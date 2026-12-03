@@ -44,3 +44,7 @@ def test_map_starts_keep_the_lowest_loss_and_restore_the_seed(tmp_path):
     assert columns["map_best_seed"] == 13 and columns["map_loss_seed3"] == 5.0
     saved = json.loads(next(tmp_path.glob("*_map_starts.json")).read_text())
     assert [s["parameters"] for s in saved["starts"]] == [{"a": 3.0}, {"a": 13.0}, {"a": 23.0}]
+    other = tmp_path / "no_file"
+    other.mkdir()
+    assert joint.map_starts_columns(fitter, other, rec, write_file=False) == columns
+    assert not list(other.iterdir())

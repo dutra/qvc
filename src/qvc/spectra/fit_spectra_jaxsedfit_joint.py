@@ -1912,9 +1912,10 @@ def empty_joint_chi2_summary():
 #   "spectral_feature_priors": {...}   AGNConfig.spectral_feature_priors (replaced as a whole)
 #   "mask_rest": [[lo, hi], ...]       rest-frame Angstrom ranges whose spectral pixels are dropped
 #   "map_seeds": [3, 13, 23]           several MAP starts; the lowest final loss is kept (enable_map_starts)
+#   "map_starts_file": false           do not write <name>_map_starts.json (the losses stay in the catalog)
 #   "comment": free text
 CONFIG_VARIANT_KEYS = frozenset(
-    {"set", "agn_priors", "spectral_feature_priors", "mask_rest", "map_seeds", "comment"}
+    {"set", "agn_priors", "spectral_feature_priors", "mask_rest", "map_seeds", "map_starts_file", "comment"}
 )
 _CONFIG_VARIANT_CACHE = {}
 
@@ -1966,6 +1967,8 @@ def load_config_variant(path):
             and len(set(seeds)) == len(seeds)
         ):
             raise ValueError(f"--config-variant {path}: map_seeds must be a list of distinct non-negative integers")
+    if not isinstance(variant.get("map_starts_file", True), bool):
+        raise ValueError(f"--config-variant {path}: map_starts_file must be true or false")
     _CONFIG_VARIANT_CACHE[key] = variant
     return variant
 
@@ -2134,11 +2137,12 @@ def enable_map_starts(fitter, seeds):
     fitter.fit_map = fit_map
 
 
-def map_starts_columns(fitter, output_dir, rec):
+def map_starts_columns(fitter, output_dir, rec, *, write_file=True):
     """Catalog columns of a "map_seeds" run, and its per-start file <name>_map_starts.json."""
     starts = fitter.qvc_map_starts
-    path = Path(output_dir) / f"{joint_saved_name(rec)}_map_starts.json"
-    path.write_text(json.dumps({"object_id": str(rec["object_id"]), **starts}))
+    if write_file:
+        path = Path(output_dir) / f"{joint_saved_name(rec)}_map_starts.json"
+        path.write_text(json.dumps({"object_id": str(rec["object_id"]), **starts}))
     return {
         "map_best_seed": starts["best_seed"],
         **{f"map_loss_seed{s['seed']}": s["loss"] for s in starts["starts"]},
@@ -3854,7 +3858,8 @@ def run_one_fit(
         fit_result = fit_with_saved_initialization_plots(fitter, rec, args)
         result.update(laplace_fit_columns(args, fitter))
         if map_seeds:
-            result.update(map_starts_columns(fitter, args.output_dir, rec))
+            write_file = load_config_variant(args.config_variant).get("map_starts_file", True)
+            result.update(map_starts_columns(fitter, args.output_dir, rec, write_file=write_file))
         prediction = predict_catalog_posterior(
             fitter,
             kind="plot",
