@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Single-object multiband light-curve fitter using the DHO+BC+BLR model."""
 
+import json
 import os
 import sys
 import argparse
@@ -3334,7 +3335,10 @@ TUNED_RESPONSIVITY_CHOICES = {
 # The prior on R is the same; the Laplace fit, Gaussian in unconstrained space, then
 # reproduces it exactly, while sampling R itself (a log transform) pulls the MAP of a
 # group centered at 0 up to R = width.
-TUNED_RESPONSIVITY_INVERSE_CDF_CHOICES = ("tuned-exact",)
+TUNED_RESPONSIVITY_INVERSE_CDF_CHOICES = ("tuned-exact", "tuned-file")
+# 'tuned-file' is 'tuned-exact' with the centers of --component-echo-centers-file. It has no
+# built-in centers: load_tuned_responsivity_centers registers them, and using it before fails.
+TUNED_FILE_CHOICE = "tuned-file"
 COMPONENT_LINE_GROUP_PRIORS = ("pr34-prior", "literature", *TUNED_RESPONSIVITY_CHOICES)
 COMPONENT_LINE_GROUP_SUM_TOLERANCE = 1e-6
 
@@ -3342,6 +3346,20 @@ COMPONENT_LINE_GROUP_SUM_TOLERANCE = 1e-6
 def literature_line_responsivity_prior(group):
     center, width = LITERATURE_LINE_RESPONSIVITY_PRIORS[group]
     return dist.TruncatedNormal(loc=center, scale=width, low=1e-3, high=1.0)
+
+
+def load_tuned_responsivity_centers(path):
+    """Read {"centers": {component: R}} and register them for 'tuned-file'."""
+
+    with open(path) as handle:
+        centers = json.load(handle)["centers"]
+    if set(centers) != set(TUNED_RESPONSIVITY_CENTERS):
+        raise ValueError(f"{path}: need exactly the centers {sorted(TUNED_RESPONSIVITY_CENTERS)}.")
+    centers = {name: float(centers[name]) for name in TUNED_RESPONSIVITY_CENTERS}
+    if not all(np.isfinite(value) and 0.0 <= value <= 2.0 for value in centers.values()):
+        raise ValueError(f"{path}: centers must be finite and within 0-2, got {centers}.")
+    TUNED_RESPONSIVITY_CHOICES[TUNED_FILE_CHOICE] = centers
+    return centers
 
 
 def tuned_responsivity_prior(component, choice="tuned"):
@@ -3392,7 +3410,9 @@ def component_line_group_shares(source, bands):
 def sample_line_group_log_responsivity(line_group_shares, prior):
     """Sample one responsivity per line group and return the per-band log mixture."""
 
-    if prior not in COMPONENT_LINE_GROUP_PRIORS:
+    if prior == TUNED_FILE_CHOICE and prior not in TUNED_RESPONSIVITY_CHOICES:
+        raise ValueError("'tuned-file' needs the centers of --component-echo-centers-file.")
+    if prior not in (*COMPONENT_LINE_GROUP_PRIORS, TUNED_FILE_CHOICE):
         raise ValueError(f"prior must be one of {COMPONENT_LINE_GROUP_PRIORS}, got {prior!r}.")
     resp = []
     for group in COMPONENT_LINE_GROUPS:
@@ -6327,7 +6347,7 @@ def main():
     )
     parser.add_argument(
         "--component-echo-split-lines",
-        choices=COMPONENT_LINE_GROUP_PRIORS,
+        choices=(*COMPONENT_LINE_GROUP_PRIORS, TUNED_FILE_CHOICE),
         default=None,
         help=(
             "With --component-echo: one responsivity each for Mg II, C IV, C III] "
@@ -6337,9 +6357,15 @@ def main():
             "in linear R (R >= 0, width 0.2) centered on the responsivities tuned on the "
             "Stripe 82 band ratios, also for Fe II and the Balmer continuum; 'tuned-feii' "
             "is 'tuned' with the Fe II center at 0.6, 'tuned-feii-mgii' also has Mg II at 0.45; 'tuned-exact' "
-            "is 'tuned' with R sampled by inverse CDF, so that the Laplace fit keeps the exact prior. Requires "
+            "is 'tuned' with R sampled by inverse CDF, so that the Laplace fit keeps the exact prior; "
+            "'tuned-file' is 'tuned-exact' with the centers of --component-echo-centers-file. Requires "
             "f_{mgii,civ,ciii,lineother}_psf_<band> columns. Off by default."
         ),
+    )
+    parser.add_argument(
+        "--component-echo-centers-file",
+        default=None,
+        help="JSON file with the prior centers of 'tuned-file' (required there, refused elsewhere).",
     )
     args = parser.parse_args()
     try:
@@ -6407,6 +6433,13 @@ def main():
                 spectra_fit_h5s=args.spectra_fit_h5,
             )
 
+    if (args.component_echo_split_lines == TUNED_FILE_CHOICE) != bool(args.component_echo_centers_file):
+        raise ValueError(
+            "--component-echo-split-lines tuned-file and --component-echo-centers-file go together."
+        )
+    if args.component_echo_centers_file:
+        centers = load_tuned_responsivity_centers(args.component_echo_centers_file)
+        print(f"Tuned responsivity centers from {args.component_echo_centers_file}: {centers}")
     if args.component_echo_split_lines and not args.component_echo:
         raise ValueError("--component-echo-split-lines requires --component-echo.")
     component_echo_normalization = None
@@ -7044,6 +7077,10 @@ def main():
                 args.psf_fraction if args.subtract_psf_constant_flux else "none"
             )
             final_result["component_echo_split_lines"] = args.component_echo_split_lines or "none"
+            if args.component_echo_centers_file:
+                final_result["component_echo_centers"] = json.dumps(
+                    TUNED_RESPONSIVITY_CHOICES[TUNED_FILE_CHOICE], sort_keys=True
+                )
             final_result["component_echo"] = (
                 component_echo_normalization
                 if component_echo_normalization is not None
