@@ -505,3 +505,27 @@ def test_component_echo_flag_is_off_by_default_and_passed_on_request(monkeypatch
             object_ids_path=Path("/tmp/probe_chisq_object_ids.txt"),
         )
         assert script.count("--component-echo") == int(enabled)
+
+
+def test_tuned_file_needs_its_centers_file_and_no_plot_drops_the_figures(monkeypatch, tmp_path):
+    argv = ["sfitlc.py", "--fit", "chisq", "--chisq-csv", "a.csv", "--spectra-fit-h5", "b.h5"]
+    centers = tmp_path / "centers.json"
+    centers.write_text("{}")
+    tuned = ["--component-echo-split-lines", "tuned-file"]
+    for bad in (tuned, ["--component-echo-split-lines=tuned-file"],
+                ["--component-echo-centers-file", str(centers)],
+                [*tuned, "--component-echo-centers-file", str(tmp_path / "missing.json")],
+                ["--no-plot", "--only-light-curve-plot"]):
+        monkeypatch.setattr(sys, "argv", [*argv, *bad])
+        with pytest.raises(SystemExit) as error:
+            parse_args()
+        assert error.value.code == 2
+    monkeypatch.setattr(sys, "argv", [*argv, *tuned, "--no-plot", "--component-echo-centers-file", str(centers)])
+    args = parse_args()
+    job = JobConfig(description="chisq", object_ids=["1"], use_psf_constant_flux=True)
+    build = lambda a: build_sbatch_script("p_chisq", job, a, "a.csv", "b.h5", object_ids_path=Path("/tmp/p.txt"))  # noqa: E731
+    script = build(_args(no_plot=True, component_echo_centers_file=args.component_echo_centers_file,
+                         extra_fit_flags=args.extra_fit_flags))
+    assert str(centers.resolve()) in script and "tuned-file" in script
+    assert not re.search(r"(^|\s)--plot(\s|$)", script)
+    assert re.search(r"(^|\s)--plot(\s|$)", build(_args()))

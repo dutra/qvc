@@ -101,7 +101,21 @@ def parse_args():
                         action="store_true", help="Only create light-curve fit figures with PSD; suppress merge comparison plots.")
     parser.add_argument("--component-echo", action="store_true",
                         help="Pass --component-echo to the fitter: spectrally weighted line, Fe II and Balmer-continuum echoes.")
+    parser.add_argument("--no-plot", action="store_true",
+                        help="Do not pass --plot to the fitter (no per-object figures).")
+    parser.add_argument("--component-echo-centers-file", default=None,
+                        help="JSON prior centers, required with --component-echo-split-lines tuned-file.")
     args, extra_fit_flags = parser.parse_known_args()
+    uses_centers = any(flag == "tuned-file" or flag.endswith("=tuned-file") for flag in extra_fit_flags)
+    if uses_centers != bool(args.component_echo_centers_file):
+        parser.error("--component-echo-split-lines tuned-file and --component-echo-centers-file go together")
+    if args.component_echo_centers_file:
+        centers_path = Path(args.component_echo_centers_file).resolve()
+        if not centers_path.is_file():
+            parser.error(f"centers file not found: {centers_path}")
+        args.component_echo_centers_file = str(centers_path)
+    if args.no_plot and args.only_light_curve_plot:
+        parser.error("--no-plot is incompatible with --only-light-curve-plot")
     if args.only_light_curve_plot:
         for flag in ("--disable_combined_plot", "--disable_plot_psd"):
             if flag in extra_fit_flags:
@@ -501,8 +515,12 @@ def build_sbatch_script(
     base_flags.extend(job.extra_flags)
     if getattr(args, "only_light_curve_plot", False):
         base_flags.append("--only-light-curve-plot")
+    if getattr(args, "no_plot", False):
+        base_flags.remove("--plot")
     if getattr(args, "component_echo", False):
         base_flags.append("--component-echo")
+    if getattr(args, "component_echo_centers_file", None):
+        base_flags.extend(["--component-echo-centers-file", args.component_echo_centers_file])
     base_flags.extend(getattr(args, "extra_fit_flags", ()))
     submission = submission_record(
         "hpc_scripts/sfitlc.py",
