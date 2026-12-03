@@ -385,3 +385,31 @@ def test_tuned_exact_has_the_tuned_prior_and_laplace_reproduces_it():
         for x in (*[d[f"resp_{name}"] for d in draws.values()], laplace["tuned-exact"][f"resp_{name}"]):
             assert np.min(x) >= 0
             np.testing.assert_allclose(np.percentile(x, [16, 50, 84]), quantiles, atol=0.012)
+
+
+def test_tuned_file_centers_are_required_and_used(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="needs the centers"):
+        _split_model("tuned-file")[0] and fit.trace(
+            fit.seed(_split_model("tuned-file")[0], jax.random.PRNGKey(0))).get_trace()
+    monkeypatch.setattr(fit, "TUNED_RESPONSIVITY_CHOICES", dict(fit.TUNED_RESPONSIVITY_CHOICES))
+    path = tmp_path / "centers.json"
+    path.write_text('{"centers": {"feii": 0.1}}')
+    with pytest.raises(ValueError, match="exactly the centers"):
+        fit.load_tuned_responsivity_centers(path)
+    new = {"line_mgii": 0.2, "line_civ": 0.9, "line_ciii": 0.8, "line_lineother": 0.6, "feii": 0.3, "bc": 0.7}
+    path.write_text(fit.json.dumps({"centers": new}))
+    assert fit.load_tuned_responsivity_centers(path) == new
+    sites = fit.trace(fit.seed(_split_model("tuned-file")[0], jax.random.PRNGKey(4))).get_trace()
+    for name, center in new.items():
+        z = float(sites[f"z_resp_{name}"]["value"])
+        expected = fit.tuned_responsivity_prior(name, "tuned-file").icdf(fit.ndtr(z))
+        np.testing.assert_allclose(sites[f"resp_{name}"]["value"], expected, rtol=1e-6)
+        assert float(fit.tuned_responsivity_prior(name, "tuned-file").base_dist.loc) == center
+    # with the built-in centers in the file, 'tuned-file' is 'tuned-exact' to the last bit
+    path.write_text(fit.json.dumps({"centers": fit.TUNED_RESPONSIVITY_CENTERS}))
+    fit.load_tuned_responsivity_centers(path)
+    traces = [fit.trace(fit.seed(_split_model(c)[0], jax.random.PRNGKey(6))).get_trace() for c in ("tuned-file", "tuned-exact")]
+    assert list(traces[0]) == list(traces[1])
+    for name in traces[0]:
+        if traces[0][name]["value"] is not None:
+            np.testing.assert_array_equal(traces[0][name]["value"], traces[1][name]["value"])
