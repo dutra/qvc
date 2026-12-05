@@ -95,6 +95,7 @@ from qvc.hubble.hubble_utils import (
 from qvc.hubble import hubble_eiv_lf
 from qvc.hubble.hubble_eiv_lf import (
     EIV_DEFAULT_LF_MODEL,
+    EIV_MODE_LATENT_LF,
     EIV_MODE_NONE,
     EIV_MODES,
     EIV_TAU_Z_ENV,
@@ -3492,6 +3493,29 @@ def generate_fresh_completeness_sim_file(
     )
     return str(output_path)
 
+# Compact dynesty blobs (off by default): with QVC_HUBBLE_COMPACT_BLOBS=1 the sampler stores, per saved point, only the
+# rows (dmi, sd(L | m)) of the latent-lf blob as float32, instead of (ones, dmi, sd(L | m)) as float64 (a third of the
+# memory). Only for --eiv-mode latent-lf, where row 0 is identically 1. Unset, empty or 0 keeps the default behavior.
+def _compact_blobs_from_env():
+    raw = os.environ.get("QVC_HUBBLE_COMPACT_BLOBS", "").strip()
+    if raw in ("", "0"):
+        return False
+    if raw == "1":
+        return True
+    raise ValueError(f"QVC_HUBBLE_COMPACT_BLOBS must be unset, 0 or 1, got {raw!r}.")
+
+
+class _CompactBlobLoglike:
+    """Picklable dynesty log-likelihood wrapper: (logl, blob) -> (logl, blob[1:] as float32)."""
+
+    def __init__(self, func):
+        self.func = func
+
+    def __call__(self, theta, **kwargs):
+        logl, blob = self.func(theta, **kwargs)
+        return logl, np.asarray(blob)[1:].astype(np.float32)
+
+
 def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_LogdetCov,
                       *,
                       agn_pivot_context,
@@ -3538,6 +3562,11 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
     # eiv_mode None: the default (latent-lf; none for SN-only fits). "none" gives the forward likelihood.
     eiv_mode = resolve_eiv_mode(eiv_mode, only_sna=only_sna)
     eiv_active = eiv_is_active(eiv_mode)
+    compact_blobs = _compact_blobs_from_env()
+    if compact_blobs:
+        if normalize_eiv_mode(eiv_mode) != EIV_MODE_LATENT_LF:
+            raise ValueError("QVC_HUBBLE_COMPACT_BLOBS=1 requires --eiv-mode latent-lf (row 0 of the blob is then identically 1).")
+        print("[compact blobs] on: dynesty stores (dmi, sd(L | m)) per saved point as float32; integrals = 1 (latent-lf).")
     if eiv_active and (only_sna or df_calibrators is not None):
         raise NotImplementedError(
             "--eiv-mode latent-lf requires AGN data and does not support --agn_calibrators."
@@ -4143,6 +4172,8 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                 if agn_calibrators_data is not None and not only_sna
                 else log_likelihood
             )
+            if compact_blobs:
+                loglike_func = _CompactBlobLoglike(loglike_func)
             sampler = DynamicNestedSampler(
                 loglike_func,
                 prior_transform_dynesty,
@@ -4253,17 +4284,33 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
     
         # ===== Highest posterior weight (MAP-ish) sample =====
         idx_max_weight = np.argmax(weights)
-        integrals_max_w = blobs[idx_max_weight,:][0]  # this is integrals for that sample, shape: (nobj,)
-        dmi_max_w = blobs[idx_max_weight,:][1]  # this is dmi for that sample, shape: (nobj,)
-        dmi_posterior_median = np.median(flat_blobs[:, 1, :], axis=0)
-        dmi_posterior_sigma = 0.5 * (
-            np.percentile(flat_blobs[:, 1, :], 84, axis=0)
-            - np.percentile(flat_blobs[:, 1, :], 16, axis=0)
-        )
-        if completeness and flat_blobs.ndim == 3 and flat_blobs.shape[1] >= 3:
-            dmi_selection_sigma_posterior_median = np.median(flat_blobs[:, 2, :], axis=0)
+        if not compact_blobs:
+            integrals_max_w = blobs[idx_max_weight,:][0]  # this is integrals for that sample, shape: (nobj,)
+            dmi_max_w = blobs[idx_max_weight,:][1]  # this is dmi for that sample, shape: (nobj,)
+            dmi_posterior_median = np.median(flat_blobs[:, 1, :], axis=0)
+            dmi_posterior_sigma = 0.5 * (
+                np.percentile(flat_blobs[:, 1, :], 84, axis=0)
+                - np.percentile(flat_blobs[:, 1, :], 16, axis=0)
+            )
+            if completeness and flat_blobs.ndim == 3 and flat_blobs.shape[1] >= 3:
+                dmi_selection_sigma_posterior_median = np.median(flat_blobs[:, 2, :], axis=0)
+            else:
+                dmi_selection_sigma_posterior_median = None
         else:
-            dmi_selection_sigma_posterior_median = None
+            # compact layout: rows (dmi, sd(L | m)) in float32; the latent-lf integrals row is identically 1
+            dmi_flat = np.asarray(flat_blobs[:, 0, :], dtype=float)
+            integrals_max_w = np.ones(blobs.shape[-1], dtype=float)
+            dmi_max_w = np.asarray(blobs[idx_max_weight, 0, :], dtype=float)
+            dmi_posterior_median = np.median(dmi_flat, axis=0)
+            dmi_posterior_sigma = 0.5 * (
+                np.percentile(dmi_flat, 84, axis=0)
+                - np.percentile(dmi_flat, 16, axis=0)
+            )
+            del dmi_flat
+            if completeness and flat_blobs.ndim == 3 and flat_blobs.shape[1] >= 2:
+                dmi_selection_sigma_posterior_median = np.median(np.asarray(flat_blobs[:, 1, :], dtype=float), axis=0)
+            else:
+                dmi_selection_sigma_posterior_median = None
         
         print("\nHighest-weight (posterior) sample:")
         print("  idx:", idx_max_weight)
