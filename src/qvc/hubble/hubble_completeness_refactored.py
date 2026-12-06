@@ -2030,12 +2030,16 @@ def get_completeness_function_2d(
                     "fontsize": 10,
                     "colors": "black",
                 }
-                ax.clabel(
-                    contours,
-                    levels=[10.0, 25.0],
-                    manual=[(19.1, 1.75), (17.9, 0.75), (21.1, 1.5)],
-                    **label_options,
-                )
+                # label only the contour levels that exist in this map (a small sample can
+                # lack the 25% contour; labelling a missing level raised ValueError)
+                present = [lv for lv in (10.0, 25.0) if np.any(np.isclose(contours.levels, lv))]
+                if present:
+                    ax.clabel(
+                        contours,
+                        levels=present,
+                        manual=[(19.1, 1.75), (17.9, 0.75), (21.1, 1.5)][: len(present) + 1],
+                        **label_options,
+                    )
             ax.set_ylabel(r"$z$", fontsize=16)
             ax.set_xlabel(r"$m_{2500\,\mathrm{\AA}}$ (mag)", fontsize=16)
             ax.tick_params(axis="both", which="both", labelsize=14)
