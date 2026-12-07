@@ -428,6 +428,13 @@ def test_eiv_posterior_products_and_binned_errors(tmp_path):
     t = binned_residual_table(prod["z"], prod["resid"], prod["mu_obj_err"], edges=(0.5, 1.0, 1.5, 2.0, 3.0))
     np.testing.assert_allclose(t["median_err_boot"], t["median_err"], rtol=0.35)
     np.testing.assert_allclose(t["wmean_err_boot"], t["wmean_err"] * np.sqrt(t["chi2_red_in_bin"]), rtol=0.35)
+    # the residual-driver diagnostics take these products directly (as in _run_single_eiv_plots)
+    from qvc.hubble.hubble_eiv_drivers import write_eiv_residual_driver_figures
+
+    table = pd.DataFrame({"a_2500_total": rng.gamma(2.0, 0.15, 1500), "f_bc_3000": 10 ** rng.normal(-0.8, 0.3, 1500)})
+    drivers = write_eiv_residual_driver_figures(prod, table, np.ones(1500, bool), str(tmp_path / "diagnostics"))
+    assert (tmp_path / "diagnostics" / "relation_M_fixed_zL_vs_params.pdf").exists()
+    assert set(drivers["panels"].param) == {"a_2500", "bc_3000"}
 
 
 def test_joint_sn_plus_eiv_likelihood_is_the_sum_of_its_parts():
