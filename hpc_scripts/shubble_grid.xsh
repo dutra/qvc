@@ -240,6 +240,7 @@ def hubble_arguments(*, n_value, zmax, prefix, speed, settings):
         "--bright-subsample-margin", "0.2",
         "--cosmo_models", "FlatLambdaCDM", "FlatwCDM", "Flatw0waCDM",
         "--run", "single",
+        "--eiv-mode", "none",
         "--speed", str(speed),
         "--spectra_fit_csv", SPECTRA_FIT_CSV,
         "--magnitude-convention", settings["QVC_HUBBLE_MAGNITUDE_CONVENTION"],

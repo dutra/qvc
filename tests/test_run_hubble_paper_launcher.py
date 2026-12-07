@@ -113,12 +113,13 @@ def test_science_profile_and_paper_outputs(tmp_path, overrides, args):
             overrides.get("QVC_HUBBLE_BRIGHT_SUBSAMPLE_MARGIN", "0.2")
         ]
         assert "--resume" in actual
+        assert actual["--eiv-mode"] == ["none"]  # the paper uses the forward likelihood
         assert "--skip-debiased-residual-plot" in actual
         assert not ({"--resume-if-exists", "--minimal-plots", "--skip_plots"} & actual.keys())
         exceptions = {"--sdss-target-selection", "--agn-sigma-pivot", "--agn-tau-pivot", "--spectra_fit_csv", "--cosmo_models", "--run", "--speed", "--z_range", "--result_prefix",
                       "--prefix", "--plot-completeness", "--bright-subsample-margin",
                       "--resume", "--resume-if-exists", "--skip-debiased-residual-plot",
-                      "--minimal-plots", "--early-de-guard"}
+                      "--minimal-plots", "--early-de-guard", "--eiv-mode"}
         assert {k: v for k, v in actual.items() if k not in exceptions} == {
             k: v for k, v in reference.items() if k not in exceptions}
         assert call["args"][-1] == overrides.get(

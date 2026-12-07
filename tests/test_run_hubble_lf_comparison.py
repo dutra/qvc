@@ -100,6 +100,7 @@ def test_sweep_runs_every_model_with_only_the_intended_environment_changes(
             "QVC_HUBBLE_MINIMAL_PLOTS": "true",
             "QVC_HUBBLE_COMPLETENESS_MAGNITUDE": run.completeness_magnitude,
             "QVC_HUBBLE_PREFIX": model_prefix,
+            "QVC_HUBBLE_EIV_MODE": "none",
         }
         if run.shen_lf_mode is not None:
             expected_environment["QVC_HUBBLE_SHEN_LF_MODE"] = run.shen_lf_mode
@@ -568,6 +569,7 @@ def test_default_sweep_speed_and_model_selection(monkeypatch):
         assert env['QVC_HUBBLE_SPEED'] == 'standard'
         assert env['QVC_HUBBLE_COSMO_MODELS'] == 'Flatw0waCDM'
         assert env['QVC_HUBBLE_RUN_MODE'] == 'single'
+        assert env['QVC_HUBBLE_EIV_MODE'] == 'none'
 
 
 @pytest.mark.skipif(shutil.which('xonsh') is None, reason='xonsh is required')

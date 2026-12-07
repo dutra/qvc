@@ -58,6 +58,12 @@ if fit_mode not in {"joint", "agn-only-no-bright-cut"}:
     raise ValueError("QVC_HUBBLE_MODE must be joint or agn-only-no-bright-cut")
 agn_only = fit_mode == "agn-only-no-bright-cut"
 fit_mode_args = ["--only_agn"] if agn_only else []
+# AGN likelihood: unset uses the hubble_fit default (latent-lf, the errors-in-variables
+# likelihood); QVC_HUBBLE_EIV_MODE=none selects the forward likelihood.
+eiv_mode = str(__xonsh__.env.get("QVC_HUBBLE_EIV_MODE", "")).strip().lower()
+if eiv_mode not in {"", "latent-lf", "none"}:
+    raise ValueError("QVC_HUBBLE_EIV_MODE must be latent-lf or none (or unset).")
+fit_mode_args += ["--eiv-mode", eiv_mode] if eiv_mode else []
 cosmo_models = str(__xonsh__.env.get(
     "QVC_HUBBLE_COSMO_MODELS", "Flatw0waCDM FlatLambdaCDM FlatwCDM"
 )).split()
@@ -301,6 +307,7 @@ $PREFIX = __xonsh__.env.get(
 prefix = $PREFIX
 echo "Running hubble_fit.py and PREFIX=" $PREFIX
 echo "Using Hubble fit mode:" @(fit_mode)
+echo "Using AGN likelihood (--eiv-mode):" @(eiv_mode or "latent-lf (default)")
 echo "Fit mean-luminosity redshift evolution:" @(str(fit_redshift_mean))
 echo "Fit intrinsic-scatter redshift evolution:" @(str(fit_redshift_log_f))
 echo "Using cumulative Hubble cut tier:" @(cut_tier)

@@ -12151,6 +12151,7 @@ def _blob_for_theta(theta, *, df_agn, df_pantheon, cosmo_model,
         agn_pivot_context=agn_pivot_context,
         prior_profile=prior_profile,
         only_sna=False, use_full_cov=use_full_cov,
+        eiv_mode="none",  # selection blob of the forward likelihood
     )
     z = df_agn['z'].values
     m_obs = df_agn['apparent_mag_2500'].values

@@ -1011,7 +1011,7 @@ def test_log_likelihood_finite_on_fake_lcdm_data(fake_data):
         agn_pivot_context=pivot_context,
         agn_calibrators_data=None,
         only_sna=False,
-        use_full_cov=False,
+        use_full_cov=False, eiv_mode="none"
     )
 
     assert np.isfinite(logl)
@@ -1085,6 +1085,7 @@ def test_posterior_draw_likelihood_replaces_sigma_tau_covariance(fake_data):
         agn_calibrators_data=None,
         only_agn=True,
         use_full_cov=False,
+        eiv_mode="none",
     )
     empirical_logl, _ = hubble_likelihood.log_likelihood(
         theta,
@@ -1157,7 +1158,7 @@ def test_log_likelihood_only_agn_skips_pantheon_and_sn_parameter(fake_data):
         agn_pivot_context=pivot_context,
         agn_calibrators_data=None,
         only_agn=True,
-        use_full_cov=False,
+        use_full_cov=False, eiv_mode="none"
     )
 
     assert np.isfinite(logl)
@@ -1202,6 +1203,7 @@ def test_log_likelihood_enforces_selected_prior_profile(fake_data):
         fixed_h0=70.0,
         only_agn=True,
         use_full_cov=False,
+        eiv_mode="none",
     )
 
     centered_logl, centered_blob = hubble_likelihood.log_likelihood(
@@ -1254,7 +1256,7 @@ def test_flatw0wa_early_de_guard_is_opt_in(fake_data, prior_profile):
         agn_calibrators_data=None,
         prior_profile=prior_profile,
         only_sna=False,
-        use_full_cov=False,
+        use_full_cov=False, eiv_mode="none"
     )
     logl_guarded, blob_guarded = hubble_likelihood.log_likelihood(
         theta,
@@ -1271,7 +1273,7 @@ def test_flatw0wa_early_de_guard_is_opt_in(fake_data, prior_profile):
         prior_profile=prior_profile,
         early_de_guard=True,
         only_sna=False,
-        use_full_cov=False,
+        use_full_cov=False, eiv_mode="none"
     )
 
     assert params["w0"] + params["wa"] >= 0.0
@@ -1431,7 +1433,7 @@ def test_compute_direct_full_sample_completeness_summaries_freezes_fit_pivots(fa
         agn_calibrators_data=None,
         agn_pivot_context=fit_pivot_context,
         only_sna=False,
-        use_full_cov=False,
+        use_full_cov=False, eiv_mode="none"
     )
     _, naive_plot_blob = hubble_likelihood.log_likelihood(
         theta,
@@ -1446,7 +1448,7 @@ def test_compute_direct_full_sample_completeness_summaries_freezes_fit_pivots(fa
         agn_calibrators_data=None,
         agn_pivot_context=plot_pivot_context,
         only_sna=False,
-        use_full_cov=False,
+        use_full_cov=False, eiv_mode="none"
     )
 
     (
@@ -1848,7 +1850,7 @@ def test_run_single_skip_plots_smoke(fake_data, monkeypatch, tmp_path):
         z_range=(0.44, 3.16),
         skip_plots=True,
         disable_sigma_clip_pass=True,
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     samples_out, labels_out, _, logz, logzerr, residuals, age, age_err = result
@@ -1946,7 +1948,7 @@ def test_run_single_resume_loads_stored_pivot_without_recomputing(
         skip_plots=True,
         disable_sigma_clip_pass=True,
         resume=str(resume_path),
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     assert observed_contexts == [stored_context]
@@ -2084,7 +2086,7 @@ def test_run_single_threads_direct_full_sample_debias_arrays_to_plots(monkeypatc
         speed="fastest",
         z_range=(0.44, 3.16),
         disable_sigma_clip_pass=True,
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     debiased_hubble_calls = [
@@ -2205,7 +2207,7 @@ def test_run_single_only_sna_smoke(fake_data, monkeypatch, tmp_path, requested_c
         z_range=(0.44, 3.16),
         skip_plots=False,
         prefix="unit",
-        agn_pivot_context=None,
+        agn_pivot_context=None, eiv_mode="none"
     )
 
     samples_out, labels_out, _, logz, logzerr, residuals, age, age_err = result
@@ -2279,7 +2281,7 @@ def test_run_single_only_agn_keeps_agn_hubble_plots(fake_data, monkeypatch, tmp_
         z_range=(0.44, 3.16),
         disable_sigma_clip_pass=True,
         skip_plots=False,
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     samples_out, labels_out, _, logz, logzerr, residuals, age, age_err = result
@@ -3313,7 +3315,7 @@ def test_run_single_two_pass_sigma_clip_uses_plot_hubble_clipping_sigma(monkeypa
         z_range=(0.44, 3.16),
         disable_sigma_clip_pass=False,
         sigma_clip_threshold=3.0,
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     assert len(pipeline_calls) == 2
@@ -3401,7 +3403,7 @@ def test_run_single_only_agn_two_pass_passes_only_agn_to_pass1_clipped_plot(monk
         z_range=(0.44, 3.16),
         disable_sigma_clip_pass=False,
         sigma_clip_threshold=3.0,
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     assert len(pipeline_calls) == 2
@@ -3503,7 +3505,7 @@ def test_run_single_calls_agn_table_only_for_joint_flatw0wa(monkeypatch, tmp_pat
         speed="fastest",
         z_range=(0.44, 3.16),
         skip_plots=False,
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     assert len(latex_calls) == 1
@@ -3570,7 +3572,7 @@ def test_run_single_does_not_call_agn_table_for_only_sna(monkeypatch, tmp_path):
         speed="fastest",
         z_range=(0.44, 3.16),
         skip_plots=False,
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     assert latex_calls == []
@@ -3627,7 +3629,7 @@ def test_run_single_does_not_call_agn_table_when_skip_plots(monkeypatch, tmp_pat
         z_range=(0.44, 3.16),
         skip_plots=True,
         disable_sigma_clip_pass=True,
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     assert latex_calls == []
@@ -3691,7 +3693,7 @@ def test_run_single_compare_sigma_only_skips_plotting_but_keeps_fit_outputs(monk
         skip_plots=False,
         compare_sigma_only=True,
         disable_sigma_clip_pass=True,
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     samples_out, labels_out, _, logz, logzerr, residuals, age, age_err = result
@@ -3793,7 +3795,7 @@ def test_run_single_minimal_plots_keeps_debiased_hubble_and_luminosity_plots(mon
         z_range=(0.44, 3.16),
         disable_sigma_clip_pass=True,
         minimal_plots=True,
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     assert len(pipeline_kwargs) == 1
@@ -4240,7 +4242,7 @@ def test_run_mcmc_pipeline_requires_eta_sigma_columns_when_flag_enabled(fake_dat
             completeness=False,
             use_full_cov=False,
             speed="fastest",
-            use_eta_sigma_term=True,
+            use_eta_sigma_term=True, eiv_mode="none"
         )
 
 
@@ -4264,7 +4266,7 @@ def test_run_mcmc_pipeline_requires_finite_eta_sigma_err_when_flag_enabled(fake_
             completeness=False,
             use_full_cov=False,
             speed="fastest",
-            use_eta_sigma_term=True,
+            use_eta_sigma_term=True, eiv_mode="none"
         )
 
 
@@ -4361,7 +4363,7 @@ def test_run_mcmc_pipeline_compare_sigma_only_skips_completeness_plots_on_resume
         speed="fastest",
         prefix="unit",
         compare_sigma_only=True,
-        completeness_sim_file="dummy_completeness.h5",
+        completeness_sim_file="dummy_completeness.h5", eiv_mode="none"
     )
 
     assert result[0].shape == (3, 1)
@@ -4446,12 +4448,14 @@ def test_run_mcmc_pipeline_uses_explicit_parent_sample_for_completeness_map(monk
         prefix="unit",
         prior_profile="centered_lcdm",
         completeness_sim_file="dummy_completeness.h5",
-        df_agn_completeness=df_parent,
+        df_agn_completeness=df_parent, eiv_mode="none"
     )
 
     assert result[6].shape == (len(df_fit),)
     assert completeness_sample_ids == [df_parent["object_id"].tolist()]
     assert sampler_logl_kwargs[0]["prior_profile"] == "centered_lcdm"
+    # log_likelihood defaults to latent-lf: the forward mode must reach the sampler explicitly.
+    assert sampler_logl_kwargs[0]["eiv_mode"] == "none"
     audit_paths = list(
         (tmp_path / "plots" / "hubble" / "unit").glob(
             "*/completeness_audit_pre_post_cuts.pdf"
@@ -4682,7 +4686,7 @@ def test_run_single_resume_replot_with_cuts_bypasses_sampling_passes_and_plots_c
         resume=str(resume_path),
         speed="fastest",
         prefix="unit",
-        resume_replot_with_cuts=True,
+        resume_replot_with_cuts=True, eiv_mode="none"
     )
 
     expected_fit_ids = ["agn_000", "agn_001", "agn_003"]
@@ -4848,7 +4852,7 @@ def test_run_single_two_pass_sigma_clip_filters_outliers_and_writes_diagnostics(
         z_range=(0.44, 3.16),
         disable_sigma_clip_pass=False,
         sigma_clip_threshold=3.0,
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     assert len(pipeline_calls) == 2
@@ -5018,7 +5022,7 @@ def test_run_single_two_pass_sigma_clip_fresh_mode_reruns_without_warm_start(mon
         disable_sigma_clip_pass=False,
         sigma_clip_threshold=3.0,
         sigma_clip_second_pass_mode="fresh",
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     assert len(pipeline_calls) == 2
@@ -5144,7 +5148,7 @@ def test_run_single_two_pass_sigma_clip_removes_clipped_object_ids_from_second_p
         z_range=(0.44, 3.16),
         disable_sigma_clip_pass=False,
         sigma_clip_threshold=3.0,
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     expected_full_ids = ["agn_000", "agn_001", "agn_002", "agn_003", "agn_004", "agn_001"]
@@ -5248,7 +5252,7 @@ def test_run_single_two_pass_sigma_clip_keeps_new_pass2_outlier(monkeypatch, tmp
         z_range=(0.44, 3.16),
         disable_sigma_clip_pass=False,
         sigma_clip_threshold=3.0,
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     run_dir = tmp_path / hubble_fit.model_plot_path("unit", "FlatLambdaCDM")
@@ -5364,7 +5368,7 @@ def test_run_single_two_pass_sigma_clip_keeps_out_of_range_survivor_in_stage2_pl
         z_range=(0.44, 3.16),
         disable_sigma_clip_pass=False,
         sigma_clip_threshold=3.0,
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     expected_stage2_plot_ids = [
@@ -5505,7 +5509,7 @@ def test_run_single_resume_stage_pass2_skips_first_pass(monkeypatch, tmp_path):
         sigma_clip_threshold=3.0,
         resume=True,
         resume_stage="pass2",
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     assert len(pipeline_calls) == 1
@@ -5546,7 +5550,7 @@ def test_run_single_resume_stage_pass2_rejects_legacy_checkpoint(monkeypatch, tm
             sigma_clip_threshold=3.0,
             resume=True,
             resume_stage="pass2",
-            prefix="unit",
+            prefix="unit", eiv_mode="none"
         )
 
 
@@ -5613,7 +5617,7 @@ def test_run_single_resume_stage_pass1_stops_before_second_pass(monkeypatch, tmp
         disable_sigma_clip_pass=False,
         sigma_clip_threshold=3.0,
         resume_stage="pass1",
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     assert len(pipeline_calls) == 1
@@ -5724,7 +5728,7 @@ def test_run_single_disable_sigma_clip_pass_skips_two_pass_branch(monkeypatch, t
         z_range=(0.44, 3.16),
         disable_sigma_clip_pass=True,
         sigma_clip_threshold=3.0,
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     assert len(pipeline_calls) == 1
@@ -6427,7 +6431,7 @@ def test_sna_pipeline_ignores_completeness_and_preserves_likelihood(fake_data, m
                 completeness=requested, completeness_mode="ignored", completeness_magnitude="ignored",
                 completeness_params_override=object(), bright_subsample_cut=object(),
                 selection_attenuation_mode="joint-posterior", plot_completeness=True,
-                use_full_cov=False, speed="fastest", prefix="sna")
+                use_full_cov=False, speed="fastest", prefix="sna", eiv_mode="none")
     assert np.isfinite(values).all()
     assert values[0] == values[1]
 
@@ -6456,7 +6460,7 @@ def test_single_and_full_deliver_same_selected_and_parent_ids(monkeypatch, tmp_p
         disable_sigma_clip_pass=True, skip_plots=True, speed="quicker", prefix="matched")
     with pytest.raises(ReachedSampler):
         hubble_fit.run_single(selected, parent, pantheon, None, True, None,
-            cosmo_model="FlatLambdaCDM", **kwargs)
+            cosmo_model="FlatLambdaCDM", eiv_mode="none", **kwargs)
     with pytest.raises(ReachedSampler):
         hubble_fit.run_all(selected, parent, pantheon, None, True, None,
             cosmo_models=["FlatLambdaCDM"], **kwargs)

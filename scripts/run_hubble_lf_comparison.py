@@ -124,6 +124,9 @@ def build_child_environment(
             "QVC_HUBBLE_MINIMAL_PLOTS": "true",
             "QVC_HUBBLE_COMPLETENESS_MAGNITUDE": run.completeness_magnitude,
             "QVC_HUBBLE_PREFIX": model_prefix,
+            # Paper selection with the forward likelihood, whose debiased
+            # Hubble diagram this comparison collects.
+            "QVC_HUBBLE_EIV_MODE": "none",
         }
     )
     if run.shen_lf_mode is None:

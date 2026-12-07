@@ -927,6 +927,7 @@ def _compute_numpy_blobs_from_samples(
             only_sna=only_sna,
             only_agn=only_agn,
             use_full_cov=True,
+            eiv_mode="none",  # the JAX backend has only the forward likelihood
         )
         logls.append(float(logl))
         blobs.append(np.asarray(blob, dtype=float))

@@ -530,6 +530,7 @@ def _fit_arm(
         completeness_magnitude="dereddened",
         selection_attenuation_mode="fixed-offset",
         light_curve_uncertainty_mode="covariance",
+        eiv_mode="none",  # this validation tests the forward likelihood
         N=len(fit_frame),
         minimal_plots=True,
         disable_ceph_dist_calibration=False,

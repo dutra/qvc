@@ -101,6 +101,18 @@ def eiv_is_active(mode):
     return normalize_eiv_mode(mode) != EIV_MODE_NONE
 
 
+# Default likelihood of the AGN part of the Hubble fit. Pass eiv_mode="none" (CLI --eiv-mode none) for the
+# forward likelihood.
+EIV_DEFAULT_MODE = EIV_MODE_LATENT_LF
+
+
+def resolve_eiv_mode(mode, *, only_sna=False):
+    """eiv_mode with the default applied: None means latent-lf, or none for an SN-only fit (no AGN data)."""
+    if mode is None:
+        return EIV_MODE_NONE if only_sna else EIV_DEFAULT_MODE
+    return normalize_eiv_mode(mode)
+
+
 def eiv_hyper_priors(*, free_error_scale=False):
     """Ordered (label, bounds) of the extra latent-lf hyperparameters."""
     priors = list(EIV_HYPER_PRIORS)

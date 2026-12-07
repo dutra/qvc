@@ -190,7 +190,7 @@ def test_zero_amplitude_likelihood_equals_baseline():
             z_pivot_agn=1.5,
             agn_pivot_context=context,
             only_agn=True,
-            use_f_agn_psf_2500_sigmoid_term=enabled,
+            use_f_agn_psf_2500_sigmoid_term=enabled, eiv_mode="none"
         )[0]
 
     assert evaluate(True, sigmoid_context) == pytest.approx(
