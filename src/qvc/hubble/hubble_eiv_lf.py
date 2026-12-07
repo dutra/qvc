@@ -35,6 +35,19 @@ Sigma follow from the two conditionals above:
 
 The limits eta -> 0 (scatter in M at fixed x only) and sigma_M -> 0 (scatter
 in x at fixed L only) are both contained.
+
+Optional selection on the variability (switch ``QVC_EIV_SELECTION_TABLE``,
+off by default).  If the sample is also cut on a light-curve statistic
+(e.g. chi2_nu >= c), the selection does not cancel.  With P_i(pass | s, t)
+the probability that object i's light curve passes the cut given its TRUE
+(s, t) (realization noise included), the per-object likelihood becomes
+
+    ln p(x_obs | m, z, sel) = ln p(x_obs | m, z) - ln P(sel | m, z)
+    P(sel | m, z) = int dL p(L | m, z) int dx P_i(pass | x) N(x; xbar(L), Sigma)
+
+(Sigma without the measurement covariance: the noise of the light curve is
+inside P_i; the factor P(pass | x_obs) is treated as data only).  See
+:func:`eiv_selection_log_prob`.
 """
 
 from __future__ import annotations
@@ -125,6 +138,15 @@ def _eiv_err_scale_fixed_from_env():
 
 
 EIV_ERR_SCALE_FIXED = _eiv_err_scale_fixed_from_env()
+
+
+# Variability-selection completeness term (off by default): path of an npz with arrays object_id (N),
+# s_grid (ns), t_grid (nt) (regular grids of s = log10(sigma / 0.2), t = log10(tau_rf / 200), the pivoted
+# regressors) and log_p_pass (N, ns, nt) = ln P_i(pass | s, t).  Unset or empty: no selection term.
+EIV_SELECTION_ENV = "QVC_EIV_SELECTION_TABLE"
+EIV_SELECTION_TABLE = os.environ.get(EIV_SELECTION_ENV, "").strip() or None
+EIV_SELECTION_LOGP_FLOOR = -30.0  # ln P floor of the table (non-finite or smaller values are raised to it)
+EIV_SELECTION_GH = 5  # Gauss-Hermite nodes per axis of the (s, t) integral
 
 
 def _eiv_k2(params):
@@ -581,6 +603,10 @@ def eiv_lf_agn_loglike(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, pi
     ll, det = eiv_lf_conditional(params, n_nodes=n_nodes, return_details=True, **inputs)
     dmi = inputs["dm_obs"] - det["E_L_given_m"]
     blob = np.vstack([np.ones_like(dmi), dmi, np.sqrt(det["var_L_given_m"])])
+    sel = _selection_for(agn_data)
+    if sel is not None:
+        lnsel = eiv_selection_log_prob(params, sel=sel, n_nodes=n_nodes, **inputs)
+        return float(np.sum(ll) - np.sum(lnsel)), blob
     return float(np.sum(ll)), blob
 
 
@@ -635,3 +661,168 @@ def eiv_object_terms(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, pivo
         err_meas=np.sqrt(lc_var + det_meas["var_L_given_m"]),
         err_total=np.sqrt(lc_var + alpha**2 * eta2 + det["var_L_given_m"]),
     )
+
+
+# ---------------------------------------------------------------------------
+# Variability-selection completeness term
+# ---------------------------------------------------------------------------
+def _regular_grid(g, name):
+    g = np.asarray(g, dtype=float)
+    if g.ndim != 1 or g.size < 2 or not np.all(np.isfinite(g)):
+        raise ValueError(f"selection table: {name} must be a finite 1-d grid with at least 2 nodes.")
+    d = np.diff(g)
+    if not (np.all(d > 0.0) and np.allclose(d, d[0], rtol=1e-5, atol=0.0)):
+        raise ValueError(f"selection table: {name} must be regular and increasing.")
+    return float(g[0]), float((g[-1] - g[0]) / (g.size - 1)), int(g.size)
+
+
+def _ids_as_str(ids):
+    ids = np.asarray(ids)
+    if ids.dtype.kind == "f":
+        if not np.all(np.isfinite(ids)) or np.any(ids != np.round(ids)):
+            raise ValueError("selection table: non-integer float object ids.")
+        ids = ids.astype(np.int64)
+    return np.array([str(v).strip() for v in ids.tolist()])
+
+
+def load_selection_table(path, object_ids, *, floor=EIV_SELECTION_LOGP_FLOOR):
+    """ln P_i(pass | s, t) tables aligned to ``object_ids`` (the likelihood's object order).
+
+    Returns dict(log_p (N, ns, nt) float64, s0, ds, ns, t0, dt, nt, path).  Values that are not finite or are
+    below ``floor`` are set to ``floor``; values above 0 to 0.  Every object of the sample must be in the file.
+    Outside the grid the table is extended with its edge values (constant extrapolation).
+    """
+    with np.load(path, allow_pickle=False) as f:
+        ids = _ids_as_str(f["object_id"])
+        s0, ds, ns = _regular_grid(f["s_grid"], "s_grid")
+        t0, dt, nt = _regular_grid(f["t_grid"], "t_grid")
+        lp = np.asarray(f["log_p_pass"])
+    if lp.shape != (ids.size, ns, nt):
+        raise ValueError(f"selection table: log_p_pass has shape {lp.shape}, expected {(ids.size, ns, nt)}.")
+    pos = {v: i for i, v in enumerate(ids)}
+    if len(pos) != ids.size:
+        raise ValueError("selection table: duplicate object ids.")
+    want = _ids_as_str(object_ids)
+    missing = [v for v in want if v not in pos]
+    if missing:
+        raise KeyError(f"selection table {path}: {len(missing)} of {want.size} objects missing (e.g. {missing[:3]}).")
+    idx = np.array([pos[v] for v in want], dtype=np.int64)
+    lp = lp[idx].astype(float)
+    lp = np.clip(np.where(np.isfinite(lp), lp, floor), floor, 0.0)
+    return dict(log_p=lp, s0=s0, ds=ds, ns=ns, t0=t0, dt=dt, nt=nt, path=str(path), object_id=want)
+
+
+_SELECTION_CACHE = {}
+
+
+def _selection_for(agn_data):
+    """The aligned selection table of QVC_EIV_SELECTION_TABLE for this sample (None when the switch is off)."""
+    if EIV_SELECTION_TABLE is None:
+        return None
+    ids = _ids_as_str(agn_data["object_id"])
+    hit = _SELECTION_CACHE.get(EIV_SELECTION_TABLE)
+    if hit is None or hit["object_id"].shape != ids.shape or not np.array_equal(hit["object_id"], ids):
+        hit = load_selection_table(EIV_SELECTION_TABLE, ids)
+        _SELECTION_CACHE.clear()
+        _SELECTION_CACHE[EIV_SELECTION_TABLE] = hit
+    return hit
+
+
+def selection_interp(sel, s, t):
+    """Bilinear interpolation of ln P_i(pass | s, t); s, t have shape (N, ...) (row i = object i)."""
+    s = np.asarray(s, dtype=float)
+    t = np.asarray(t, dtype=float)
+    ns, nt = sel["ns"], sel["nt"]
+    ps = np.clip((s - sel["s0"]) / sel["ds"], 0.0, ns - 1.0)
+    pt = np.clip((t - sel["t0"]) / sel["dt"], 0.0, nt - 1.0)
+    ks = np.minimum(np.floor(ps).astype(np.int64), ns - 2)
+    kt = np.minimum(np.floor(pt).astype(np.int64), nt - 2)
+    fs = ps - ks
+    ft = pt - kt
+    i = np.arange(s.shape[0]).reshape((-1,) + (1,) * (s.ndim - 1))
+    lp = sel["log_p"]
+    v00 = lp[i, ks, kt]
+    v01 = lp[i, ks, kt + 1]
+    v10 = lp[i, ks + 1, kt]
+    v11 = lp[i, ks + 1, kt + 1]
+    return (1.0 - fs) * ((1.0 - ft) * v00 + ft * v01) + fs * ((1.0 - ft) * v10 + ft * v11)
+
+
+def eiv_intrinsic_x_cov(params):
+    """(S_ss, S_tt, S_st): the model covariance Sigma of the TRUE (s, t) at fixed L (no measurement term)."""
+    ratio = float(params["beta_agn"]) / float(params["alpha_agn"])
+    eta2 = np.exp(2.0 * float(params[EIV_LOG_ETA_PARAM]))
+    st2 = np.exp(2.0 * float(params[EIV_LOG_TAU_STD_PARAM]))
+    return ratio * ratio * st2 + eta2, st2, -ratio * st2
+
+
+def _gh_2d_log(mean_s, mean_t, c_ss, c_tt, c_st, sel, n_gh):
+    """ln int P_i(pass | x) N(x; mean, C) dx by an n_gh x n_gh Gauss-Hermite product rule in the Cholesky basis
+    of C (s first).  mean_*: shape (N, ...); c_*: scalars or broadcastable to mean_*."""
+    g, lnw = _gh_nodes(n_gh)
+    l11 = np.sqrt(c_ss)
+    l21 = c_st / l11
+    l22 = np.sqrt(np.maximum(c_tt - l21 * l21, 0.0))
+    ex = (Ellipsis, None, None)
+    s = mean_s[ex] + np.asarray(l11)[ex] * g[:, None]
+    t = mean_t[ex] + np.asarray(l21)[ex] * g[:, None] + np.asarray(l22)[ex] * g[None, :]
+    a = selection_interp(sel, s, t) + lnw[:, None] + lnw[None, :]
+    flat = a.reshape(a.shape[:-2] + (-1,))
+    m = np.max(flat, axis=-1)
+    return m + np.log(np.sum(np.exp(flat - m[..., None]), axis=-1))
+
+
+def eiv_selection_log_prob(
+    params,
+    *,
+    sel,
+    dm_obs,
+    m_att,
+    v_mag,
+    zeta,
+    lnpsi_table,
+    u0,
+    du,
+    lnpsi_rows=None,
+    n_nodes=EIV_DEFAULT_NODES,
+    n_gh=EIV_SELECTION_GH,
+    l_mode="nodes",
+    **_ignored,
+):
+    """Per-object ln P(sel | m, z) of the variability selection (numpy reference).
+
+    P(sel | m, z) = int dL p(L | m, z) int dx P_i(pass | x) N(x; xbar(L), Sigma), with p(L | m, z) the
+    normalized latent-luminosity posterior of :func:`eiv_lf_conditional` (same K nodes and psi weights),
+    xbar(L) = (sbar, tbar)(L) and Sigma = :func:`eiv_intrinsic_x_cov`.
+
+    l_mode="nodes": the x integral at each of the K L-nodes (exact recipe).
+    l_mode="moment": xbar is linear in L, so the L-mixture of N(xbar(L), Sigma) is replaced by one Gaussian with
+    the same mean and covariance, N(xbar(E[L]), Sigma + Var(L) g g^T), g = d xbar / dL (cheap GPU recipe; exact
+    when p(L | m, z) is Gaussian).
+    """
+    M0 = float(params["M0_agn"])
+    alpha = float(params["alpha_agn"])
+    beta = float(params["beta_agn"])
+    tau0 = float(params[EIV_TAU0_PARAM])
+    tau_l = float(params[EIV_TAU_LUM_PARAM])
+    tau_z = _eiv_tau_z_value(params)
+    c_ss, c_tt, c_st = eiv_intrinsic_x_cov(params)
+    g, lnw = _gh_nodes(n_nodes)
+    offs = np.sqrt(v_mag)[:, None] * g[None, :]
+    lnprior = lnw[None, :] + _interp_rows(lnpsi_table, u0, du, m_att[:, None] + offs, rows=lnpsi_rows)
+    lnq = lnprior - _logsumexp_rows(lnprior)[:, None]
+    L = dm_obs[:, None] + offs
+    if l_mode == "nodes":
+        tbar = tau0 + tau_l * (L - EIV_TAU_LUM_PIVOT) + (tau_z * zeta)[:, None]
+        sbar = (L - M0 - beta * tbar) / alpha
+        a = lnq + _gh_2d_log(sbar, tbar, c_ss, c_tt, c_st, sel, n_gh)
+        return _logsumexp_rows(a)
+    if l_mode == "moment":
+        q = np.exp(lnq)
+        el = np.sum(q * L, axis=1)
+        vl = np.clip(np.sum(q * (L - el[:, None]) ** 2, axis=1), 0.0, None)
+        tm = tau0 + tau_l * (el - EIV_TAU_LUM_PIVOT) + tau_z * zeta
+        sm = (el - M0 - beta * tm) / alpha
+        gs, gt = (1.0 - beta * tau_l) / alpha, tau_l
+        return _gh_2d_log(sm, tm, c_ss + gs * gs * vl, c_tt + gt * gt * vl, c_st + gs * gt * vl, sel, n_gh)
+    raise ValueError(f"l_mode must be 'nodes' or 'moment', got {l_mode!r}.")

@@ -11,6 +11,13 @@ part can run in float32 while the per-object vectors stay in float64:
   N_obj x n_nodes bulk (table interpolation, quadratic form, the two log-sum-exps) in float32; the per-object
   values are summed in float64.
 
+Variability selection (off by default): ``selection=`` (a table from :func:`selection_from_env` /
+:func:`qvc.hubble.hubble_eiv_lf.load_selection_table`, aligned to the static arrays' object order) subtracts the
+per-object ln P(sel | m, z) of :func:`qvc.hubble.hubble_eiv_lf.eiv_selection_log_prob` (``sel_lmode="moment"``
+by default, ``"nodes"`` for the exact K-node recipe; ``sel_gh`` Gauss-Hermite nodes per axis).  The switch for
+the run scripts is the environment variable ``QVC_EIV_SELECTION_TABLE``; without a table the code path and
+the result are unchanged.
+
 ``BatchedLogL.batch(thetas)`` evaluates a (B, ndim) array of parameter points (vmap, optionally in chunks with
 ``jax.lax.map(batch_size=...)``). Parameters not sampled (H0, and eiv_tau_z when QVC_EIV_TAU_Z_FIXED is set) are
 passed in ``fixed``. Prior bounds are not checked here; see ``unit_cube_loglike``.
@@ -45,7 +52,7 @@ def _grid_cast(grid, dtype):
 
 class BatchedLogL:
     def __init__(self, static, cosmo_model, labels, fixed=None, *, early_de_guard=False, precision="f64",
-                 chunk=None):
+                 chunk=None, selection=None, sel_gh=None, sel_lmode="moment"):
         if precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}")
         self.ref = J.EivJaxLikelihood(static, cosmo_model, early_de_guard=early_de_guard)
@@ -73,6 +80,22 @@ class BatchedLogL:
         self.inv_du = 1.0 / ref.du
         if ref.interp_grid is not None:
             raise ValueError("only distance_mode='exact' is supported")
+        self.sel = None
+        if selection is not None:
+            lp = np.asarray(selection["log_p"])
+            if lp.shape[0] != self.n_obj:
+                raise ValueError(f"selection table has {lp.shape[0]} objects, the sample {self.n_obj}")
+            if sel_lmode not in ("moment", "nodes"):
+                raise ValueError(f"sel_lmode must be 'moment' or 'nodes', got {sel_lmode!r}")
+            gq, lnwq = E._gh_nodes(E.EIV_SELECTION_GH if sel_gh is None else int(sel_gh))
+            ns, nt = int(selection["ns"]), int(selection["nt"])
+            self.sel = dict(
+                logp=jnp.asarray(lp.reshape(self.n_obj, ns * nt), dtype=bd),
+                ns=ns, nt=nt, s0=float(selection["s0"]), t0=float(selection["t0"]),
+                inv_ds=1.0 / float(selection["ds"]), inv_dt=1.0 / float(selection["dt"]),
+                g=jnp.asarray(gq, dtype=bd), lnw2=jnp.asarray(lnwq[:, None] + lnwq[None, :], dtype=bd),
+                lmode=sel_lmode, rows=jnp.arange(self.n_obj, dtype=jnp.int32),
+            )
 
     # ------------------------------------------------------------------
     def _params(self, theta):
@@ -152,10 +175,63 @@ class BatchedLogL:
         quad = (s_tt[:, None] * rs * rs - 2.0 * s_st[:, None] * rs * rt + s_ss[:, None] * rt * rt) / det_safe[:, None]
         lnx = -0.5 * quad - 0.5 * jnp.log(det_safe)[:, None] - J._LOG_2PI
         ll = logsumexp(lnprior + lnx, axis=1) - logsumexp(lnprior, axis=1)
+        if self.sel is not None:
+            ll = ll - self._log_p_sel(lnprior, offs, cM, cP, alpha_b, beta_b, tau0_b, tau_l_b, tau_z_b, st2_b, eta2_b)
         valid = det_ok & jnp.isfinite(alpha) & (jnp.abs(alpha) >= 1e-3)
         if self.cosmo_model == "Flatw0waCDM" and self.early_de_guard:
             valid = valid & (p["w0"] + p["wa"] < 0.0)
         return ll, valid
+
+    # ------------------------------------------------------------------
+    def _sel_interp(self, s, t):
+        """Bilinear interpolation of ln P_i(pass | s, t); s, t of shape (N, ...)."""
+        q = self.sel
+        ns, nt = q["ns"], q["nt"]
+        ps = jnp.clip((s - q["s0"]) * q["inv_ds"], 0.0, ns - 1.0)
+        pt = jnp.clip((t - q["t0"]) * q["inv_dt"], 0.0, nt - 1.0)
+        ks = jnp.minimum(jnp.floor(ps).astype(jnp.int32), ns - 2)
+        kt = jnp.minimum(jnp.floor(pt).astype(jnp.int32), nt - 2)
+        fs = ps - ks
+        ft = pt - kt
+        i = q["rows"].reshape((-1,) + (1,) * (s.ndim - 1))
+        c = ks * nt + kt
+        lp = q["logp"]
+        v00, v01, v10, v11 = lp[i, c], lp[i, c + 1], lp[i, c + nt], lp[i, c + nt + 1]
+        return (1.0 - fs) * ((1.0 - ft) * v00 + ft * v01) + fs * ((1.0 - ft) * v10 + ft * v11)
+
+    def _sel_gh(self, ms, mt, c_ss, c_tt, c_st):
+        """ln int P_i(pass | x) N(x; (ms, mt), C) dx, Gauss-Hermite product rule in the Cholesky basis of C."""
+        q = self.sel
+        g = q["g"]
+        l11 = jnp.sqrt(c_ss)
+        l21 = c_st / l11
+        l22 = jnp.sqrt(jnp.maximum(c_tt - l21 * l21, 0.0))
+        ex = (Ellipsis, None, None)
+        s = ms[ex] + jnp.asarray(l11)[ex] * g[:, None]
+        t = mt[ex] + jnp.asarray(l21)[ex] * g[:, None] + jnp.asarray(l22)[ex] * g[None, :]
+        a = self._sel_interp(s, t) + q["lnw2"]
+        return logsumexp(a.reshape(a.shape[:-2] + (-1,)), axis=-1)
+
+    def _log_p_sel(self, lnprior, offs, cM, cP, alpha, beta, tau0, tau_l, tau_z, st2, eta2):
+        """Per-object ln P(sel | m, z) (as hubble_eiv_lf.eiv_selection_log_prob), bulk dtype.
+        L - M0 = cM + offs, L - L_pivot = cP + offs."""
+        b = self.b
+        ratio = beta / alpha
+        c_ss = ratio * ratio * st2 + eta2
+        c_tt = st2
+        c_st = -ratio * st2
+        lnq = lnprior - logsumexp(lnprior, axis=1, keepdims=True)
+        if self.sel["lmode"] == "nodes":
+            tbar = tau0 + tau_l * (cP[:, None] + offs) + (tau_z * b["zeta"])[:, None]
+            sbar = (cM[:, None] + offs - beta * tbar) / alpha
+            return logsumexp(lnq + self._sel_gh(sbar, tbar, c_ss, c_tt, c_st), axis=1)
+        q = jnp.exp(lnq)
+        eo = jnp.sum(q * offs, axis=1)
+        vo = jnp.maximum(jnp.sum(q * (offs - eo[:, None]) ** 2, axis=1), 0.0)
+        tm = tau0 + tau_l * (cP + eo) + tau_z * b["zeta"]
+        sm = (cM + eo - beta * tm) / alpha
+        gs, gt = (1.0 - beta * tau_l) / alpha, tau_l
+        return self._sel_gh(sm, tm, c_ss + gs * gs * vo, c_tt + gt * gt * vo, c_st + gs * gt * vo)
 
     def latent_summary(self, theta):
         """E[L | m, z] and sd[L | m, z] per object (the latent-luminosity prior times the magnitude likelihood, no s, t),
@@ -213,6 +289,14 @@ def unit_cube_loglike(f_single, prior):
         val = f_single(prior.from_unit(jnp.clip(u, 0.0, 1.0)))
         return jnp.where(inside, val, -jnp.inf)
     return g
+
+
+def selection_from_env(object_ids, path=None):
+    """Aligned selection table of QVC_EIV_SELECTION_TABLE (or ``path``) for ``object_ids``; None when unset."""
+    path = path or E.EIV_SELECTION_TABLE
+    if not path:
+        return None
+    return E.load_selection_table(path, object_ids)
 
 
 def load_capture(capture_pkl):
