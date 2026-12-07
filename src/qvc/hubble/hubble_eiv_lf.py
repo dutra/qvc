@@ -457,68 +457,12 @@ def eiv_lf_agn_loglike(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, pi
     return float(np.sum(ll)), blob
 
 
-def eiv_object_terms(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, pivots, n_nodes=EIV_DEFAULT_NODES):
-    """Per-object Hubble-diagram quantities of the latent-lf model at one parameter point.
-
-    With a = (alpha, beta), C_i the light-curve covariance of (s, t) and k
-    the error scale, the model implies alpha s_obs + beta t_obs | L =
-    L - M0 + alpha eta eps + a.(measurement noise) (the population scatter of t
-    cancels), so for M_pred = M0 + alpha s_obs + beta t_obs:
-
-    * ``L_hat`` = E[L | m, z] (Eddington-corrected luminosity; same nodes and
-      psi weights as the likelihood) and ``dmi`` = (m - mu) - L_hat;
-    * ``resid_debiased`` = L_hat - M_pred (zero mean at fixed L) and
-      ``resid_biased`` = (m - mu) - M_pred;
-    * ``err_meas`` = sqrt(a (k^2 C_i) a + Var(L | m, z; sigma_M = 0)): light-curve,
-      photometric, redshift and lensing terms only;
-    * ``err_total`` = sqrt(a (k^2 C_i) a + alpha^2 eta^2 + Var(L | m, z)): the
-      predictive standard deviation of the residual given m, z (Var(L | m, z)
-      already contains sigma_M^2, e_m^2, sigma_lens^2 and sigma_muz^2, reshaped
-      by psi, so they are not added again).
-
-    M_pred is unbiased at fixed true L and is meant only for residuals binned
-    in redshift; as a predictor of L from x it is diluted.  The luminosity
-    predicted from the variability is :func:`eiv_luminosity_from_variability`.
-    """
-    inputs = _eiv_inputs(
-        params, agn_data, mu_cosmo=mu_cosmo, sigma_lens=sigma_lens, sigma_mu_z=sigma_mu_z, pivots=pivots
-    )
-    _, det = eiv_lf_conditional(params, n_nodes=n_nodes, return_details=True, **inputs)
-    inputs_meas = _eiv_inputs(
-        params, agn_data, mu_cosmo=mu_cosmo, sigma_lens=sigma_lens, sigma_mu_z=sigma_mu_z, pivots=pivots,
-        include_sigma_m=False,
-    )
-    _, det_meas = eiv_lf_conditional(params, n_nodes=n_nodes, return_details=True, **inputs_meas)
-    alpha = float(params["alpha_agn"])
-    beta = float(params["beta_agn"])
-    k2 = np.exp(2.0 * float(params.get(EIV_LOG_ERR_SCALE_PARAM, 0.0)))
-    eta2 = np.exp(2.0 * float(params[EIV_LOG_ETA_PARAM]))
-    lc_var = k2 * (
-        alpha**2 * inputs["var_s"] + beta**2 * inputs["var_t"] + 2.0 * alpha * beta * inputs["cov_st"]
-    )
-    m_pred = float(params["M0_agn"]) + alpha * inputs["s_obs"] + beta * inputs["t_obs"]
-    l_hat = det["E_L_given_m"]
-    return dict(
-        M_pred=m_pred,
-        dm_obs=inputs["dm_obs"],
-        L_hat=l_hat,
-        dmi=inputs["dm_obs"] - l_hat,
-        resid_debiased=l_hat - m_pred,
-        resid_biased=inputs["dm_obs"] - m_pred,
-        var_L_given_m=det["var_L_given_m"],
-        var_L_given_m_meas=det_meas["var_L_given_m"],
-        lc_var=lc_var,
-        intrinsic_x_var=np.full_like(lc_var, alpha**2 * eta2),
-        err_meas=np.sqrt(lc_var + det_meas["var_L_given_m"]),
-        err_total=np.sqrt(lc_var + alpha**2 * eta2 + det["var_L_given_m"]),
-    )
-
-
 # ---------------------------------------------------------------------------
 # Luminosity predicted from the variability (L2500 figure)
 # ---------------------------------------------------------------------------
 EIV_PREDICTOR_Z_KERNEL = 0.05  # Gaussian kernel width in redshift of the sample luminosity prior
 EIV_PREDICTOR_L_STEP = 0.02  # luminosity grid step (mag)
+EIV_PREDICTOR_MIN_NEIGHBORS = 1.0  # minimum kernel-weighted number of population members (else NaN)
 
 
 def _x_mean_and_cov(params, L, var_s, var_t, cov_st):
@@ -578,9 +522,8 @@ def eiv_luminosity_from_variability(
 
     This is the predictor of L given x = (s, t) for the L2500 figure.  The
     latent-lf model specifies x given L, so the direct inversion
-    M_pred = M0 + alpha s_obs + beta t_obs is unbiased at fixed true L (it is
-    used only for residuals binned in redshift) but, as a predictor of L from
-    x, it is diluted (the luminosities against M_pred lie on a line much
+    M_pred = M0 + alpha s_obs + beta t_obs is unbiased at fixed true L but,
+    as a predictor of L from x, it is diluted (the luminosities against M_pred lie on a line much
     shallower than 1:1).  The model-consistent predictor is
 
         p(L | x_i, z_i, in sample) propto N2(x_i; xbar(L), Sigma + k^2 C_i) p(L | z_i, in sample),
@@ -601,7 +544,11 @@ def eiv_luminosity_from_variability(
     covariance (var_s, var_t, cov_st), the redshift z of the objects to
     predict, and the population (pop_z, pop_L_mean, pop_L_sd).  Returns a dict
     with ``mean`` and ``sd`` of the predictive distribution (absolute
-    magnitude) for each object.
+    magnitude) for each object.  Population members with a non-finite
+    redshift, mean or sd are left out of the prior.  The result is NaN for an
+    object with non-finite inputs or with fewer than
+    ``EIV_PREDICTOR_MIN_NEIGHBORS`` kernel-weighted population members
+    (its own component excluded), i.e. a redshift far from the sample.
     """
     s_obs, t_obs, var_s, var_t, cov_st, z = (
         np.asarray(a, dtype=float) for a in (s_obs, t_obs, var_s, var_t, cov_st, z)
@@ -609,49 +556,69 @@ def eiv_luminosity_from_variability(
     pop_z, pop_m, pop_sd = (np.asarray(a, dtype=float) for a in (pop_z, pop_L_mean, pop_L_sd))
     n = z.size
     self_index = np.full(n, -1, dtype=np.int64) if self_index is None else np.asarray(self_index, dtype=np.int64)
-    pop_sd = np.maximum(pop_sd, l_step)
+    mean = np.full(n, np.nan)
+    sd = np.full(n, np.nan)
+    # population: finite members only; self_index re-mapped to the kept members
+    keep = np.isfinite(pop_z) & np.isfinite(pop_m) & np.isfinite(pop_sd)
+    new_index = np.where(keep, np.cumsum(keep) - 1, -1)
+    self_index = np.where(self_index >= 0, new_index[np.clip(self_index, 0, None)], -1)
+    pop_z, pop_m, pop_sd = pop_z[keep], pop_m[keep], np.maximum(pop_sd[keep], l_step)
+    tau0 = np.asarray(params[EIV_TAU0_PARAM], dtype=float)
+    ok = np.isfinite(s_obs) & np.isfinite(t_obs) & np.isfinite(var_s) & np.isfinite(var_t) & np.isfinite(cov_st) & np.isfinite(z)
+    if tau0.ndim > 0:
+        ok &= np.isfinite(tau0)
+    rows = np.flatnonzero(ok)
+    if pop_z.size == 0 or rows.size == 0:
+        return dict(mean=mean, sd=sd)
     lo = float(np.min(pop_m - 5.0 * pop_sd)) - 0.5
     hi = float(np.max(pop_m + 5.0 * pop_sd)) + 0.5
     grid = np.arange(lo, hi + 0.5 * l_step, l_step)
 
-    def comp(mean, sd):
-        return np.exp(-0.5 * ((grid[None, :] - mean[:, None]) / sd[:, None]) ** 2) / sd[:, None]
+    def comp(mu_, sd_):
+        return np.exp(-0.5 * ((grid[None, :] - mu_[:, None]) / sd_[:, None]) ** 2) / sd_[:, None]
 
     dzb = z_kernel / 4.0
-    zb0 = float(min(pop_z.min(), z.min())) - 4.0 * z_kernel
-    nb = int(np.ceil((float(max(pop_z.max(), z.max())) + 4.0 * z_kernel - zb0) / dzb)) + 1
+    zr = z[rows]
+    zb0 = float(min(pop_z.min(), zr.min())) - 4.0 * z_kernel
+    nb = int(np.ceil((float(max(pop_z.max(), zr.max())) + 4.0 * z_kernel - zb0) / dzb)) + 1
     zc = zb0 + dzb * (np.arange(nb) + 0.5)
     pop_bin = np.clip(np.floor((pop_z - zb0) / dzb).astype(np.int64), 0, nb - 1)
     S = np.zeros((nb, grid.size))
     for a in range(0, pop_z.size, chunk):
         sl = slice(a, a + chunk)
         np.add.at(S, pop_bin[sl], comp(pop_m[sl], pop_sd[sl]))
+    counts = np.bincount(pop_bin, minlength=nb).astype(float)
 
-    mean = np.empty(n)
-    sd = np.empty(n)
-    for a in range(0, n, chunk):
-        sl = slice(a, a + chunk)
-        K = np.exp(-0.5 * ((z[sl, None] - zc[None, :]) / z_kernel) ** 2)
+    for a in range(0, rows.size, chunk):
+        r = rows[a:a + chunk]
+        K = np.exp(-0.5 * ((z[r, None] - zc[None, :]) / z_kernel) ** 2)
         prior = K @ S
-        own = self_index[sl]
+        neighbors = K @ counts
+        own = self_index[r]
         has = own >= 0
         if np.any(has):
             j = own[has]
-            prior[has] -= K[np.flatnonzero(has), pop_bin[j]][:, None] * comp(pop_m[j], pop_sd[j])
-        prior = np.clip(prior, 0.0, None)
+            k_own = K[np.flatnonzero(has), pop_bin[j]]
+            prior[has] -= k_own[:, None] * comp(pop_m[j], pop_sd[j])
+            neighbors[has] -= k_own
+        enough = neighbors >= EIV_PREDICTOR_MIN_NEIGHBORS
+        if not np.any(enough):
+            continue
+        r, prior = r[enough], np.clip(prior[enough], 0.0, None)
         p_chunk = dict(params)
-        if np.ndim(params[EIV_TAU0_PARAM]) > 0:
-            p_chunk[EIV_TAU0_PARAM] = np.asarray(params[EIV_TAU0_PARAM], dtype=float)[sl]
-        lnx = _ln_x_given_L(p_chunk, s_obs[sl], t_obs[sl], np.broadcast_to(grid, (prior.shape[0], grid.size)),
-                            var_s[sl], var_t[sl], cov_st[sl])
-        w = prior * np.exp(lnx - lnx.max(axis=1, keepdims=True))
-        tot = w.sum(axis=1)
-        if np.any(~(tot > 0.0)):
-            raise ValueError("Empty luminosity prior for some objects (no population members near their redshift).")
-        w /= tot[:, None]
+        if tau0.ndim > 0:
+            p_chunk[EIV_TAU0_PARAM] = tau0[r]
+        lnx = _ln_x_given_L(p_chunk, s_obs[r], t_obs[r], np.broadcast_to(grid, (r.size, grid.size)),
+                            var_s[r], var_t[r], cov_st[r])
+        with np.errstate(divide="ignore"):
+            lw = np.log(prior) + lnx
+        lw_max = lw.max(axis=1, keepdims=True)
+        good = np.isfinite(lw_max[:, 0])
+        w = np.exp(lw[good] - lw_max[good])
+        w /= w.sum(axis=1, keepdims=True)
         m1 = w @ grid
-        mean[sl] = m1
-        sd[sl] = np.sqrt(np.clip(w @ grid**2 - m1**2, 0.0, None))
+        mean[r[good]] = m1
+        sd[r[good]] = np.sqrt(np.clip(w @ grid**2 - m1**2, 0.0, None))
     return dict(mean=mean, sd=sd)
 
 
@@ -661,6 +628,7 @@ def eiv_luminosity_from_variability(
 EIV_DISTANCE_COARSE = (-20.0, 20.0, 0.1)  # mag: first pass, mu - mu_ref grid (min, max, step)
 EIV_DISTANCE_N_SD = 8.0  # second pass spans the first-pass mean +- this many first-pass sd
 EIV_DISTANCE_N_GRID = 801  # second-pass grid points per object
+EIV_DISTANCE_EDGE_MASS_MAX = 1e-3  # above this, the likelihood is not contained in the window: no estimate (NaN)
 
 
 def _distance_posterior(params, L_nodes, ln_w, delta, s_obs, t_obs, var_s, var_t, cov_st, chunk):
@@ -697,6 +665,7 @@ def eiv_distance_from_variability(
     coarse=EIV_DISTANCE_COARSE,
     n_sd=EIV_DISTANCE_N_SD,
     n_grid=EIV_DISTANCE_N_GRID,
+    edge_mass_max=EIV_DISTANCE_EDGE_MASS_MAX,
     chunk=256,
 ):
     """Model estimate of each object's distance modulus from its own likelihood.
@@ -726,33 +695,56 @@ def eiv_distance_from_variability(
     the direct inversion m - M_pred when C_i -> 0.
 
     ``params[EIV_TAU0_PARAM]`` may be a per-object array.  Returns a dict of
-    arrays: ``mu``, ``err``, ``sd`` and ``edge_mass`` (second-pass mass
-    beyond 0.9 of the half width; ~0 when the grid contains the likelihood).
+    arrays: ``mu``, ``err``, ``sd`` and ``edge_mass``, the larger of the
+    first-pass mass within 1 mag of the ends of the coarse window and the
+    second-pass mass beyond 0.9 of its half width.  A large edge mass means
+    the object's likelihood is not contained in the window (almost no
+    information in x), so its flat-prior mean would be set by the window:
+    ``mu``, ``err`` and ``sd`` are NaN when edge_mass > ``edge_mass_max``
+    (default 1e-3: the shift of the mean from the truncation is then at most
+    about edge_mass times the window half width, ~0.02 mag, below the error of
+    a redshift bin).  Objects with non-finite inputs also get NaN.
     """
     L_nodes, ln_w = np.asarray(L_nodes, dtype=float), np.asarray(ln_w, dtype=float)
     mu_ref, s_obs, t_obs, var_s, var_t, cov_st = (
         np.asarray(a, dtype=float) for a in (mu_ref, s_obs, t_obs, var_s, var_t, cov_st)
     )
     n = mu_ref.size
-    args = (s_obs, t_obs, var_s, var_t, cov_st, chunk)
+    out = {key: np.full(n, np.nan) for key in ("mu", "err", "sd", "edge_mass")}
+    tau0 = np.asarray(params[EIV_TAU0_PARAM], dtype=float)
+    ok = (np.all(np.isfinite(L_nodes), axis=1) & np.all(np.isfinite(ln_w), axis=1) & np.isfinite(mu_ref)
+          & np.isfinite(s_obs) & np.isfinite(t_obs) & np.isfinite(var_s) & np.isfinite(var_t) & np.isfinite(cov_st))
+    if tau0.ndim > 0:
+        ok &= np.isfinite(tau0)
+    rows = np.flatnonzero(ok)
+    if rows.size == 0:
+        return out
+    p_sub = dict(params)
+    if tau0.ndim > 0:
+        p_sub[EIV_TAU0_PARAM] = tau0[rows]
+    L_nodes, ln_w = L_nodes[rows], ln_w[rows]
+    args = (s_obs[rows], t_obs[rows], var_s[rows], var_t[rows], cov_st[rows], chunk)
+    m = rows.size
     lo, hi, step = (float(v) for v in coarse)
     grid0 = np.arange(lo, hi + 0.5 * step, step)
-    w = _distance_posterior(params, L_nodes, ln_w, np.broadcast_to(grid0, (n, grid0.size)), *args)
+    w = _distance_posterior(p_sub, L_nodes, ln_w, np.broadcast_to(grid0, (m, grid0.size)), *args)
+    edge0 = w[:, (grid0 < lo + 1.0) | (grid0 > hi - 1.0)].sum(axis=1)
     c = w @ grid0
     sc = np.maximum(np.sqrt(np.clip(w @ grid0**2 - c**2, 0.0, None)), step)
     u = np.linspace(-n_sd, n_sd, int(n_grid))
     delta = c[:, None] + sc[:, None] * u[None, :]
-    w = _distance_posterior(params, L_nodes, ln_w, delta, *args)
+    w = _distance_posterior(p_sub, L_nodes, ln_w, delta, *args)
     mean = np.sum(w * delta, axis=1)
     cdf = np.cumsum(w, axis=1)
     q16 = np.array([np.interp(0.16, cc, dd) for cc, dd in zip(cdf, delta)])
     q84 = np.array([np.interp(0.84, cc, dd) for cc, dd in zip(cdf, delta)])
-    return dict(
-        mu=mu_ref + mean,
-        err=0.5 * (q84 - q16),
-        sd=np.sqrt(np.clip(np.sum(w * delta**2, axis=1) - mean**2, 0.0, None)),
-        edge_mass=w[:, np.abs(u) > 0.9 * n_sd].sum(axis=1),
-    )
+    edge = np.maximum(edge0, w[:, np.abs(u) > 0.9 * n_sd].sum(axis=1))
+    good = edge <= edge_mass_max
+    out["edge_mass"][rows] = edge
+    out["mu"][rows] = np.where(good, mu_ref[rows] + mean, np.nan)
+    out["err"][rows] = np.where(good, 0.5 * (q84 - q16), np.nan)
+    out["sd"][rows] = np.where(good, np.sqrt(np.clip(np.sum(w * delta**2, axis=1) - mean**2, 0.0, None)), np.nan)
+    return out
 
 
 def eiv_object_distance(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, pivots, n_nodes=EIV_DEFAULT_NODES, **grid):
@@ -761,11 +753,14 @@ def eiv_object_distance(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, p
         params, agn_data, mu_cosmo=mu_cosmo, sigma_lens=sigma_lens, sigma_mu_z=sigma_mu_z, pivots=pivots
     )
     g, lnw = _gh_nodes(n_nodes)
-    offs = np.sqrt(inputs["v_mag"])[:, None] * g[None, :]
+    finite = np.isfinite(inputs["v_mag"]) & np.isfinite(inputs["m_att"]) & np.isfinite(inputs["dm_obs"])
+    offs = np.sqrt(np.where(finite, inputs["v_mag"], 1.0))[:, None] * g[None, :]
     lnprior = lnw[None, :] + _interp_rows(
-        inputs["lnpsi_table"], inputs["u0"], inputs["du"], inputs["m_att"][:, None] + offs, rows=inputs["lnpsi_rows"]
+        inputs["lnpsi_table"], inputs["u0"], inputs["du"], np.where(finite, inputs["m_att"], 20.0)[:, None] + offs,
+        rows=inputs["lnpsi_rows"]
     )
     lnprior = lnprior - _logsumexp_rows(lnprior)[:, None]
+    lnprior[~finite] = np.nan  # no estimate for objects without a finite magnitude
     return eiv_distance_from_variability(
         params,
         L_nodes=inputs["dm_obs"][:, None] + offs,
