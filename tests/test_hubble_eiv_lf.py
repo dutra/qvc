@@ -389,9 +389,14 @@ def test_eiv_posterior_products_and_binned_errors(tmp_path):
         prod["M_relation"],
         prod["median_params"]["M0_agn"] + prod["median_params"]["alpha_agn"] * (data["log_sigma_uv"] - PIVOTS[0])
         + prod["median_params"]["beta_agn"] * (data["log_tau_uv_rf"] - PIVOTS[1]))
-    assert np.all(prod["M_relation_err_lc"] > 0)
-    assert (tmp_path / "l2500_eiv.pdf").exists() and np.all(prod["sd_L_from_variability"] > 0)
-    assert "l2500_binned_slope_vs_prediction" in summary
+    assert np.all(prod["M_relation_err_lc"] > 0) and np.all(prod["sd_L_from_variability"] > 0)
+    for name in ("l2500_eiv_inversion.pdf", "l2500_eiv_predictor.pdf", "m2500_binned_eiv_inversion.pdf",
+                 "m2500_binned_eiv_predictor.pdf", "m2500_binned_eiv_inversion.csv", "l2500_eiv_predictor_binned.csv"):
+        assert (tmp_path / name).exists(), name
+    assert not (tmp_path / "l2500_eiv.pdf").exists()
+    for key in ("l2500_inversion_binned_slope", "l2500_predictor_binned_slope", "m2500_inversion_median_panel_slope",
+                "m2500_predictor_median_panel_slope"):
+        assert key in summary
     t = binned_residual_table(prod["z"], prod["resid"], prod["mu_obj_err"], edges=(0.5, 1.0, 1.5, 2.0, 3.0))
     np.testing.assert_allclose(t["median_err_boot"], t["median_err"], rtol=0.35)
     np.testing.assert_allclose(t["wmean_err_boot"], t["wmean_err"] * np.sqrt(t["chi2_red_in_bin"]), rtol=0.35)
@@ -485,16 +490,61 @@ def test_luminosity_from_variability_leaves_own_object_out_and_accepts_per_objec
     np.testing.assert_allclose(e["mean"], a["mean"], atol=1e-12)
 
 
-def test_l2500_figure_runs_on_a_small_table(tmp_path):
-    from qvc.hubble.hubble_eiv_plots import EIV_L2500_FILENAME, write_eiv_l2500_figure
+def _figure_products(d, actual_err=0.05, seed=0):
+    """Products of the figure writers for a sample drawn from the model (true L known)."""
+    rng = np.random.default_rng(seed)
+    n = d["z"].size
+    actual = d["L"] + rng.normal(0.0, actual_err, n)
+    pred = E.eiv_luminosity_from_variability(
+        TRUTH, s_obs=d["s_obs"], t_obs=d["t_obs"], var_s=d["var_s"], var_t=d["var_t"], cov_st=d["cov_st"], z=d["z"],
+        pop_z=d["z"], pop_L_mean=actual, pop_L_sd=np.full(n, actual_err), self_index=np.arange(n), z_kernel=0.1)
+    a, b = TRUTH["alpha_agn"], TRUTH["beta_agn"]
+    return dict(z=d["z"], L_hat_median=actual, sd_L_given_m_meas=np.full(n, actual_err), L_from_variability=pred["mean"],
+                sd_L_from_variability=pred["sd"], M_relation=TRUTH["M0_agn"] + a * d["s_obs"] + b * d["t_obs"],
+                M_relation_err_lc=np.sqrt(a * a * d["var_s"] + b * b * d["var_t"] + 2 * a * b * d["cov_st"]),
+                median_params=dict(TRUTH), pivots=PIVOTS)
 
-    rng = np.random.default_rng(2)
-    L = rng.normal(-25.0, 1.0, 200)
-    prod = {"L_from_variability": -25.0 + 0.5 * (L + 25.0) + rng.normal(0, 0.5, 200), "L_hat_median": L,
-            "sd_L_from_variability": np.full(200, 0.7), "sd_L_given_m_meas": np.full(200, 0.05)}
-    fit = write_eiv_l2500_figure(prod, np.ones(200, bool), str(tmp_path), title="test")
-    assert (tmp_path / EIV_L2500_FILENAME).exists() and (tmp_path / "l2500_eiv_binned.csv").exists()
-    assert np.isfinite(fit["slope"])
+
+def test_l2500_and_m2500_figures_run_on_a_small_table(tmp_path):
+    from qvc.hubble.hubble_eiv_plots import (
+        EIV_L2500_FILENAMES,
+        EIV_M2500_FILENAMES,
+        write_eiv_l2500_figures,
+        write_eiv_m2500_binned_figures,
+    )
+
+    prod = _figure_products(_variability_sample(n=300, seed=2))
+    mask = np.ones(300, bool)
+    mask[0] = False
+    prod["M_relation"][1] = np.nan  # left out of every figure
+    fits = write_eiv_l2500_figures(prod, mask, str(tmp_path), title="test")
+    panels = write_eiv_m2500_binned_figures(prod, mask, str(tmp_path), title="test")
+    for kind in ("inversion", "predictor"):
+        assert (tmp_path / EIV_L2500_FILENAMES[kind]).exists() and (tmp_path / f"l2500_eiv_{kind}_binned.csv").exists()
+        assert (tmp_path / EIV_M2500_FILENAMES[kind]).exists() and (tmp_path / f"m2500_binned_eiv_{kind}.csv").exists()
+        assert np.isfinite(fits[kind]["slope"])
+        assert panels[kind]["n"].sum() == 298
+        assert panels[kind]["z_lo"].iloc[0] == pytest.approx(0.5) and panels[kind]["z_hi"].iloc[-1] == pytest.approx(3.0)
+
+
+def test_binned_slopes_are_one_in_both_orientations_on_a_mock(tmp_path):
+    """INVERSION: means of the fitted relation in bins of the luminosity; PREDICTOR: means of the luminosity
+    in bins of the posterior predictor.  Both lie on 1:1 under the model."""
+    from qvc.hubble.hubble_eiv_plots import write_eiv_l2500_figures, write_eiv_m2500_binned_figures
+
+    prod = _figure_products(_variability_sample(n=6000, seed=11))
+    mask = np.ones(6000, bool)
+    fits = write_eiv_l2500_figures(prod, mask, str(tmp_path), title="mock")
+    panels = write_eiv_m2500_binned_figures(prod, mask, str(tmp_path), title="mock")
+    for kind in ("inversion", "predictor"):
+        assert abs(fits[kind]["slope"] - 1.0) < 0.05, (kind, fits[kind])
+        assert abs(fits[kind]["offset"]) < 0.03, (kind, fits[kind])
+        assert abs(panels[kind]["slope_y_on_x"].median() - 1.0) < 0.1, kind
+    # the opposite regression (actual in bins of the relation) is diluted
+    from qvc.hubble.hubble_eiv_plots import binned_luminosity_line
+
+    _, diluted = binned_luminosity_line(prod["M_relation"], prod["L_hat_median"])
+    assert diluted["slope"] < 0.8
 
 
 def _gaussian_limit_inputs(n=200, seed=5, scale_errors=1.0):
