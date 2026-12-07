@@ -9,11 +9,16 @@ relation residual at fixed redshift and luminosity:
   E[M | m, z] is a regressor, the y axis is the relation magnitude at fixed z and L.
   Binned means (16 equal-count bins over the 1-99% range of the cleaned candidate),
   a weighted straight line through the binned means, and the flat line of no relation.
-* ``joint_regression_test.pdf``: all candidates fitted together by least squares to
+* ``joint_regression_test.pdf``: all candidates (the attenuated UV slope is left out:
+  it is a linear combination of A_2500 and the intrinsic slope) fitted together by least squares to
   the cleaned residual (standardized, cleaned candidates).  Gray: share of the
   residual variance a candidate explains alone; red: the part only it explains (the
   drop in R^2 when it is left out of the joint fit).  Subsample: redshifts where
   Mg II and rest 3000 A are both inside an SDSS spectrum (3800-9200 A).
+
+The Mg II and C IV equivalent-width panels need the per-line band fractions
+f_mgii_psf_*, f_civ_psf_* (written only by the component-echo light-curve fits); they
+appear only when those columns exist.
 
 Both are least-squares diagnostics of the posterior-median products, not likelihood
 fits.  Candidates whose input columns are missing are skipped.
@@ -33,7 +38,8 @@ JOINT_REGRESSION_FILENAME = "joint_regression_test.pdf"
 SDSS_BANDS = "ugriz"
 SDSS_BAND_WIDTH = dict(u=558.0, g=1158.0, r=1111.0, i=1045.0, z=1124.0)  # approximate effective widths [A]
 SPECTRUM_RANGE = (3800.0, 9200.0)  # observed wavelength range of an SDSS-I/II spectrum [A]
-BOSS_FIRST_PLATE = 3509  # BOSS / eBOSS plates start at 3509
+BOSS_FIRST_PLATE = 3510  # SDSS documentation: plates numbered 3510 or larger are BOSS / eBOSS plates
+MIN_JOINT_COVERAGE = 0.8  # joint test: candidates finite for fewer than this share of the subsample are dropped
 N_BINS = 16
 BIN_RANGE = (0.01, 0.99)
 MIN_BIN_COUNT = 20
@@ -57,13 +63,30 @@ def _in_spectrum(z, lam_rest):
 
 def _ew_rest(df, line, z):
     """Approximate rest equivalent width [A] from the fitted band flux fractions,
-    sum_b f_line_b / f_cont_b * W_b / (1 + z)."""
+    sum_b f_line_b / f_cont_b * W_b / (1 + z).
+    A band with zero line flux adds nothing; a band with missing line flux, or with nonzero line flux
+    and no valid (finite, positive) continuum, makes the EW NaN instead of being counted as zero."""
     tot = np.zeros(len(z))
     for b in SDSS_BANDS:
         fl, fc = _col(df, f"f_{line}_psf_{b}"), _col(df, f"f_cont_psf_{b}")
+        cont_ok = np.isfinite(fc) & (fc > 0)
         with np.errstate(invalid="ignore", divide="ignore"):
-            tot += np.where((fc > 0) & np.isfinite(fl), fl / fc, 0.0) * SDSS_BAND_WIDTH[b]
+            term = np.where(fl == 0, 0.0, np.where(cont_ok, fl / np.where(cont_ok, fc, 1.0), np.nan))
+        tot += np.where(np.isfinite(fl), term, np.nan) * SDSS_BAND_WIDTH[b]
     return tot / (1 + z)
+
+
+def _boss_flag(df):
+    """1 for a BOSS / eBOSS spectrum, 0 for SDSS-I/II.  From the reduction version SDSS_RUN2D where it is
+    filled (BOSS reductions are named v5_*, SDSS-I/II ones are numbers such as 26 or 103), else from the plate
+    number (>= 3510)."""
+    plate = _col(df, "plate")
+    flag = np.where(np.isfinite(plate) & (plate > 0), (plate >= BOSS_FIRST_PLATE).astype(float), np.nan)
+    if "SDSS_RUN2D" in df.columns:
+        run2d = df["SDSS_RUN2D"].astype(str).str.strip().str.lower()
+        known = (run2d != "") & (run2d != "nan") & (run2d != "none")
+        flag = np.where(known, run2d.str.startswith("v").astype(float), flag)
+    return flag
 
 
 def _ew_columns(line):
@@ -95,16 +118,16 @@ CANDIDATES = {
     "var_color_gi": (r"$\log\sigma_g-\log\sigma_i$", r"$\log\sigma_g-\log\sigma_i$",
                      ["log_sigma_total_rms_band_g", "log_sigma_total_rms_band_i"],
                      lambda df, z: _col(df, "log_sigma_total_rms_band_g") - _col(df, "log_sigma_total_rms_band_i"), None),
-    "boss": (None, "BOSS (vs SDSS) spectrum", ["plate"],
-             lambda df, z: np.where(np.isfinite(_col(df, "plate")), (_col(df, "plate") >= BOSS_FIRST_PLATE).astype(float), np.nan),
-             None),
+    "boss": (None, "BOSS (vs SDSS) spectrum", ["plate"], lambda df, z: _boss_flag(df), None),
 }
 # Panels of the relation-magnitude figure, in order.  The "color reddening" panel of the
 # exploratory version (mean light-curve colors against a dust-free template) is not included:
 # its template colors are not part of the repository.
 RELATION_PANEL_KEYS = ("a_2500", "alpha_nu_att", "alpha_nu_int", "ew_mgii", "ew_civ", "fe_uv_3000", "bc_3000", "feii_fwhm",
                        "host_2500", "snr", "var_color_gi")
-JOINT_KEYS = ("a_2500", "alpha_nu_att", "alpha_nu_int", "ew_mgii", "feii_fwhm", "fe_uv_3000", "bc_3000", "snr", "host_2500",
+# The attenuated slope is (nearly exactly) a linear combination of A_2500 and the intrinsic slope in the
+# spectral fit, so it is left out of the joint test: with all three, none of the dust terms can show a unique share.
+JOINT_KEYS = ("a_2500", "alpha_nu_int", "ew_mgii", "feii_fwhm", "fe_uv_3000", "bc_3000", "snr", "host_2500",
               "boss")
 
 
@@ -232,6 +255,10 @@ def write_eiv_residual_driver_figures(products, df_plot, fit_mask, plot_path, *,
     if panels:
         ncols = 3
         nrows = int(np.ceil(len(panels) / ncols))
+        lo = min(float(np.min(p["bins"][:, 1] - p["bins"][:, 2])) for _, p in panels)
+        hi = max(float(np.max(p["bins"][:, 1] + p["bins"][:, 2])) for _, p in panels)
+        pad = 0.08 * (hi - lo) if hi > lo else 0.1
+        ylim = (min(lo - pad, -0.1), max(hi + 4 * pad, 0.1))  # room at the top for the legend
         with plt.style.context(STYLE_FILE):
             fig, axs = plt.subplots(nrows, ncols, figsize=(16, 19 * nrows / 4), sharey=True, squeeze=False,
                                     gridspec_kw=dict(hspace=0.3, wspace=0.1, top=1 - 0.03 * 4 / nrows))
@@ -246,7 +273,7 @@ def write_eiv_residual_driver_figures(products, df_plot, fit_mask, plot_path, *,
                 xx = np.array([b[0, 0], b[-1, 0]])
                 ax.plot(xx, p["intercept"] + p["slope"] * xx, "--", color="0.3", lw=1.3, label=f"slope {p['slope']:+.2f}")
                 ax.axhline(0, color="tab:blue", lw=2, zorder=0, label="flat = no relation")
-                ax.set_ylim(-0.75, 1.05)
+                ax.set_ylim(*ylim)
                 ax.set_xlabel(CANDIDATES[key][0], fontsize=20)
                 ax.xaxis.set_major_locator(plt.MaxNLocator(4))
                 ax.legend(loc="upper left", fontsize=14, handlelength=1.5, borderaxespad=0.3)
@@ -266,7 +293,13 @@ def write_eiv_residual_driver_figures(products, df_plot, fit_mask, plot_path, *,
     keys = [k for k in JOINT_KEYS if k in values]
     if keys:
         X0 = pd.DataFrame({k: values[k][0] for k in keys})
-        ok = _in_spectrum(z, 2800.0) & _in_spectrum(z, 3000.0) & np.isfinite(r) & np.isfinite(X0.to_numpy()).all(1)
+        sub = _in_spectrum(z, 2800.0) & _in_spectrum(z, 3000.0) & np.isfinite(r)
+        for k in list(keys):  # a candidate missing for many objects would silently shrink the subsample
+            cov = float(np.isfinite(X0[k].to_numpy()[sub]).mean()) if sub.any() else 0.0
+            if cov < MIN_JOINT_COVERAGE:
+                skipped[f"joint:{k}"] = f"finite for only {100 * cov:.0f}% of the joint subsample"
+                keys.remove(k)
+        ok = sub & np.isfinite(X0[keys].to_numpy()).all(1) if keys else np.zeros(len(z), bool)
         # candidates that do not vary in the subsample (e.g. all spectra from one survey) carry no information
         const = [k for k in keys if ok.sum() and np.nanstd(X0[k].to_numpy()[ok]) == 0]
         for k in const:
