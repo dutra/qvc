@@ -52,7 +52,7 @@ def _grid_cast(grid, dtype):
 
 class BatchedLogL:
     def __init__(self, static, cosmo_model, labels, fixed=None, *, early_de_guard=False, precision="f64",
-                 chunk=None, selection=None, sel_gh=None, sel_lmode="moment"):
+                 chunk=None, selection=None, sel_gh=None, sel_lmode="moment", sel_quad=None):
         if precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}")
         self.ref = J.EivJaxLikelihood(static, cosmo_model, early_de_guard=early_de_guard)
@@ -94,8 +94,11 @@ class BatchedLogL:
                 ns=ns, nt=nt, s0=float(selection["s0"]), t0=float(selection["t0"]),
                 inv_ds=1.0 / float(selection["ds"]), inv_dt=1.0 / float(selection["dt"]),
                 g=jnp.asarray(gq, dtype=bd), lnw2=jnp.asarray(lnwq[:, None] + lnwq[None, :], dtype=bd),
+                lnw1=jnp.asarray(lnwq, dtype=bd),
                 lmode=sel_lmode, rows=jnp.arange(self.n_obj, dtype=jnp.int32),
                 extrapolate=bool(selection.get("extrapolate", False)),
+                quad=E.EIV_SELECTION_QUAD if sel_quad is None else sel_quad, ds=float(selection["ds"]),
+                dt=float(selection["dt"]),
             )
 
     # ------------------------------------------------------------------
@@ -205,9 +208,15 @@ class BatchedLogL:
         return jnp.minimum(out, 0.0) if q["extrapolate"] else out
 
     def _sel_gh(self, ms, mt, c_ss, c_tt, c_st):
-        """ln int P_i(pass | x) N(x; (ms, mt), C) dx, Gauss-Hermite product rule in the Cholesky basis of C."""
+        """ln int P_i(pass | x) N(x; (ms, mt), C) dx: adaptive (default) or plain Gauss-Hermite product rule
+        (as hubble_eiv_lf._gh_2d_log)."""
         q = self.sel
         g = q["g"]
+        if q["quad"] == "adaptive":
+            zero = 0.0 * ms
+            a = E._adaptive_gh_log(jnp, self._sel_interp, ms, mt, c_ss + zero, c_tt + zero, c_st + zero, g,
+                                   q["lnw1"], q["ds"], q["dt"])
+            return logsumexp(a.reshape(a.shape[:-2] + (-1,)), axis=-1)
         l11 = jnp.sqrt(c_ss)
         l21 = c_st / l11
         l22 = jnp.sqrt(jnp.maximum(c_tt - l21 * l21, 0.0))

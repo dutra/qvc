@@ -149,7 +149,12 @@ EIV_SELECTION_LOGP_FLOOR = float(os.environ.get("QVC_EIV_SELECTION_LOGP_FLOOR", 
 # Outside the grid: constant (edge values, default) or, with QVC_EIV_SELECTION_EXTRAP=1, linear extrapolation of ln P
 # from the last two nodes (capped at ln P <= 0).
 EIV_SELECTION_EXTRAP = os.environ.get("QVC_EIV_SELECTION_EXTRAP", "").strip() not in ("", "0")
-EIV_SELECTION_GH = 5  # Gauss-Hermite nodes per axis of the (s, t) integral
+EIV_SELECTION_GH = 9  # Gauss-Hermite nodes per axis of the (s, t) integral
+# Quadrature of the (s, t) integral: "adaptive" (default; Gauss-Hermite around the Laplace mode of P x N, see
+# _adaptive_gh_log) or "plain" (Gauss-Hermite on N(xbar, Sigma) itself, which fails when the population mean lies
+# far in the low-P tail: it then underestimates P by orders of magnitude). QVC_EIV_SEL_QUAD overrides.
+EIV_SELECTION_QUAD = os.environ.get("QVC_EIV_SEL_QUAD", "").strip() or "adaptive"
+EIV_SELECTION_NEWTON = 6  # Newton iterations for the mode
 
 
 def _eiv_k2(params):
@@ -766,17 +771,82 @@ def eiv_intrinsic_x_cov(params):
     return ratio * ratio * st2 + eta2, st2, -ratio * st2
 
 
-def _gh_2d_log(mean_s, mean_t, c_ss, c_tt, c_st, sel, n_gh):
-    """ln int P_i(pass | x) N(x; mean, C) dx by an n_gh x n_gh Gauss-Hermite product rule in the Cholesky basis
-    of C (s first).  mean_*: shape (N, ...); c_*: scalars or broadcastable to mean_*."""
-    g, lnw = _gh_nodes(n_gh)
-    l11 = np.sqrt(c_ss)
-    l21 = c_st / l11
-    l22 = np.sqrt(np.maximum(c_tt - l21 * l21, 0.0))
+def _adaptive_gh_log(xp, f, ms, mt, c_ss, c_tt, c_st, g, lnw, hs, ht, n_iter=EIV_SELECTION_NEWTON):
+    """ln int exp(f(x)) N(x; m, C) dx by adaptive Gauss-Hermite (shared by numpy and JAX; xp = numpy or jax.numpy).
+
+    The mode x* of f(x) + ln N(x; m, C) is found by Newton iterations from m with the Hessian of f from central
+    differences at steps (hs, ht) (the table spacing), clipped to be negative semi-definite; the product rule is then
+    applied on N(x; x*, S), S = (C^-1 - H)^-1, to the ratio exp(f) N(x; m, C) / N(x; x*, S).  With f constant this
+    reduces to plain Gauss-Hermite on N(m, C); it stays accurate when m lies deep in the low-P tail, where most of the
+    integral comes from the far tail of N(m, C).
+    """
+    zero = 0.0 * ms
+    c_ss, c_tt, c_st = c_ss + zero, c_tt + zero, c_st + zero
+    det = c_ss * c_tt - c_st * c_st
+    p_ss, p_tt, p_st = c_tt / det, c_ss / det, -c_st / det
+
+    def derivs(s, t):
+        f0 = f(s, t)
+        fsp, fsm, ftp, ftm = f(s + hs, t), f(s - hs, t), f(s, t + ht), f(s, t - ht)
+        fpp, fpm, fmp, fmm = f(s + hs, t + ht), f(s + hs, t - ht), f(s - hs, t + ht), f(s - hs, t - ht)
+        gs = (fsp - fsm) / (2.0 * hs)
+        gt = (ftp - ftm) / (2.0 * ht)
+        hss = xp.minimum((fsp - 2.0 * f0 + fsm) / (hs * hs), 0.0)
+        htt = xp.minimum((ftp - 2.0 * f0 + ftm) / (ht * ht), 0.0)
+        lim = xp.sqrt(hss * htt)
+        hst = xp.clip((fpp - fpm - fmp + fmm) / (4.0 * hs * ht), -lim, lim)
+        return gs, gt, hss, htt, hst
+
+    s, t = ms + zero, mt + zero
+    for _ in range(int(n_iter)):
+        gs, gt, hss, htt, hst = derivs(s, t)
+        a_ss, a_tt, a_st = p_ss - hss, p_tt - htt, p_st - hst
+        ds_, dt_ = s - ms, t - mt
+        Gs = gs - (p_ss * ds_ + p_st * dt_)
+        Gt = gt - (p_st * ds_ + p_tt * dt_)
+        da = a_ss * a_tt - a_st * a_st
+        us = (a_tt * Gs - a_st * Gt) / da
+        ut = (-a_st * Gs + a_ss * Gt) / da
+        # step length limited to 3 in units of C (Mahalanobis)
+        r = xp.sqrt(p_ss * us * us + 2.0 * p_st * us * ut + p_tt * ut * ut)
+        k = xp.minimum(1.0, 3.0 / xp.maximum(r, 1e-30))
+        s, t = s + k * us, t + k * ut
+    _, _, hss, htt, hst = derivs(s, t)
+    a_ss, a_tt, a_st = p_ss - hss, p_tt - htt, p_st - hst
+    da = a_ss * a_tt - a_st * a_st
+    S_ss, S_tt, S_st = a_tt / da, a_ss / da, -a_st / da
+    l11 = xp.sqrt(S_ss)
+    l21 = S_st / l11
+    l22 = xp.sqrt(xp.maximum(S_tt - l21 * l21, 0.0))
     ex = (Ellipsis, None, None)
-    s = mean_s[ex] + np.asarray(l11)[ex] * g[:, None]
-    t = mean_t[ex] + np.asarray(l21)[ex] * g[:, None] + np.asarray(l22)[ex] * g[None, :]
-    a = selection_interp(sel, s, t) + lnw[:, None] + lnw[None, :]
+    xs = s[ex] + l11[ex] * g[:, None]
+    xt = t[ex] + l21[ex] * g[:, None] + l22[ex] * g[None, :]
+    dxs, dxt = xs - ms[ex], xt - mt[ex]
+    ln_ratio = (-0.5 * (p_ss[ex] * dxs * dxs + 2.0 * p_st[ex] * dxs * dxt + p_tt[ex] * dxt * dxt)
+                - 0.5 * xp.log(det)[ex] + 0.5 * (g[:, None] ** 2 + g[None, :] ** 2) - 0.5 * xp.log(da)[ex])
+    return f(xs, xt) + ln_ratio + lnw[:, None] + lnw[None, :]
+
+
+def _gh_2d_log(mean_s, mean_t, c_ss, c_tt, c_st, sel, n_gh, quad=None):
+    """ln int P_i(pass | x) N(x; mean, C) dx (numpy).  quad="adaptive" (default, see _adaptive_gh_log) or "plain":
+    n_gh x n_gh Gauss-Hermite product rule on N(mean, C) in its Cholesky basis (s first).
+    mean_*: shape (N, ...); c_*: scalars or broadcastable to mean_*."""
+    quad = EIV_SELECTION_QUAD if quad is None else quad
+    g, lnw = _gh_nodes(n_gh)
+    if quad == "adaptive":
+        f = lambda s, t: selection_interp(sel, s, t)  # noqa: E731
+        a = _adaptive_gh_log(np, f, np.asarray(mean_s, float), np.asarray(mean_t, float), np.asarray(c_ss, float),
+                             np.asarray(c_tt, float), np.asarray(c_st, float), g, lnw, sel["ds"], sel["dt"])
+    elif quad == "plain":
+        l11 = np.sqrt(c_ss)
+        l21 = c_st / l11
+        l22 = np.sqrt(np.maximum(c_tt - l21 * l21, 0.0))
+        ex = (Ellipsis, None, None)
+        s = mean_s[ex] + np.asarray(l11)[ex] * g[:, None]
+        t = mean_t[ex] + np.asarray(l21)[ex] * g[:, None] + np.asarray(l22)[ex] * g[None, :]
+        a = selection_interp(sel, s, t) + lnw[:, None] + lnw[None, :]
+    else:
+        raise ValueError(f"quad must be 'adaptive' or 'plain', got {quad!r}.")
     flat = a.reshape(a.shape[:-2] + (-1,))
     m = np.max(flat, axis=-1)
     return m + np.log(np.sum(np.exp(flat - m[..., None]), axis=-1))
@@ -797,6 +867,7 @@ def eiv_selection_log_prob(
     n_nodes=EIV_DEFAULT_NODES,
     n_gh=EIV_SELECTION_GH,
     l_mode="nodes",
+    quad=None,
     **_ignored,
 ):
     """Per-object ln P(sel | m, z) of the variability selection (numpy reference).
@@ -825,7 +896,7 @@ def eiv_selection_log_prob(
     if l_mode == "nodes":
         tbar = tau0 + tau_l * (L - EIV_TAU_LUM_PIVOT) + (tau_z * zeta)[:, None]
         sbar = (L - M0 - beta * tbar) / alpha
-        a = lnq + _gh_2d_log(sbar, tbar, c_ss, c_tt, c_st, sel, n_gh)
+        a = lnq + _gh_2d_log(sbar, tbar, c_ss, c_tt, c_st, sel, n_gh, quad)
         return _logsumexp_rows(a)
     if l_mode == "moment":
         q = np.exp(lnq)
@@ -834,5 +905,5 @@ def eiv_selection_log_prob(
         tm = tau0 + tau_l * (el - EIV_TAU_LUM_PIVOT) + tau_z * zeta
         sm = (el - M0 - beta * tm) / alpha
         gs, gt = (1.0 - beta * tau_l) / alpha, tau_l
-        return _gh_2d_log(sm, tm, c_ss + gs * gs * vl, c_tt + gt * gt * vl, c_st + gs * gt * vl, sel, n_gh)
+        return _gh_2d_log(sm, tm, c_ss + gs * gs * vl, c_tt + gt * gt * vl, c_st + gs * gt * vl, sel, n_gh, quad)
     raise ValueError(f"l_mode must be 'nodes' or 'moment', got {l_mode!r}.")

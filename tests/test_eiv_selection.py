@@ -204,3 +204,26 @@ def test_extrapolation_beyond_grid(tmp_path, data, setup):
         want = E.eiv_selection_log_prob(p, sel=ext, n_gh=7, l_mode=lm, **inp)
         got = np.asarray(L0.per_object(x)[0]) - np.asarray(Lj.per_object(x)[0])
         np.testing.assert_allclose(got, want, rtol=1e-6, atol=2e-6)  # ln P down to -70 here
+
+
+def test_tail_adaptive_vs_plain(tmp_path, data, setup):
+    """Population mean deep in the low-P tail: adaptive quadrature matches the closed form, plain GH does not."""
+    labels, theta, static = setup
+    sel = E.load_selection_table(_table(tmp_path / "w.npz", data["object_id"], ns=241, nt=181), data["object_id"],
+                                 floor=-1e30, extrapolate=True)
+    x = theta.copy()
+    x[labels.index(E.EIV_TAU0_PARAM)] = -0.9
+    x[labels.index("M0_agn")] += 6.0
+    x[labels.index(E.EIV_LOG_ETA_PARAM)] = np.log(0.3)
+    x[labels.index(E.EIV_LOG_TAU_STD_PARAM)] = np.log(0.5)
+    p, inp = _inputs(data, x, labels)
+    want = _analytic(p, inp, "nodes")
+    assert np.median(want) < -6.0
+    ad = E.eiv_selection_log_prob(p, sel=sel, n_gh=9, l_mode="nodes", quad="adaptive", **inp)
+    pl = E.eiv_selection_log_prob(p, sel=sel, n_gh=9, l_mode="nodes", quad="plain", **inp)
+    assert np.max(np.abs(ad - want)) < 0.01 and np.max(np.abs(pl - want)) > 0.2
+    for prec, tol in (("f64", 1e-6), ("mixed", 2e-3)):
+        Lj = G.BatchedLogL(static, MODEL, labels, precision=prec, selection=sel, sel_lmode="nodes", sel_gh=9)
+        L0 = G.BatchedLogL(static, MODEL, labels, precision=prec)
+        got = np.asarray(L0.per_object(x)[0], float) - np.asarray(Lj.per_object(x)[0], float)
+        np.testing.assert_allclose(got, ad, rtol=tol, atol=tol)
