@@ -37,7 +37,7 @@ def main():
             gb = jax.jit(jax.vmap(jax.value_and_grad(L.single)))
         else:
             gb = jax.jit(lambda t: jax.lax.map(jax.value_and_grad(L.single), t, batch_size=chunk))
-        sizes = [1, 400, 1600] if dev == "gpu" else [1, 16]
+        sizes = [int(v) for v in os.environ["TIMING_SIZES"].split(",")] if os.environ.get("TIMING_SIZES") else ([1, 400, 1600] if dev == "gpu" else [1, 16])
         for n in sizes:
             for kind in ("value", "value+grad"):
                 if n == 1:

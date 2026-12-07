@@ -157,6 +157,23 @@ class BatchedLogL:
             valid = valid & (p["w0"] + p["wa"] < 0.0)
         return ll, valid
 
+    def latent_summary(self, theta):
+        """E[L | m, z] and sd[L | m, z] per object (the latent-luminosity prior times the magnitude likelihood, no s, t),
+        with mu(z): the L_hat of the residual plots. Computed in float64 regardless of precision."""
+        p = self.ref
+        params = {lab: theta[i] for i, lab in enumerate(self.labels)}
+        params.update({k: jnp.asarray(v, dtype=jnp.float64) for k, v in self.fixed.items()})
+        mu, sigma_lens, sigma_mu_z = p.distance_terms(params)
+        s = p.s
+        v_mag = jnp.exp(2.0 * params["log_f"]) + s["m_err2"] + sigma_lens ** 2 + sigma_mu_z ** 2
+        offs = jnp.sqrt(v_mag)[:, None] * p.g[None, :]
+        lnprior = p.lnw[None, :] + J._interp_table(s["lnpsi_table"], p.u0, p.du, s["m_att"][:, None] + offs, s["row_j"], s["row_f"])
+        w = jax.nn.softmax(lnprior, axis=1)
+        L = (s["m"] - mu)[:, None] + offs
+        lhat = jnp.sum(w * L, axis=1)
+        sd = jnp.sqrt(jnp.sum(w * (L - lhat[:, None]) ** 2, axis=1))
+        return lhat, sd, mu
+
     def single(self, theta):
         ll, valid = self.per_object(theta)
         sd = jnp.float32 if self.precision == "f32" else jnp.float64

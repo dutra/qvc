@@ -48,14 +48,21 @@ def build(name, precision="f64"):
             return const - 0.5 * r @ P @ r
         return dict(name=name, d=d, labels=labels, prior=prior, loglike=ll, truth=TOY_C,
                     info=dict(unit_sd=sd.tolist()))
+    fixed = {"H0": 73.6}
+    fix_logf = os.environ.get("GPU_FIX_LOGF", "").strip()
+    if fix_logf:  # sigma_M fixed (e.g. -inf: sigma_M^2 = 0 exactly), log_f removed from the sampled parameters
+        labels = [l for l in labels if l != "log_f"]
+        prior = G.BoxPrior({k: tuple(v) for k, v in meta["bounds"].items() if k != "log_f"})
+        d = len(labels)
+        fixed["log_f"] = float(fix_logf)
     st = dict(np.load(f"{WORK}/static_{tag}.npz"))
     static = {k: (float(v) if v.ndim == 0 else v) for k, v in st.items()}
-    L = G.BatchedLogL(static, meta["model"], labels, {"H0": 73.6}, early_de_guard=meta["early_de_guard"],
+    L = G.BatchedLogL(static, meta["model"], labels, fixed, early_de_guard=meta["early_de_guard"],
                       precision=precision)
 
     def ll(u):
         return L.single(prior.from_unit(jnp.clip(u, 0.0, 1.0)))
-    return dict(name=name, d=d, labels=labels, prior=prior, loglike=ll, truth=None, info=dict(precision=precision))
+    return dict(name=name, d=d, labels=labels, prior=prior, loglike=ll, truth=None, info=dict(precision=precision, fixed=fixed))
 
 
 def cube_loglike(tgt):
