@@ -80,6 +80,7 @@ except ImportError:
 from qvc.light_curve.multiband_fit_plotting import *
 from qvc.light_curve.multiband_fit_plotting import (
     apply_window_response_correction,
+    model_psd_draws,
     subtract_gp_mean_for_psd,
 )
 from qvc.light_curve.multiband_fit_utils import *
@@ -1823,19 +1824,13 @@ def compute_lomb_scargle_break_diagnostics(model, samples, obj, z, *, n_freq=500
             if arr.ndim > 0 and arr.shape[0] > 1:
                 n_total = int(arr.shape[0])
                 break
-    psd_display_samples = []
-    for i in range(min(50, n_total)):
-        sample_params = posterior_sample_params_at_index(samples, i, n_total)
-        psd_i = model.psd(
-            sample_params,
-            2.0 * np.pi * freqs,
-            b=ref_idx,
-            sigma_n2=0.0,
-        )
-        psd_display_samples.append(np.asarray(psd_i))
+    n_display = min(50, n_total)
     psd_display_median = (
-        np.median(np.stack(psd_display_samples, axis=0), axis=0)
-        if psd_display_samples
+        np.median(
+            model_psd_draws(model, samples, n_display, n_total, 2.0 * np.pi * freqs, b=ref_idx),
+            axis=0,
+        )
+        if n_display > 0
         else model_psd
     )
     if f_bin_norm.size > 0 and p_bin_norm.size > 0 and np.all(np.isfinite(model_psd)):

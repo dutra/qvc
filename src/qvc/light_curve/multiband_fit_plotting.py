@@ -162,6 +162,143 @@ def _posterior_sample_params_at_index(samples, i, reference_n):
     return out
 
 
+def _fingerprint_update(hasher, value):
+    """Feed a value (arrays, dicts, sequences, scalars) into a content hash."""
+
+    if isinstance(value, dict):
+        hasher.update(b"dict")
+        for key in sorted(value, key=str):
+            hasher.update(str(key).encode())
+            _fingerprint_update(hasher, value[key])
+    elif isinstance(value, (tuple, list)):
+        hasher.update(f"seq{len(value)}".encode())
+        for item in value:
+            _fingerprint_update(hasher, item)
+    elif value is None or isinstance(value, (bool, int, float, str, bytes)):
+        hasher.update(repr(value).encode())
+    else:
+        arr = np.ascontiguousarray(np.asarray(value))
+        hasher.update(f"{arr.dtype.str}{arr.shape}".encode())
+        hasher.update(arr.tobytes())
+
+
+def _content_key(*parts):
+    import hashlib
+
+    hasher = hashlib.sha256()
+    for part in parts:
+        _fingerprint_update(hasher, part)
+    return hasher.hexdigest()
+
+
+def _copy_result(value):
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    if isinstance(value, tuple):
+        return tuple(_copy_result(item) for item in value)
+    return value
+
+
+class _ContentCache:
+    """Small cache of deterministic results keyed by model identity and input content.
+
+    The Lomb-Scargle break diagnostic and the combined light-curve plot evaluate the
+    same deterministic quantities (fixed random seeds) for the same object; the plot
+    reuses the diagnostic's results instead of recomputing them.  The model object is
+    kept alive by the cache so its id cannot be reused while an entry exists.
+    """
+
+    def __init__(self, maxsize=4):
+        self.maxsize = int(maxsize)
+        self._entries = {}
+
+    def get_or_compute(self, model, key_parts, compute):
+        key = (id(model), _content_key(*key_parts))
+        entry = self._entries.get(key)
+        if entry is not None and entry[0] is model:
+            return _copy_result(entry[1])
+        value = compute()
+        self._entries.pop(key, None)
+        self._entries[key] = (model, _copy_result(value))
+        while len(self._entries) > self.maxsize:
+            self._entries.pop(next(iter(self._entries)))
+        return value
+
+    def clear(self):
+        self._entries.clear()
+
+
+_WINDOW_RESPONSE_CACHE = _ContentCache()
+_RAW_BAND_LS_CACHE = _ContentCache()
+
+
+def _stack_posterior_draw_params(samples, indices, reference_n):
+    """Stack the draws ``indices`` as _posterior_sample_params_at_index would build them.
+
+    Returns (params, in_axes): batched entries carry a leading draw axis (in_axes 0),
+    entries shared by every draw are left unbatched (in_axes None).
+    """
+
+    indices = np.asarray(indices, dtype=int)
+    params, in_axes = {}, {}
+    for key, value in samples.items():
+        arr = np.asarray(value)
+        if arr.ndim > 0 and arr.shape[0] == reference_n:
+            params[key] = jnp.array(arr[indices])
+            in_axes[key] = 0
+        elif arr.ndim > 0 and arr.shape[0] == 1:
+            params[key] = jnp.array(arr[0])
+            in_axes[key] = None
+        else:
+            params[key] = jnp.array(arr)
+            in_axes[key] = None
+    return params, in_axes
+
+
+def _model_psd_draws(model, samples, n_draws, reference_n, omega, *, b, batch_size=100):
+    """Model PSD for posterior draws 0..n_draws-1, stacked as (n_draws, n_omega).
+
+    Equivalent to calling model.psd draw by draw with
+    _posterior_sample_params_at_index, but evaluated with one jit-compiled vmap per
+    fixed-size batch (the last batch is padded with repeats of its last draw, so a
+    single compilation serves all batches).  Falls back to the per-draw loop if the
+    model's PSD cannot be traced.
+    """
+
+    n_draws = int(n_draws)
+    if n_draws <= 0:
+        return np.empty((0, np.size(omega)), dtype=float)
+    omega = np.asarray(omega)
+
+    def loop():
+        out = []
+        for i in range(n_draws):
+            params_i = _posterior_sample_params_at_index(samples, i, reference_n)
+            out.append(np.asarray(model.psd(params_i, omega, b=b, sigma_n2=0.0)))
+        return np.stack(out, axis=0)
+
+    try:
+        batch = max(1, min(int(batch_size), n_draws))
+        _, in_axes = _stack_posterior_draw_params(samples, np.zeros(1, dtype=int), reference_n)
+        omega_j = jnp.asarray(omega)
+        batched_psd = jax.jit(
+            jax.vmap(lambda p: model.psd(p, omega_j, b=b, sigma_n2=0.0), in_axes=(in_axes,))
+        )
+        out = []
+        for start in range(0, n_draws, batch):
+            idx = np.arange(start, min(start + batch, n_draws))
+            n_real = idx.size
+            if n_real < batch:
+                idx = np.concatenate([idx, np.full(batch - n_real, idx[-1])])
+            params, _ = _stack_posterior_draw_params(samples, idx, reference_n)
+            values = np.asarray(batched_psd(params))
+            out.append(values[:n_real])
+        return np.concatenate(out, axis=0)
+    except Exception as exc:  # pragma: no cover - depends on the model class
+        logging.info("Batched model PSD unavailable (%s); evaluating draw by draw.", exc)
+        return loop()
+
+
 def _inflate_yerr_with_jitter(yerr, band_idx, params, survey_idx=None):
     """Return yerr with posterior jitter added in quadrature."""
 
@@ -1238,6 +1375,55 @@ def combined_raw_band_lomb_scargle(
     n_noise_sim: int = 200,
     random_state: int = 12345,
 ):
+    """Compute weighted raw and smoothed-MC-white-floor-subtracted per-band LS periodograms.
+
+    The result is deterministic (seeded noise simulations).  Calls with noise
+    simulations are cached by input content, so the combined light-curve plot reuses
+    the Lomb-Scargle diagnostic's periodogram for the same object.
+    """
+
+    kwargs = dict(
+        ref_band_idx=ref_band_idx,
+        bins_per_decade=bins_per_decade,
+        min_per_bin=min_per_bin,
+        normalization=normalization,
+        band_wavelength_rf=band_wavelength_rf,
+        lambda_target_rf=lambda_target_rf,
+        survey_idx=survey_idx,
+        subtract_weighted_band_mean=subtract_weighted_band_mean,
+        fit_mean=fit_mean,
+        noise_floor_smooth_width=noise_floor_smooth_width,
+        n_noise_sim=n_noise_sim,
+        random_state=random_state,
+    )
+    compute = lambda: _combined_raw_band_lomb_scargle_compute(X, y, yerr, params, omega, **kwargs)
+    if not n_noise_sim or n_noise_sim <= 0:
+        return compute()
+    return _RAW_BAND_LS_CACHE.get_or_compute(
+        None, (X, y, yerr, params, omega, kwargs), compute
+    )
+
+
+def _combined_raw_band_lomb_scargle_compute(
+    X,
+    y,
+    yerr,
+    params: dict,
+    omega: np.ndarray,
+    *,
+    ref_band_idx: int,
+    bins_per_decade: int = 2,
+    min_per_bin: int = 1,
+    normalization: str = "psd",
+    band_wavelength_rf: np.ndarray | None = None,
+    lambda_target_rf: float | None = None,
+    survey_idx=None,
+    subtract_weighted_band_mean: bool = True,
+    fit_mean: bool = True,
+    noise_floor_smooth_width: int = 21,
+    n_noise_sim: int = 200,
+    random_state: int = 12345,
+):
     """Compute weighted raw and smoothed-MC-white-floor-subtracted per-band LS periodograms."""
 
     omega = np.asarray(omega, dtype=float)
@@ -1745,7 +1931,46 @@ def estimate_model_window_response(
     response_smooth_width: int = 5,
     random_state: int = 24680,
 ):
-    """Estimate recovered-LS / analytic-PSD response from intrinsic model simulations."""
+    """Estimate recovered-LS / analytic-PSD response from intrinsic model simulations.
+
+    Deterministic for a given model, posterior and seed; the result is cached by model
+    identity and input content, so the combined light-curve plot reuses the window
+    response already computed by the Lomb-Scargle break diagnostic.
+    """
+
+    kwargs = dict(
+        ref_band_idx=ref_band_idx,
+        band_wavelength_rf=band_wavelength_rf,
+        survey_idx=survey_idx,
+        bins_per_decade=bins_per_decade,
+        min_per_bin=min_per_bin,
+        n_model_sim=n_model_sim,
+        response_smooth_width=response_smooth_width,
+        random_state=random_state,
+    )
+    return _WINDOW_RESPONSE_CACHE.get_or_compute(
+        model,
+        (samples, X, yerr, omega, kwargs),
+        lambda: _estimate_model_window_response_compute(model, samples, X, yerr, omega, **kwargs),
+    )
+
+
+def _estimate_model_window_response_compute(
+    model,
+    samples,
+    X,
+    yerr,
+    omega,
+    *,
+    ref_band_idx: int,
+    band_wavelength_rf: np.ndarray,
+    survey_idx=None,
+    bins_per_decade: int = 3,
+    min_per_bin: int = 5,
+    n_model_sim: int = 24,
+    response_smooth_width: int = 5,
+    random_state: int = 24680,
+):
 
     if not hasattr(model, "_build_gp"):
         empty = np.array([], dtype=float)
@@ -2061,6 +2286,12 @@ def posterior_sample_params_at_index(samples, i, reference_n):
     """Public wrapper for building one posterior parameter draw."""
 
     return _posterior_sample_params_at_index(samples, i, reference_n)
+
+
+def model_psd_draws(model, samples, n_draws, reference_n, omega, *, b):
+    """Public wrapper: model PSD of posterior draws 0..n_draws-1, shape (n_draws, n_omega)."""
+
+    return _model_psd_draws(model, samples, n_draws, reference_n, omega, b=b)
 
 
 def _binned_median_relation(x, y, *, n_bins=40, min_per_bin=20):
@@ -2872,18 +3103,10 @@ def save_combined_plot(samples, model, X, y, yerr, band_idx, mags_means, survey_
 
         tau_samples_for_psd = np.asarray(samples['log_tau_uv'])
         n_total = int(len(tau_samples_for_psd))
-        psd_samples = []
         n_samp = min(500, n_total)
-        for i in range(n_samp):
-            sample_params = _posterior_sample_params_at_index(samples, i, n_total)
-            psd_i = model.psd(
-                sample_params,
-                2 * np.pi * freqs,
-                b=psd_ref_idx,
-                sigma_n2=0.0,
-            )
-            psd_samples.append(np.asarray(psd_i))
-        psd_samples = np.stack(psd_samples, axis=0)
+        psd_samples = _model_psd_draws(
+            model, samples, n_samp, n_total, 2 * np.pi * freqs, b=psd_ref_idx
+        )
         psd_median = np.median(psd_samples, axis=0)
         psd_lo = np.percentile(psd_samples, 16, axis=0)
         psd_hi = np.percentile(psd_samples, 84, axis=0)
