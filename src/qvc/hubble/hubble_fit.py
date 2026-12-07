@@ -4472,7 +4472,9 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
             sampler_loglike_func = (
                 _LoglOnlyLoglike(loglike_func) if blobs_mode == BLOBS_MODE_RECOMPUTE else loglike_func
             )
-            sampler = DynamicNestedSampler(
+            # QVC_HUBBLE_SAMPLER=nuts selects the NUTS adapter (qvc.hubble.hubble_nuts); unset: dynesty, unchanged
+            from qvc.hubble.hubble_nuts import sampler_class_from_env
+            sampler = sampler_class_from_env(DynamicNestedSampler)(
                 sampler_loglike_func,
                 prior_transform_dynesty,
                 ndim,
@@ -4534,6 +4536,7 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                 use_redshift_log_f_term=use_redshift_log_f_term,
             )
         logZ, logZerr = results.logz[-1], results.logzerr[-1]
+        logZ, logZerr = getattr(sampler, "evidence_override", (logZ, logZerr))  # NUTS: no evidence (NaN)
         print(f"\nBayesian evidence logZ = {logZ:.2f} ± {logZerr:.2f}")
         if logZerr > 1:
             print("Warning: logZ error is large, consider increasing nlive or maxiter.")
@@ -4777,6 +4780,7 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                     "eiv_mode=none runs"
                 ),
             )
+        checkpoint_payload.update(getattr(sampler, "checkpoint_extra", {}))  # NUTS chains and diagnostics; dynesty: none
         save_chains(checkpoint_file, **checkpoint_payload)
 
         # Bin dmi in redshift
