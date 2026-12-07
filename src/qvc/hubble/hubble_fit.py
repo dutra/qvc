@@ -4548,13 +4548,13 @@ def _run_single_eiv_plots(
         label="EIV latent-lf joint SN+AGN" if joint else "EIV latent-lf",
         shift_to_agn_scale=not joint, sn_points=sn_points,
     )
-    print(f"[EIV] Wrote {csv_path}, hubble_diagram_eiv_{{debiased,biased}} and l2500_eiv.pdf in {plot_path}")
+    print(f"[EIV] Wrote {csv_path}, hubble_diagram_eiv and l2500_eiv.pdf in {plot_path}")
     for key, value in summary.items():
         print(f"[EIV]   {key}: {value}")
     plot_cosmo_corner(None, flat_samples, cosmo_model, z_pivot_sna, z_pivot_agn, show=False,
                       plot_path=plot_path, speed=speed, gauss_sigma=1.5, kde_bw_scale=1.5,
                       include_alpha_beta=True, only_agn=only_agn)
-    debiased_residuals = products["resid_debiased"]
+    debiased_residuals = products["resid"]
     return flat_samples, model_labels, dm_interp, logZ, logZerr, debiased_residuals, age, age_err
 
 

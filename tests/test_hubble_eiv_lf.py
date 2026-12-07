@@ -396,15 +396,17 @@ def test_eiv_posterior_products_and_binned_errors(tmp_path):
     hyp = np.array([[TRUTH[k] for k in hyper_labels] for _ in range(n)])
     prod = eiv_posterior_hubble_products(std, labels, hyp, hyper_labels, data, cosmo_model="FlatLambdaCDM", pivots=PIVOTS)
     assert prod["n_draws"] == n
-    assert np.all(prod["sigma_dmi"] > 0)
-    assert not np.allclose(prod["mu_obj_debiased"], prod["mu_obj_biased"])
-    assert np.all(prod["err_total"] > prod["err_meas"])
+    assert np.all(prod["mu_obj_err"] > 0) and np.all(np.isfinite(prod["mu_obj"]))
+    np.testing.assert_allclose(prod["resid"], prod["mu_obj"] - prod["mu_model_median"])
     meta = {"object_id": data["object_id"], "apparent_mag_2500": data["apparent_mag_2500"]}
     csv, summary, tables = write_eiv_hubble_products(prod, meta, np.ones(1500, bool), str(tmp_path), n_params=10)
-    assert (tmp_path / "hubble_diagram_eiv_debiased.png").exists() and (tmp_path / "eiv_hubble_binned_residuals.csv").exists()
+    assert (tmp_path / "hubble_diagram_eiv.png").exists() and (tmp_path / "eiv_hubble_binned_residuals.csv").exists()
+    import pandas as pd
+    written = pd.read_csv(csv)
+    assert "M_pred_median" not in written and {"mu_obj", "mu_obj_err", "resid", "L_from_variability"} <= set(written)
     assert (tmp_path / "l2500_eiv.pdf").exists() and np.all(prod["sd_L_from_variability"] > 0)
     assert "l2500_binned_slope_vs_prediction" in summary
-    t = binned_residual_table(prod["z"], prod["resid_debiased"], prod["err_total"], edges=(0.5, 1.0, 1.5, 2.0, 3.0))
+    t = binned_residual_table(prod["z"], prod["resid"], prod["mu_obj_err"], edges=(0.5, 1.0, 1.5, 2.0, 3.0))
     np.testing.assert_allclose(t["median_err_boot"], t["median_err"], rtol=0.35)
     np.testing.assert_allclose(t["wmean_err_boot"], t["wmean_err"] * np.sqrt(t["chi2_red_in_bin"]), rtol=0.35)
 
@@ -507,3 +509,60 @@ def test_l2500_figure_runs_on_a_small_table(tmp_path):
     fit = write_eiv_l2500_figure(prod, np.ones(200, bool), str(tmp_path), title="test")
     assert (tmp_path / EIV_L2500_FILENAME).exists() and (tmp_path / "l2500_eiv_binned.csv").exists()
     assert np.isfinite(fit["slope"])
+
+
+def _gaussian_limit_inputs(n=200, seed=5, scale_errors=1.0):
+    d = _variability_sample(n=n, seed=seed)
+    p = dict(TRUTH)
+    p[E.EIV_TAU_LUM_PARAM] = 0.0
+    m = d["L"] + 40.0
+    return p, d, m, dict(s_obs=d["s_obs"], t_obs=d["t_obs"], var_s=scale_errors * d["var_s"], var_t=scale_errors * d["var_t"],
+                         cov_st=scale_errors * d["cov_st"])
+
+
+def _point_nodes(m, mu_ref):
+    # v -> 0: all nodes at m - mu_ref
+    return np.tile((m - mu_ref)[:, None], (1, 3)), np.full((m.size, 3), -np.log(3.0))
+
+
+def test_object_distance_gaussian_limit_is_the_optimal_linear_estimator():
+    p, d, m, x = _gaussian_limit_inputs()
+    mu_ref = np.full(m.size, 40.3)
+    L_nodes, ln_w = _point_nodes(m, mu_ref)
+    r = E.eiv_distance_from_variability(p, L_nodes=L_nodes, ln_w=ln_w, mu_ref=mu_ref, **x)
+    a, b = p["alpha_agn"], p["beta_agn"]
+    st2 = np.exp(2 * p[E.EIV_LOG_TAU_STD_PARAM])
+    a_t = (b * st2 - a * x["cov_st"]) / (st2 + x["var_t"])
+    tau0 = p[E.EIV_TAU0_PARAM]
+    expected = m - (p["M0_agn"] + b * tau0 + a * x["s_obs"] + a_t * (x["t_obs"] - tau0))
+    np.testing.assert_allclose(r["mu"], expected, atol=2e-3)
+    assert np.all(r["edge_mass"] < 1e-6)
+    # the estimate does not depend on the reference (grid centre)
+    r2 = E.eiv_distance_from_variability(p, L_nodes=_point_nodes(m, mu_ref + 0.37)[0], ln_w=ln_w, mu_ref=mu_ref + 0.37, **x)
+    np.testing.assert_allclose(r2["mu"], r["mu"], atol=2e-3)
+
+
+def test_object_distance_without_measurement_errors_is_the_direct_inversion():
+    p, d, m, x = _gaussian_limit_inputs(scale_errors=1e-8)
+    mu_ref = np.full(m.size, 40.0)
+    L_nodes, ln_w = _point_nodes(m, mu_ref)
+    r = E.eiv_distance_from_variability(p, L_nodes=L_nodes, ln_w=ln_w, mu_ref=mu_ref, **x)
+    m_pred = p["M0_agn"] + p["alpha_agn"] * x["s_obs"] + p["beta_agn"] * x["t_obs"]
+    np.testing.assert_allclose(r["mu"], m - m_pred, atol=2e-3)
+
+
+def test_object_distance_is_unbiased_and_calibrated_on_the_latent_lf_mock():
+    data = _mock(n=3000, seed=21, sigma_m=0.05)
+    cosmo = FlatLambdaCDM(H0=70.0, Om0=0.3)
+    mu_true = cosmo.distmod(data["z"]).value
+    kw = _kw(data)
+    params = dict(TRUTH)
+    params["log_f"] = np.log(0.05)
+    r = E.eiv_object_distance(params, data, **kw)
+    res = r["mu"] - mu_true
+    pull = res / r["sd"]
+    assert abs(res.mean()) < 4 * res.std() / np.sqrt(res.size)
+    assert abs(pull.mean()) < 0.06 and abs(pull.std() - 1.0) < 0.06
+    m_pred = params["M0_agn"] + params["alpha_agn"] * (data["log_sigma_uv"] - PIVOTS[0]) + params["beta_agn"] * (data["log_tau_uv_rf"] - PIVOTS[1])
+    old = data["apparent_mag_2500"] - m_pred - mu_true
+    assert res.std() < old.std()
