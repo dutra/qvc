@@ -183,3 +183,24 @@ def test_table_validation(tmp_path, data):
     np.savez(tmp_path / "bad.npz", **f)
     sel = E.load_selection_table(tmp_path / "bad.npz", f["object_id"][:3])
     assert np.all(np.isfinite(sel["log_p"])) and sel["log_p"].min() >= E.EIV_SELECTION_LOGP_FLOOR
+
+
+def test_extrapolation_beyond_grid(tmp_path, data, setup):
+    labels, theta, static = setup
+    path = _table(tmp_path / "probit.npz", data["object_id"], ns=25, nt=21)
+    clip = E.load_selection_table(path, data["object_id"], floor=-1e30, extrapolate=False)
+    ext = E.load_selection_table(path, data["object_id"], floor=-1e30, extrapolate=True)
+    s = np.full((N, 1), -2.0); t = np.zeros((N, 1))  # below the s grid (starts at -1.2)
+    a = E.selection_interp(clip, s, t); b = E.selection_interp(ext, s, t)
+    edge = E.selection_interp(clip, np.full((N, 1), -1.2), t)
+    assert np.allclose(a, edge) and np.all(b < a - 1.0)
+    assert np.all(E.selection_interp(ext, np.full((N, 1), 5.0), t) <= 0.0)
+    p, inp = _inputs(data, theta, labels)
+    for lm in ("nodes", "moment"):
+        Lj = G.BatchedLogL(static, MODEL, labels, precision="f64", selection=ext, sel_lmode=lm, sel_gh=7)
+        L0 = G.BatchedLogL(static, MODEL, labels, precision="f64")
+        x = theta.copy(); x[labels.index(E.EIV_TAU0_PARAM)] = -1.9  # population pushed off the grid
+        p, inp = _inputs(data, x, labels)
+        want = E.eiv_selection_log_prob(p, sel=ext, n_gh=7, l_mode=lm, **inp)
+        got = np.asarray(L0.per_object(x)[0]) - np.asarray(Lj.per_object(x)[0])
+        np.testing.assert_allclose(got, want, rtol=1e-6, atol=2e-6)  # ln P down to -70 here

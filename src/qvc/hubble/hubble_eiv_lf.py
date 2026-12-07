@@ -145,7 +145,10 @@ EIV_ERR_SCALE_FIXED = _eiv_err_scale_fixed_from_env()
 # regressors) and log_p_pass (N, ns, nt) = ln P_i(pass | s, t).  Unset or empty: no selection term.
 EIV_SELECTION_ENV = "QVC_EIV_SELECTION_TABLE"
 EIV_SELECTION_TABLE = os.environ.get(EIV_SELECTION_ENV, "").strip() or None
-EIV_SELECTION_LOGP_FLOOR = -30.0  # ln P floor of the table (non-finite or smaller values are raised to it)
+EIV_SELECTION_LOGP_FLOOR = float(os.environ.get("QVC_EIV_SELECTION_LOGP_FLOOR", "").strip() or -30.0)  # ln P floor
+# Outside the grid: constant (edge values, default) or, with QVC_EIV_SELECTION_EXTRAP=1, linear extrapolation of ln P
+# from the last two nodes (capped at ln P <= 0).
+EIV_SELECTION_EXTRAP = os.environ.get("QVC_EIV_SELECTION_EXTRAP", "").strip() not in ("", "0")
 EIV_SELECTION_GH = 5  # Gauss-Hermite nodes per axis of the (s, t) integral
 
 
@@ -685,13 +688,15 @@ def _ids_as_str(ids):
     return np.array([str(v).strip() for v in ids.tolist()])
 
 
-def load_selection_table(path, object_ids, *, floor=EIV_SELECTION_LOGP_FLOOR):
+def load_selection_table(path, object_ids, *, floor=None, extrapolate=None):
     """ln P_i(pass | s, t) tables aligned to ``object_ids`` (the likelihood's object order).
 
     Returns dict(log_p (N, ns, nt) float64, s0, ds, ns, t0, dt, nt, path).  Values that are not finite or are
     below ``floor`` are set to ``floor``; values above 0 to 0.  Every object of the sample must be in the file.
     Outside the grid the table is extended with its edge values (constant extrapolation).
     """
+    floor = EIV_SELECTION_LOGP_FLOOR if floor is None else float(floor)
+    extrapolate = EIV_SELECTION_EXTRAP if extrapolate is None else bool(extrapolate)
     with np.load(path, allow_pickle=False) as f:
         ids = _ids_as_str(f["object_id"])
         s0, ds, ns = _regular_grid(f["s_grid"], "s_grid")
@@ -709,7 +714,8 @@ def load_selection_table(path, object_ids, *, floor=EIV_SELECTION_LOGP_FLOOR):
     idx = np.array([pos[v] for v in want], dtype=np.int64)
     lp = lp[idx].astype(float)
     lp = np.clip(np.where(np.isfinite(lp), lp, floor), floor, 0.0)
-    return dict(log_p=lp, s0=s0, ds=ds, ns=ns, t0=t0, dt=dt, nt=nt, path=str(path), object_id=want)
+    return dict(log_p=lp, s0=s0, ds=ds, ns=ns, t0=t0, dt=dt, nt=nt, path=str(path), object_id=want,
+                extrapolate=extrapolate, floor=floor)
 
 
 _SELECTION_CACHE = {}
@@ -733,10 +739,13 @@ def selection_interp(sel, s, t):
     s = np.asarray(s, dtype=float)
     t = np.asarray(t, dtype=float)
     ns, nt = sel["ns"], sel["nt"]
-    ps = np.clip((s - sel["s0"]) / sel["ds"], 0.0, ns - 1.0)
-    pt = np.clip((t - sel["t0"]) / sel["dt"], 0.0, nt - 1.0)
-    ks = np.minimum(np.floor(ps).astype(np.int64), ns - 2)
-    kt = np.minimum(np.floor(pt).astype(np.int64), nt - 2)
+    ps = (s - sel["s0"]) / sel["ds"]
+    pt = (t - sel["t0"]) / sel["dt"]
+    if not sel.get("extrapolate", False):
+        ps = np.clip(ps, 0.0, ns - 1.0)
+        pt = np.clip(pt, 0.0, nt - 1.0)
+    ks = np.clip(np.floor(ps), 0, ns - 2).astype(np.int64)
+    kt = np.clip(np.floor(pt), 0, nt - 2).astype(np.int64)
     fs = ps - ks
     ft = pt - kt
     i = np.arange(s.shape[0]).reshape((-1,) + (1,) * (s.ndim - 1))
@@ -745,7 +754,8 @@ def selection_interp(sel, s, t):
     v01 = lp[i, ks, kt + 1]
     v10 = lp[i, ks + 1, kt]
     v11 = lp[i, ks + 1, kt + 1]
-    return (1.0 - fs) * ((1.0 - ft) * v00 + ft * v01) + fs * ((1.0 - ft) * v10 + ft * v11)
+    out = (1.0 - fs) * ((1.0 - ft) * v00 + ft * v01) + fs * ((1.0 - ft) * v10 + ft * v11)
+    return np.minimum(out, 0.0) if sel.get("extrapolate", False) else out
 
 
 def eiv_intrinsic_x_cov(params):

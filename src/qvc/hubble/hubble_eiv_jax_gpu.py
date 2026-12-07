@@ -95,6 +95,7 @@ class BatchedLogL:
                 inv_ds=1.0 / float(selection["ds"]), inv_dt=1.0 / float(selection["dt"]),
                 g=jnp.asarray(gq, dtype=bd), lnw2=jnp.asarray(lnwq[:, None] + lnwq[None, :], dtype=bd),
                 lmode=sel_lmode, rows=jnp.arange(self.n_obj, dtype=jnp.int32),
+                extrapolate=bool(selection.get("extrapolate", False)),
             )
 
     # ------------------------------------------------------------------
@@ -187,17 +188,21 @@ class BatchedLogL:
         """Bilinear interpolation of ln P_i(pass | s, t); s, t of shape (N, ...)."""
         q = self.sel
         ns, nt = q["ns"], q["nt"]
-        ps = jnp.clip((s - q["s0"]) * q["inv_ds"], 0.0, ns - 1.0)
-        pt = jnp.clip((t - q["t0"]) * q["inv_dt"], 0.0, nt - 1.0)
-        ks = jnp.minimum(jnp.floor(ps).astype(jnp.int32), ns - 2)
-        kt = jnp.minimum(jnp.floor(pt).astype(jnp.int32), nt - 2)
+        ps = (s - q["s0"]) * q["inv_ds"]
+        pt = (t - q["t0"]) * q["inv_dt"]
+        if not q["extrapolate"]:
+            ps = jnp.clip(ps, 0.0, ns - 1.0)
+            pt = jnp.clip(pt, 0.0, nt - 1.0)
+        ks = jnp.clip(jnp.floor(ps), 0, ns - 2).astype(jnp.int32)
+        kt = jnp.clip(jnp.floor(pt), 0, nt - 2).astype(jnp.int32)
         fs = ps - ks
         ft = pt - kt
         i = q["rows"].reshape((-1,) + (1,) * (s.ndim - 1))
         c = ks * nt + kt
         lp = q["logp"]
         v00, v01, v10, v11 = lp[i, c], lp[i, c + 1], lp[i, c + nt], lp[i, c + nt + 1]
-        return (1.0 - fs) * ((1.0 - ft) * v00 + ft * v01) + fs * ((1.0 - ft) * v10 + ft * v11)
+        out = (1.0 - fs) * ((1.0 - ft) * v00 + ft * v01) + fs * ((1.0 - ft) * v10 + ft * v11)
+        return jnp.minimum(out, 0.0) if q["extrapolate"] else out
 
     def _sel_gh(self, ms, mt, c_ss, c_tt, c_st):
         """ln int P_i(pass | x) N(x; (ms, mt), C) dx, Gauss-Hermite product rule in the Cholesky basis of C."""
