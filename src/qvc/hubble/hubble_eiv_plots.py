@@ -47,6 +47,7 @@ EIV_RESIDUAL_COLUMN_DOCS = {
     "mu_obj": "model estimate of the object's distance modulus: mean of its likelihood p(x | m, z; mu) in mu, flat prior, posterior-median nuisance parameters (no cosmology used)",
     "mu_obj_err": "half the 16-84% range of that likelihood; error bars and inverse-variance weights",
     "mu_obj_sd": "standard deviation of that likelihood",
+    "mu_obj_edge_mass": "likelihood mass at the edges of the search window; mu_obj, mu_obj_err and mu_obj_sd are NaN above 1e-3 (almost no information in the variability)",
     "resid": "mu_obj - mu_model_median",
     "resid_vs_sn": "mu_obj - mu_SN(z), mu_SN from the published Pantheon+ flat LCDM (Brout et al. 2022: H0=73.6, Om0=0.334; no offset removed)",
     "L_hat_median": "posterior median of E[L | m, z, theta] (luminosity from the magnitude; y axis of the L2500 figure)",
@@ -55,6 +56,8 @@ EIV_RESIDUAL_COLUMN_DOCS = {
     "L_from_variability": "mean of p(L | x_obs, z, in sample): absolute magnitude predicted from the variability alone (posterior-median parameters; luminosity prior = the fit sample's p(L | m_j, z_j) near z, own object left out); x axis of the L2500 figure",
     "sd_L_from_variability": "standard deviation of p(L | x_obs, z, in sample)",
 }
+_EIV_OBJECT_INPUTS = ("z", "apparent_mag_2500", "apparent_mag_2500_err", "completeness_m_2500", "log_sigma_uv", "log_tau_uv_rf",
+                      "log_sigma_uv_std_psd", "log_tau_uv_rf_std_psd", "log_sigma_uv_log_tau_uv_rf_cov_psd")
 EIV_L2500_FILENAME = "l2500_eiv.pdf"
 EIV_HUBBLE_FILENAME = "hubble_diagram_eiv"
 STYLE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "style.mplstyle")
@@ -109,6 +112,17 @@ def eiv_posterior_hubble_products(
     if EIV_LNPSI_COL not in data:
         kwargs = {} if lf_model is None else {"lf_model": lf_model}
         data.update(build_eiv_lf_table(np.asarray(data["z"], dtype=float), **kwargs))
+    # objects without finite likelihood inputs get NaN products
+    n_all = np.asarray(data["z"]).shape[0]
+    valid = np.ones(n_all, dtype=bool)
+    for col in _EIV_OBJECT_INPUTS:
+        if col in data:
+            valid &= np.isfinite(np.asarray(data[col], dtype=float))
+    if population_mask is None:
+        population_mask = data.get("is_fit_selection", np.ones(n_all, dtype=bool))
+    pop = np.asarray(population_mask, dtype=bool)[valid]
+    data = {k: (np.asarray(v)[valid] if np.ndim(v) >= 1 and np.shape(v)[0] == n_all and k != EIV_LNPSI_COL else v)
+            for k, v in data.items()}
     z = np.asarray(data["z"], dtype=float)
     z_err = np.asarray(data["z_err"], dtype=float)
     keys = ("mu", "L_hat", "var_L_given_m", "var_L_given_m_meas")
@@ -149,9 +163,6 @@ def eiv_posterior_hubble_products(
     sn = FlatLambdaCDM(H0=SN_REFERENCE_H0, Om0=SN_REFERENCE_OM0).distmod(z).value
     out["mu_sn"] = sn
     out["resid_vs_sn"] = dist["mu"] - sn
-    if population_mask is None:
-        population_mask = data.get("is_fit_selection", np.ones(z.size, dtype=bool))
-    pop = np.asarray(population_mask, dtype=bool)
     pred = eiv_luminosity_from_variability(
         med_params,
         s_obs=np.asarray(data["log_sigma_uv"], dtype=float) - float(pivots[0]),
@@ -167,6 +178,13 @@ def eiv_posterior_hubble_products(
     )
     out["L_from_variability"] = pred["mean"]
     out["sd_L_from_variability"] = pred["sd"]
+    out["mu_obj_edge_mass"] = dist["edge_mass"]
+    for key, value in list(out.items()):
+        if isinstance(value, np.ndarray) and value.shape == (z.size,):
+            full = np.full(n_all, np.nan)
+            full[valid] = value
+            out[key] = full
+    out["n_without_inputs"] = int((~valid).sum())
     out["median_params"] = med_params
     out["model_curve"] = lambda zz: _cosmology(cosmo_model, med_params).distmod(np.asarray(zz)).value
     return out
@@ -250,12 +268,16 @@ def write_eiv_hubble_products(products, df_meta, fit_mask, plot_path, *, n_param
         for c in cols:
             fh.write(f"{c}: {EIV_RESIDUAL_COLUMN_DOCS[c]}\n")
 
-    zf = z[fit_mask]
-    err = products["mu_obj_err"][fit_mask]
-    r_model = products["resid"][fit_mask]
-    r_sn = products["resid_vs_sn"][fit_mask]
+    # objects without a distance estimate (non-finite inputs, or no information in x: edge mass > 1e-3)
+    # are left out of the figure, the binned means and all summary numbers
+    use = fit_mask & np.isfinite(products["mu_obj"]) & np.isfinite(products["mu_obj_err"]) & np.isfinite(products["resid"])
+    zf = z[use]
+    err = products["mu_obj_err"][use]
+    r_model = products["resid"][use]
+    r_sn = products["resid_vs_sn"][use]
     w = 1.0 / err**2
-    summary = {"n_fit": int(fit_mask.sum()), "n_draws": products["n_draws"],
+    summary = {"n_fit": int(fit_mask.sum()), "n_with_distance": int(use.sum()),
+               "n_fit_without_distance": int(fit_mask.sum() - use.sum()), "n_draws": products["n_draws"],
                "median_mu_obj_err": float(np.median(err)),
                "sd_resid": float(np.std(r_model)),
                "agn_median_offset_vs_sn_reference": float(np.median(r_sn)),
@@ -278,7 +300,7 @@ def write_eiv_hubble_products(products, df_meta, fit_mask, plot_path, *, n_param
     h0 = products["median_params"].get("H0", np.nan)
     zz = np.linspace(0.4, 3.2, 300)
     sn_curve = FlatLambdaCDM(H0=SN_REFERENCE_H0, Om0=SN_REFERENCE_OM0).distmod(zz).value
-    mu_obj = products["mu_obj"][fit_mask]
+    mu_obj = products["mu_obj"][use]
     offset = offset_sn if shift_to_agn_scale else 0.0
     agn_curve = model_curve(zz)
     agn_offset = summary["agn_wmean_offset_vs_model"] if shift_to_agn_scale else 0.0
@@ -306,7 +328,7 @@ def write_eiv_hubble_products(products, df_meta, fit_mask, plot_path, *, n_param
     if sn_points is not None:
         ax[0].set_xscale("log")
     ax[0].legend(fontsize=7.5, loc="lower right", frameon=False)
-    ax[0].set_title(f"{label}: model distance modulus per AGN (N={fit_mask.sum()})", fontsize=10)
+    ax[0].set_title(f"{label}: model distance modulus per AGN (N={use.sum()})", fontsize=10)
     ax[1].axhline(0, color="#e34948", lw=1.5)
     ax[1].plot(zz, agn_curve + agn_offset - sn_curve - offset, "--", color="#2a78d6", lw=2)
     ax[1].errorbar(zmed, t_sn["wmean"], yerr=t_sn["wmean_err"], fmt="o", color="k", ms=5, capsize=2)
@@ -433,13 +455,17 @@ def write_eiv_l2500_figure(products, fit_mask, plot_path, *, title):
     """L2500 figure of the latent-lf model: L2500 from the magnitude, E[L | m, z], against the
     luminosity predicted from the variability, E[L | x, z, in sample] (the only x axis: the direct
     inversion M_pred is diluted as a predictor of L).  Writes EIV_L2500_FILENAME and l2500_eiv_binned.csv;
-    returns the line fit of the binned means (slope 1 and offset 0 expected under the model)."""
+    returns the line fit of the binned means.  Under the model the expected slope is about 1 against the
+    true luminosity; against the plotted E[L | m, z] it is slightly below 1 when sigma_M (the scatter in M at
+    fixed x) is large (about 0.99 on a mock with sigma_M = 0.3 mag), because E[L | m, z] is itself shrunk.
+    Objects without a finite prediction or luminosity are left out."""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     fit_mask = np.asarray(fit_mask, dtype=bool)
+    fit_mask = fit_mask & np.isfinite(products["L_from_variability"]) & np.isfinite(products["L_hat_median"])
     with plt.style.context(STYLE_FILE):
         fig, ax = plt.subplots(figsize=(7.5, 7.0))
         table, fit = plot_l2500_against_prediction(
