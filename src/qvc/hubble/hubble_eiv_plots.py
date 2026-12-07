@@ -460,6 +460,7 @@ def write_eiv_l2500_figure(products, fit_mask, plot_path, *, title):
     fixed x) is large (about 0.99 on a mock with sigma_M = 0.3 mag), because E[L | m, z] is itself shrunk.
     Objects without a finite prediction or luminosity are left out."""
     import matplotlib
+    import matplotlib.collections
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -471,7 +472,10 @@ def write_eiv_l2500_figure(products, fit_mask, plot_path, *, title):
         table, fit = plot_l2500_against_prediction(
             ax, products["L_from_variability"][fit_mask], products["L_hat_median"][fit_mask],
             sd_x=products["sd_L_from_variability"][fit_mask], err_y=products["sd_L_given_m_meas"][fit_mask])
-        ax.legend(loc="upper left")
+        leg = ax.legend(loc="upper left")
+        for h in leg.legend_handles:
+            if isinstance(h, matplotlib.collections.PathCollection):
+                h.set_sizes([30])  # AGN marker larger in the legend only
         fig.tight_layout(rect=(0, 0, 1, 0.95))
         text = f"{title}, N = {int(fit_mask.sum()):,} AGN"
         fig.text(0.01, 0.99, text, weight="bold", fontsize=min(11.0, 900.0 / max(len(text), 1)), ha="left", va="top")
