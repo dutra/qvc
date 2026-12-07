@@ -27,8 +27,10 @@ from qvc.hubble.hubble_eiv_lf import (
     eiv_object_terms,
 )
 
-SN_BESTFIT_H0 = 73.5
-SN_BESTFIT_OM0 = 0.361
+# Supernova reference cosmology for the 'vs SN' residuals and curves: the published Pantheon+ flat LCDM
+# result (Brout et al. 2022, ApJ 938, 110, Table 3: H0 = 73.6 km/s/Mpc, Om0 = 0.334).
+SN_REFERENCE_H0 = 73.6
+SN_REFERENCE_OM0 = 0.334
 EIV_Z_EDGES = (0.44, 0.7, 0.9, 1.1, 1.3, 1.5, 1.75, 2.0, 2.3, 2.6, 3.16)
 EIV_RESIDUAL_COLUMN_DOCS = {
     "mu_model_median": "posterior median of the model distance modulus mu(z; theta)",
@@ -46,7 +48,7 @@ EIV_RESIDUAL_COLUMN_DOCS = {
     "sd_L_given_m_meas": "sd(L | m, z) with sigma_M = 0 (e_m, lensing, redshift error only)",
     "err_meas": "measurement-only error sqrt(err_lc^2 + sd_L_given_m_meas^2)",
     "err_total": "total predictive error of the residual sqrt(err_lc^2 + err_intrinsic_x^2 + sd_L_given_m^2); used for error bars and binned errors",
-    "resid_vs_sn_debiased": "mu_obj_debiased - mu_SN(z), SN best fit flat LCDM H0=73.5 Om0=0.361 (no offset removed)",
+    "resid_vs_sn_debiased": "mu_obj_debiased - mu_SN(z), mu_SN from the published Pantheon+ flat LCDM (Brout et al. 2022: H0=73.6, Om0=0.334; no offset removed)",
     "resid_vs_sn_biased": "mu_obj_biased - mu_SN(z)",
 }
 
@@ -132,7 +134,7 @@ def eiv_posterior_hubble_products(
         err_meas=med["err_meas"],
         err_total=med["err_total"],
     )
-    sn = FlatLambdaCDM(H0=SN_BESTFIT_H0, Om0=SN_BESTFIT_OM0).distmod(z).value
+    sn = FlatLambdaCDM(H0=SN_REFERENCE_H0, Om0=SN_REFERENCE_OM0).distmod(z).value
     out["mu_sn"] = sn
     out["resid_vs_sn_debiased"] = out["mu_obj_debiased"] - sn
     out["resid_vs_sn_biased"] = out["mu_obj_biased"] - sn
@@ -194,7 +196,7 @@ def write_eiv_hubble_products(products, df_meta, fit_mask, plot_path, *, n_param
     ``shift_to_agn_scale=True`` (AGN-only fits, where M0 is degenerate with H0)
     shifts the SN and model curves to the AGN median.  For joint SN + AGN fits
     use ``False``: the curves are drawn as fitted (joint posterior-median
-    cosmology and the SN-only best fit) and the AGN median offset is reported.
+    cosmology and the published Pantheon+ flat LCDM reference) and the AGN median offset is reported.
     ``sn_points`` = (z, mu, err) draws the supernovae in the top panel.
     """
     import matplotlib
@@ -227,7 +229,7 @@ def write_eiv_hubble_products(products, df_meta, fit_mask, plot_path, *, n_param
                "median_sd_L_given_m": float(np.median(products["sd_L_given_m"][fit_mask])),
                "median_abs_dmi": float(np.median(np.abs(products["dmi_median"][fit_mask]))),
                "median_sigma_dmi": float(np.median(products["sigma_dmi"][fit_mask])),
-               "agn_median_offset_vs_sn_bestfit": float(np.median(products["resid_vs_sn_debiased"][fit_mask])),
+               "agn_median_offset_vs_sn_reference": float(np.median(products["resid_vs_sn_debiased"][fit_mask])),
                "agn_median_offset_vs_model": float(np.median(products["resid_debiased"][fit_mask])),
                "curves_shifted_to_agn_scale": bool(shift_to_agn_scale)}
     tables = {}
@@ -242,7 +244,7 @@ def write_eiv_hubble_products(products, df_meta, fit_mask, plot_path, *, n_param
         t_model = binned_residual_table(zf, r_model, err_t)
         t_sn = binned_residual_table(zf, r_sn - np.median(r_sn), err_t)
         t_model.insert(0, "residual", f"{kind} vs AGN posterior model")
-        t_sn.insert(0, "residual", f"{kind} vs SN best fit (overall median removed)")
+        t_sn.insert(0, "residual", f"{kind} vs Pantheon+ flat LCDM reference (overall median removed)")
         tables[kind] = (t_model, t_sn)
     pd.concat([t for pair in tables.values() for t in pair]).to_csv(
         os.path.join(plot_path, "eiv_hubble_binned_residuals.csv"), index=False)
@@ -252,7 +254,7 @@ def write_eiv_hubble_products(products, df_meta, fit_mask, plot_path, *, n_param
     model_curve = products["model_curve"]
     om = products["median_params"].get("Om0", np.nan)
     zz = np.linspace(0.4, 3.2, 300)
-    sn_curve = FlatLambdaCDM(H0=SN_BESTFIT_H0, Om0=SN_BESTFIT_OM0).distmod(zz).value
+    sn_curve = FlatLambdaCDM(H0=SN_REFERENCE_H0, Om0=SN_REFERENCE_OM0).distmod(zz).value
     for kind in ("debiased", "biased"):
         mu_obj = products[f"mu_obj_{kind}"][fit_mask]
         r_sn = products[f"resid_vs_sn_{kind}"][fit_mask]
@@ -267,14 +269,14 @@ def write_eiv_hubble_products(products, df_meta, fit_mask, plot_path, *, n_param
             zs, mus, es = (np.asarray(v, dtype=float) for v in sn_points)
             ax[0].errorbar(zs, mus, yerr=es, fmt="none", ecolor="#eda100", alpha=0.3, lw=0.5, zorder=1)
             ax[0].plot(zs, mus, ".", ms=2.5, color="#eda100", zorder=3, label="SNe Ia (m_b_corr - M0_sn, joint median)")
-        shift_note = " (shifted to AGN scale)" if shift_to_agn_scale else " (H0=%.1f, as fitted)" % SN_BESTFIT_H0
+        shift_note = " (shifted to AGN scale)" if shift_to_agn_scale else " (H0=%.1f, as published)" % SN_REFERENCE_H0
         ax[0].plot(zz, sn_curve + offset, "-", color="#e34948", lw=2,
-                   label=r"SN-only best fit: flat $\Lambda$CDM, $\Omega_m$=%.3f%s" % (SN_BESTFIT_OM0, shift_note))
+                   label=r"Pantheon+ (Brout+22): flat $\Lambda$CDM, $\Omega_m$=%.3f%s" % (SN_REFERENCE_OM0, shift_note))
         h0 = products["median_params"].get("H0", np.nan)
         ax[0].plot(zz, agn_curve + agn_offset, "--", color="#2a78d6", lw=2,
                    label=r"%s posterior median, $\Omega_m$=%.3f, $H_0$=%.1f" % ("EIV" if shift_to_agn_scale else "joint EIV", om, h0))
         zmed = t_sn["z_median"].to_numpy()
-        ax[0].errorbar(zmed, t_sn["median"].to_numpy() + offset + FlatLambdaCDM(H0=SN_BESTFIT_H0, Om0=SN_BESTFIT_OM0).distmod(zmed).value,
+        ax[0].errorbar(zmed, t_sn["median"].to_numpy() + offset + FlatLambdaCDM(H0=SN_REFERENCE_H0, Om0=SN_REFERENCE_OM0).distmod(zmed).value,
                        yerr=t_sn["median_err"].to_numpy(), fmt="o", color="k", ms=5, capsize=2, label="AGN binned median", zorder=5)
         ax[0].set_ylabel(r"distance modulus $\mu$ (%s)" % ("AGN scale" if shift_to_agn_scale else "as fitted"))
         ylo = np.percentile(mu_obj, 0.5) - 0.5
@@ -290,7 +292,7 @@ def write_eiv_hubble_products(products, df_meta, fit_mask, plot_path, *, n_param
         ax[1].errorbar(zmed, t_sn["median"], yerr=t_sn["median_err"], fmt="o", color="k", ms=5, capsize=2)
         ax[1].set_ylabel(r"$\mu_{\rm AGN}-\mu_{\rm SN}$ (median removed)", fontsize=8.5)
         if not shift_to_agn_scale:
-            ax[1].text(0.02, 0.88, "AGN median offset vs SN-only best fit (removed here): %+.3f mag" % float(np.median(r_sn)),
+            ax[1].text(0.02, 0.88, "AGN median offset vs Pantheon+ reference (removed here): %+.3f mag" % float(np.median(r_sn)),
                        transform=ax[1].transAxes, fontsize=8)
         s_sn = summary[f"step_vs_sn_{kind}"]
         ax[1].text(0.02, 0.06, "step med(z>=2) - med(z<1.5) = %+.3f +- %.3f mag" % s_sn, transform=ax[1].transAxes, fontsize=8)
