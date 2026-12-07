@@ -5,14 +5,14 @@ fit pivots; L is the true dereddened absolute magnitude):
 
     L                 ~ psi(L + mu(z) + Delta_att | z)         parent LF (the
                                                                completeness mock's LF)
-    t | L, z          ~ N(tau0 + tau_L (L - L_ref) + tau_z zeta, s_t^2)
+    t | L             ~ N(tau0 + tau_L (L - L_ref), s_t^2)
     s | L, t          ~ N((L - M0 - beta t) / alpha, eta^2)    scatter in x at fixed L
     m - mu(z) | L     ~ N(L, sigma_M^2 + e_m^2 + sigma_lens^2 + sigma_muz^2)
                                                                scatter in M at fixed x
     x_obs | x         ~ N(x, k^2 C_i)                          light-curve covariance
 
-with zeta = log10((1 + z) / 2.5), sigma_M = exp(log_f) and psi the parent
-luminosity function expressed in the selection (attenuated) magnitude
+with sigma_M = exp(log_f) and psi the parent luminosity function expressed
+in the selection (attenuated) magnitude
 u = L + mu(z) + Delta_att.  The selection depends on (m_att, z) only, so
 
     p(m_att, x_obs | z, selected) = p(m_att | z, selected) * p(x_obs | m_att, z).
@@ -29,7 +29,7 @@ Both integrals over L are evaluated with K-node Gauss-Hermite quadrature on
 the Gaussian N(u; m_att, v_i); the dependence on x is analytic.  xbar(L) and
 Sigma follow from the two conditionals above:
 
-    tbar = tau0 + tau_L (L - L_ref) + tau_z zeta,   sbar = (L - M0 - beta tbar) / alpha
+    tbar = tau0 + tau_L (L - L_ref),   sbar = (L - M0 - beta tbar) / alpha
     Sigma = [[(beta/alpha)^2 s_t^2 + eta^2, -(beta/alpha) s_t^2],
              [-(beta/alpha) s_t^2,           s_t^2]]
 
@@ -50,7 +50,6 @@ EIV_MODES = (EIV_MODE_NONE, EIV_MODE_LATENT_LF)
 EIV_LOG_ETA_PARAM = "eiv_log_eta"
 EIV_TAU0_PARAM = "eiv_tau0"
 EIV_TAU_LUM_PARAM = "eiv_tau_lum"
-EIV_TAU_Z_PARAM = "eiv_tau_z"
 EIV_LOG_TAU_STD_PARAM = "eiv_log_tau_std"
 EIV_LOG_ERR_SCALE_PARAM = "eiv_log_err_scale"
 
@@ -58,7 +57,6 @@ EIV_HYPER_PRIORS = (
     (EIV_LOG_ETA_PARAM, (float(np.log(0.003)), float(np.log(0.5)))),
     (EIV_TAU0_PARAM, (-2.0, 2.0)),
     (EIV_TAU_LUM_PARAM, (-1.0, 1.0)),
-    (EIV_TAU_Z_PARAM, (-5.0, 5.0)),
     (EIV_LOG_TAU_STD_PARAM, (float(np.log(0.01)), float(np.log(2.0)))),
 )
 EIV_ERR_SCALE_PRIOR = (EIV_LOG_ERR_SCALE_PARAM, (float(np.log(0.25)), float(np.log(4.0))))
@@ -68,13 +66,11 @@ EIV_LATEX_LABELS = {
     EIV_LOG_ETA_PARAM: r"$\ln\eta_\sigma$",
     EIV_TAU0_PARAM: r"$\tau_0$",
     EIV_TAU_LUM_PARAM: r"$\tau_L$",
-    EIV_TAU_Z_PARAM: r"$\tau_z$",
     EIV_LOG_TAU_STD_PARAM: r"$\ln s_\tau$",
     EIV_LOG_ERR_SCALE_PARAM: r"$\ln k_{\rm err}$",
 }
 
 EIV_TAU_LUM_PIVOT = -25.0  # L_ref (mag)
-EIV_Z_PIVOT = 1.5  # zeta = log10((1+z)/(1+EIV_Z_PIVOT))
 EIV_DEFAULT_NODES = 24
 EIV_DEFAULT_LF_MODEL = "wang2026_type1_lade_a"
 EIV_ALPHA_NU_MEAN = -0.5  # parent continuum slope of the completeness mock
@@ -338,7 +334,6 @@ def eiv_lf_conditional(
     var_s,
     var_t,
     cov_st,
-    zeta,
     lnpsi_table,
     u0,
     du,
@@ -364,14 +359,13 @@ def eiv_lf_conditional(
     k2 = np.exp(2.0 * float(params.get(EIV_LOG_ERR_SCALE_PARAM, 0.0)))
     tau0 = float(params[EIV_TAU0_PARAM])
     tau_l = float(params[EIV_TAU_LUM_PARAM])
-    tau_z = float(params[EIV_TAU_Z_PARAM])
 
     g, lnw = _gh_nodes(n_nodes)
     sd = np.sqrt(v_mag)
     offs = sd[:, None] * g[None, :]  # (N, K)
     lnprior = lnw[None, :] + _interp_rows(lnpsi_table, u0, du, m_att[:, None] + offs, rows=lnpsi_rows)
     L = dm_obs[:, None] + offs
-    tbar = tau0 + tau_l * (L - EIV_TAU_LUM_PIVOT) + (tau_z * zeta)[:, None]
+    tbar = tau0 + tau_l * (L - EIV_TAU_LUM_PIVOT)
     sbar = (L - M0 - beta * tbar) / alpha
     ratio = beta / alpha
     s_ss = ratio * ratio * st2 + eta2 + k2 * var_s
@@ -436,7 +430,6 @@ def _eiv_inputs(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, pivots, i
         var_s=es**2,
         var_t=et**2,
         cov_st=np.asarray(agn_data["log_sigma_uv_log_tau_uv_rf_cov_psd"], dtype=float),
-        zeta=np.log10((1.0 + z) / (1.0 + EIV_Z_PIVOT)),
         lnpsi_table=np.asarray(agn_data[EIV_LNPSI_COL]),
         lnpsi_rows=eiv_lf_row_weights(agn_data, z),
         u0=float(agn_data[EIV_U0_COL]),
