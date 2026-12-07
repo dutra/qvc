@@ -20,7 +20,6 @@ TRUTH = {
     E.EIV_LOG_ETA_PARAM: np.log(0.08),
     E.EIV_TAU0_PARAM: 0.05,
     E.EIV_TAU_LUM_PARAM: -0.1,
-    E.EIV_TAU_Z_PARAM: -0.6,
     E.EIV_LOG_TAU_STD_PARAM: np.log(0.25),
 }
 
@@ -56,8 +55,7 @@ def _mock(n=3000, seed=3, sigma_m=0.3, eta=0.08, slope=1.5, curv=-0.08, centre=2
     off = rng.normal(0.2, 0.05, z.size)
     L = u - mu - off
     p = TRUTH
-    zeta = np.log10((1 + z) / 2.5)
-    t = p[E.EIV_TAU0_PARAM] + p[E.EIV_TAU_LUM_PARAM] * (L - E.EIV_TAU_LUM_PIVOT) + p[E.EIV_TAU_Z_PARAM] * zeta
+    t = p[E.EIV_TAU0_PARAM] + p[E.EIV_TAU_LUM_PARAM] * (L - E.EIV_TAU_LUM_PIVOT)
     t = t + rng.normal(0, np.exp(p[E.EIV_LOG_TAU_STD_PARAM]), z.size)
     s = (L - p["M0_agn"] - p["beta_agn"] * t) / p["alpha_agn"] + rng.normal(0, eta, z.size)
     m_err = np.full(z.size, 0.02)
@@ -114,12 +112,12 @@ def test_default_model_params_unchanged_and_eiv_labels_appended():
         E.normalize_eiv_mode("hierarchical")
 
 
-def _x_marginal(p, L, zeta, s_obs, t_obs, C):
+def _x_marginal(p, L, s_obs, t_obs, C):
     """Analytic N(x_obs; xbar(L), Sigma + C) of the latent-lf model."""
     a, b = p["alpha_agn"], p["beta_agn"]
     st2 = np.exp(2 * p[E.EIV_LOG_TAU_STD_PARAM])
     eta2 = np.exp(2 * p[E.EIV_LOG_ETA_PARAM])
-    tbar = p[E.EIV_TAU0_PARAM] + p[E.EIV_TAU_LUM_PARAM] * (L - E.EIV_TAU_LUM_PIVOT) + p[E.EIV_TAU_Z_PARAM] * zeta
+    tbar = p[E.EIV_TAU0_PARAM] + p[E.EIV_TAU_LUM_PARAM] * (L - E.EIV_TAU_LUM_PIVOT)
     sbar = (L - p["M0_agn"] - b * tbar) / a
     S = np.array([[(b / a) ** 2 * st2 + eta2, -(b / a) * st2], [-(b / a) * st2, st2]]) + C
     r = np.stack([s_obs - sbar, t_obs - tbar], -1)
@@ -134,8 +132,8 @@ def test_regressor_marginal_matches_direct_integration():
     Ci = np.linalg.inv(C)
     st = np.exp(p[E.EIV_LOG_TAU_STD_PARAM])
     eta = np.exp(p[E.EIV_LOG_ETA_PARAM])
-    for L, zeta, s_obs, t_obs in ((-25.3, 0.1, -0.3, 0.2), (-23.9, -0.15, -0.1, -0.4), (-26.8, 0.0, -0.6, 0.5)):
-        tbar = p[E.EIV_TAU0_PARAM] + p[E.EIV_TAU_LUM_PARAM] * (L - E.EIV_TAU_LUM_PIVOT) + p[E.EIV_TAU_Z_PARAM] * zeta
+    for L, s_obs, t_obs in ((-25.3, -0.3, 0.2), (-23.9, -0.1, -0.4), (-26.8, -0.6, 0.5)):
+        tbar = p[E.EIV_TAU0_PARAM] + p[E.EIV_TAU_LUM_PARAM] * (L - E.EIV_TAU_LUM_PIVOT)
         ts = tbar + np.linspace(-7 * st, 7 * st, 801)
         T = ts[:, None]
         sbar = (L - p["M0_agn"] - p["beta_agn"] * T) / p["alpha_agn"]
@@ -148,7 +146,7 @@ def test_regressor_marginal_matches_direct_integration():
         )
         inner = np.trapezoid(meas * np.exp(-0.5 * u * u) / np.sqrt(2 * np.pi), u[0], axis=1)
         direct = np.trapezoid(inner * np.exp(-0.5 * ((ts - tbar) / st) ** 2) / (np.sqrt(2 * np.pi) * st), ts)
-        assert _x_marginal(p, L, zeta, s_obs, t_obs, C) == pytest.approx(direct, rel=1e-6)
+        assert _x_marginal(p, L, s_obs, t_obs, C) == pytest.approx(direct, rel=1e-6)
 
 
 def test_conditional_matches_brute_force_integration():
@@ -164,7 +162,6 @@ def test_conditional_matches_brute_force_integration():
         var_s=np.full(n, 0.11**2),
         var_t=np.full(n, 0.15**2),
         cov_st=np.full(n, 0.86 * 0.11 * 0.15),
-        zeta=rng.uniform(-0.2, 0.2, n),
     )
     ll = E.eiv_lf_conditional(TRUTH, lnpsi_table=table, u0=u0, du=du, **kw)
     for i in range(n):
@@ -174,7 +171,7 @@ def test_conditional_matches_brute_force_integration():
         u = kw["m_att"][i] + sd * g
         prior = np.exp(slope * (u - centre) + curv * (u - centre) ** 2 - 0.5 * g * g)
         C = np.array([[kw["var_s"][i], kw["cov_st"][i]], [kw["cov_st"][i], kw["var_t"][i]]])
-        px = _x_marginal(TRUTH, L, kw["zeta"][i], kw["s_obs"][i], kw["t_obs"][i], C)
+        px = _x_marginal(TRUTH, L, kw["s_obs"][i], kw["t_obs"][i], C)
         brute = np.log(np.trapezoid(prior * px, g) / np.trapezoid(prior, g))
         assert ll[i] == pytest.approx(brute, abs=1e-4)
 
@@ -195,7 +192,6 @@ def test_flat_lf_limit_is_gaussian_inverse_regression():
     rng = np.random.default_rng(4)
     table = np.zeros((n, 441))
     dm = rng.normal(-25, 1, n)
-    zeta = np.zeros(n)
     s_obs = rng.normal(0, 0.2, n)
     t_obs = rng.normal(0, 0.3, n)
     p = dict(TRUTH)
@@ -203,7 +199,7 @@ def test_flat_lf_limit_is_gaussian_inverse_regression():
     v = np.full(n, 1e-8)
     ll = E.eiv_lf_conditional(
         p, dm_obs=dm, m_att=np.full(n, 20.0), v_mag=v, s_obs=s_obs, t_obs=t_obs,
-        var_s=np.full(n, 0.01), var_t=np.full(n, 0.02), cov_st=np.full(n, 0.005), zeta=zeta,
+        var_s=np.full(n, 0.01), var_t=np.full(n, 0.02), cov_st=np.full(n, 0.005),
         lnpsi_table=table, u0=10.0, du=0.05,
     )
     a, b = p["alpha_agn"], p["beta_agn"]
@@ -216,6 +212,41 @@ def test_flat_lf_limit_is_gaussian_inverse_regression():
     expected = -0.5 * np.einsum("ni,ij,nj->n", r, np.linalg.inv(S), r) - 0.5 * np.log(np.linalg.det(S)) - np.log(2 * np.pi)
     np.testing.assert_allclose(ll, expected, atol=1e-9)
 
+
+
+def _conditional_with_tau_z(params, tau_z, zeta, *, dm_obs, m_att, v_mag, s_obs, t_obs, var_s, var_t, cov_st,
+                            lnpsi_table, u0, du, lnpsi_rows=None, n_nodes=E.EIV_DEFAULT_NODES):
+    """ln p(x_obs | m, z) of the earlier model, tbar = tau0 + tau_L (L - L_ref) + tau_z zeta (reference copy)."""
+    M0, alpha, beta = params["M0_agn"], params["alpha_agn"], params["beta_agn"]
+    eta2 = np.exp(2.0 * params[E.EIV_LOG_ETA_PARAM])
+    st2 = np.exp(2.0 * params[E.EIV_LOG_TAU_STD_PARAM])
+    g, lnw = E._gh_nodes(n_nodes)
+    offs = np.sqrt(v_mag)[:, None] * g[None, :]
+    lnprior = lnw[None, :] + E._interp_rows(lnpsi_table, u0, du, m_att[:, None] + offs, rows=lnpsi_rows)
+    L = dm_obs[:, None] + offs
+    tbar = params[E.EIV_TAU0_PARAM] + params[E.EIV_TAU_LUM_PARAM] * (L - E.EIV_TAU_LUM_PIVOT) + (tau_z * zeta)[:, None]
+    sbar = (L - M0 - beta * tbar) / alpha
+    ratio = beta / alpha
+    s_ss = ratio * ratio * st2 + eta2 + var_s
+    s_tt = st2 + var_t
+    s_st = -ratio * st2 + cov_st
+    det = s_ss * s_tt - s_st * s_st
+    rs = s_obs[:, None] - sbar
+    rt = t_obs[:, None] - tbar
+    quad = (s_tt[:, None] * rs * rs - 2.0 * s_st[:, None] * rs * rt + s_ss[:, None] * rt * rt) / det[:, None]
+    a = lnprior - 0.5 * quad - 0.5 * np.log(det)[:, None] - np.log(2.0 * np.pi)
+    return E._logsumexp_rows(a) - E._logsumexp_rows(lnprior)
+
+
+def test_model_without_redshift_term_equals_earlier_model_at_tau_z_zero():
+    """The mean log timescale has no redshift term: the likelihood is the earlier one at tau_z = 0."""
+    assert E.eiv_hyper_labels() == [E.EIV_LOG_ETA_PARAM, E.EIV_TAU0_PARAM, E.EIV_TAU_LUM_PARAM, E.EIV_LOG_TAU_STD_PARAM]
+    data = _mock(n=500)
+    inputs = E._eiv_inputs(TRUTH, data, **_kw(data))
+    zeta = np.log10((1.0 + data["z"]) / 2.5)  # earlier redshift variable, pivot z = 1.5
+    ll = E.eiv_lf_conditional(TRUTH, **inputs)
+    np.testing.assert_allclose(ll, _conditional_with_tau_z(TRUTH, 0.0, zeta, **inputs), rtol=0, atol=1e-12)
+    assert np.max(np.abs(ll - _conditional_with_tau_z(TRUTH, -0.6, zeta, **inputs))) > 1e-3
 
 def test_log_likelihood_eiv_ignores_selection_and_prefers_truth():
     data = _mock(n=2500)
@@ -349,7 +380,7 @@ def test_eiv_posterior_products_and_binned_errors(tmp_path):
     assert not np.allclose(prod["mu_obj_debiased"], prod["mu_obj_biased"])
     assert np.all(prod["err_total"] > prod["err_meas"])
     meta = {"object_id": data["object_id"], "apparent_mag_2500": data["apparent_mag_2500"]}
-    csv, summary, tables = write_eiv_hubble_products(prod, meta, np.ones(1500, bool), str(tmp_path), n_params=11)
+    csv, summary, tables = write_eiv_hubble_products(prod, meta, np.ones(1500, bool), str(tmp_path), n_params=10)
     assert (tmp_path / "hubble_diagram_eiv_debiased.png").exists() and (tmp_path / "eiv_hubble_binned_residuals.csv").exists()
     t = binned_residual_table(prod["z"], prod["resid_debiased"], prod["err_total"], edges=(0.5, 1.0, 1.5, 2.0, 3.0))
     np.testing.assert_allclose(t["median_err_boot"], t["median_err"], rtol=0.35)
