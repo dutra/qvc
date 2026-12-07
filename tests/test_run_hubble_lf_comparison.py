@@ -12,7 +12,7 @@ import pandas as pd
 import pytest
 from pypdf import PdfReader
 
-from qvc.hubble import lf_comparison_diagnostics
+from qvc.hubble import cuts, lf_comparison_diagnostics
 from qvc.hubble.completeness_mock_catalog import COMPLETENESS_LF_MODELS
 from qvc.hubble.hubble_model import get_model_params
 
@@ -587,7 +587,15 @@ def test_lf_child_launcher_matches_paper_cuts_without_running_fits(tmp_path):
     fiducial = next(call for call in paper_calls
                     if options(call)['--result_prefix'] == ['fiducial'])
     cut_env = lambda call: {k: v for k, v in call['env'].items() if k.startswith('QVC_CUT_')}
-    assert cut_env(child) == cut_env(fiducial)
+    # run_hubble.xonsh also exports the reference chi-square settings; the paper
+    # launcher leaves them unset, which means the same values (cuts.py defaults).
+    unset_means = {env: "reference" for env in cuts.CHI2_CUT_STATISTIC_ENV.values()}
+    unset_means |= {cuts.ALLOW_FITTED_NOISE_CHI2_ENV: "0", cuts.ALLOW_MISSING_REFERENCE_CHI2_ENV: "0"}
+    unset_means |= {env: f"{value:.2f}" for env, value in cuts.REFERENCE_FLOOR_ENV.values()}
+    unset = {column: None for column in cuts.CHI2_CUT_STATISTIC_ENV}
+    assert cuts.chi2_cut_statistics(unset) == {column: "reference" for column in unset}
+    assert set(unset_means).isdisjoint(cut_env(fiducial))
+    assert cut_env(child) == cut_env(fiducial) | unset_means
     actual, expected = options(child), options(fiducial)
     for key in ('--bright-subsample-completeness-min', '--bright-subsample-margin',
                 '--cut-tier', '--z_range', '--magnitude-convention',
@@ -599,3 +607,4 @@ def test_lf_child_launcher_matches_paper_cuts_without_running_fits(tmp_path):
     assert actual['--speed'] == ['standard']
     assert actual['--run'] == ['single']
     assert actual['--cosmo_models'] == ['Flatw0waCDM']
+    assert actual['--eiv-mode'] == expected['--eiv-mode'] == ['none']
