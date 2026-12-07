@@ -15,13 +15,15 @@ Precision (``precision``):
 
 * ``"float64"``: everything in float64.  Agrees with the numpy likelihood to rounding when both use the same
   distances (tested to 1e-8 in the total ln L).
-* ``"mixed"``: the per-object vectors (distances, m - mu, the magnitude variance) and the final sum over
-  objects stay in float64; the quantities that cancel (m - mu - M0, m - mu - L_ref and the table coordinate
-  (m_att - u0) / du) are formed in float64 and only then cast; the large objects x quadrature-nodes arrays
-  (table interpolation, quadratic form, the two log-sum-exps) are float32.  The per-object error is set by
-  float32 rounding (relative ~1e-7 of terms of order 1-10); the error of the total grows with the number of
-  objects (measured on synthetic samples: 2-3e-5 for 1,500 objects, about 4e-5 for 3,000).  Mixed precision is
-  meant for GPUs, where float32 arithmetic is several times faster than float64.
+* ``"mixed"``: every per-object quantity is float64: distances, m - mu, the magnitude variance, the 2x2
+  covariance of the regressors given L with its log-determinant, and the regressor residuals, written as
+  linear functions of the quadrature offset (L = m - mu + offset), so that the quantities that cancel are
+  formed in float64.  Only the large objects x quadrature-nodes arrays (table interpolation, offsets times the
+  residual slopes, the quadratic form and the two log-sum-exps) are float32; the per-object results and their
+  sum are float64.  The error of the total is float32 rounding and grows with the number of objects: measured
+  on synthetic samples over parameter points near the truth, standard deviation about 2e-5 for 1,500 objects
+  and 3e-4 (largest 8e-4) for 21,000.  Mixed precision is meant for GPUs, where float32 arithmetic is several
+  times faster than float64.
 
 Distances: flat LambdaCDM / wCDM / w0waCDM without radiation (astropy's default Tcmb0 = 0 used by the fit).
 ``distance_mode="exact"`` (default): the comoving distance is the integral of 1/E(z) on a fixed grid
@@ -220,13 +222,13 @@ class EivJaxLikelihood:
             self.interp_grid = (jnp.asarray(nodes), jnp.asarray(z_all))
         # per-object vectors: float64
         self.v = {k: jnp.asarray(np.asarray(static[k], dtype=float)) for k in
-                  ("z", "z_lo", "z_hi", "has_z_err", "m", "m_err2")}
+                  ("z", "z_lo", "z_hi", "has_z_err", "m", "m_err2", "s_obs", "t_obs", "var_s", "var_t", "cov_st")}
         u0, du = float(static["u0"]), float(static["du"])
         # table coordinate of m_att formed in float64, then cast
         self.a_tab = jnp.asarray((np.asarray(static["m_att"], dtype=float) - u0) / du, dtype=bd)
         self.inv_du = 1.0 / du
         self.b = {k: jnp.asarray(np.asarray(static[k], dtype=float), dtype=bd) for k in
-                  ("s_obs", "t_obs", "var_s", "var_t", "cov_st", "row_f")}
+                  ("row_f",)}
         self.row_j = jnp.asarray(np.asarray(static["row_j"]), dtype=jnp.int32)
         self.table = jnp.asarray(np.asarray(static["lnpsi_table"], dtype=float), dtype=bd)
         self.g = jnp.asarray(g, dtype=bd)
@@ -267,7 +269,7 @@ class EivJaxLikelihood:
         return v0 + self.b["row_f"][:, None] * (v1 - v0)
 
     def per_object_from_distances(self, params, mu, sigma_lens, sigma_mu_z):
-        """Per-object ln p(x_obs | m, z) (bulk dtype) and the validity flag, given the distance terms."""
+        """Per-object ln p(x_obs | m, z) (float64) and the validity flag, given the distance terms."""
         bd = self.bd
         M0 = params["M0_agn"]
         alpha = params["alpha_agn"]
@@ -279,43 +281,46 @@ class EivJaxLikelihood:
         tau_l = params[E.EIV_TAU_LUM_PARAM]
         sigma_m2 = jnp.exp(2.0 * params["log_f"])
         v = self.v
-        b = self.b
         v_mag = sigma_m2 + v["m_err2"] + sigma_lens**2 + sigma_mu_z**2
         dm_obs = v["m"] - mu
         sd = jnp.sqrt(v_mag).astype(bd)
-        c_m = (dm_obs - M0).astype(bd)  # L - M0 = c_m + offs
-        c_p = (dm_obs - E.EIV_TAU_LUM_PIVOT).astype(bd)  # L - L_ref = c_p + offs
-        alpha_b, beta_b = jnp.asarray(alpha, bd), jnp.asarray(beta, bd)
-        tau0_b, tau_l_b = jnp.asarray(tau0, bd), jnp.asarray(tau_l, bd)
-        st2_b, eta2_b, k2_b = jnp.asarray(st2, bd), jnp.asarray(eta2, bd), jnp.asarray(k2, bd)
-        offs = sd[:, None] * self.g[None, :]
-        lnprior = self.lnw[None, :] + self._interp(self.a_tab[:, None] + offs * jnp.asarray(self.inv_du, bd))
-        tbar = tau0_b + tau_l_b * (c_p[:, None] + offs)
-        sbar = (c_m[:, None] + offs - beta_b * tbar) / alpha_b
-        ratio = beta_b / alpha_b
-        s_ss = ratio * ratio * st2_b + eta2_b + k2_b * b["var_s"]
-        s_tt = st2_b + k2_b * b["var_t"]
-        s_st = -ratio * st2_b + k2_b * b["cov_st"]
+        # Per-object terms in float64: the 2x2 covariance of (s, t) given L, its log-determinant, and the
+        # residuals written as linear functions of the quadrature offset (L = dm_obs + offs).  With the
+        # factorization p(t) p(s | t), quad = rt^2 / s_tt + rc^2 / v_cond, rc = rs - (s_st / s_tt) rt.
+        ratio = beta / alpha
+        s_ss = ratio * ratio * st2 + eta2 + k2 * v["var_s"]
+        s_tt = st2 + k2 * v["var_t"]
+        s_st = -ratio * st2 + k2 * v["cov_st"]
         det = s_ss * s_tt - s_st * s_st
         det_ok = jnp.all(det > 0.0)
         det_safe = jnp.where(det > 0.0, det, 1.0)
-        rs = b["s_obs"][:, None] - sbar
-        rt = b["t_obs"][:, None] - tbar
-        quad = (s_tt[:, None] * rs * rs - 2.0 * s_st[:, None] * rs * rt + s_ss[:, None] * rt * rt) / det_safe[:, None]
-        lnx = -0.5 * quad - 0.5 * jnp.log(det_safe)[:, None] - _LOG_2PI
-        ll = logsumexp(lnprior + lnx, axis=1) - logsumexp(lnprior, axis=1)
+        c_st = s_st / s_tt
+        ln_norm = -0.5 * jnp.log(det_safe) - _LOG_2PI
+        tbar0 = tau0 + tau_l * (dm_obs - E.EIV_TAU_LUM_PIVOT)  # tbar at offs = 0
+        rt0 = v["t_obs"] - tbar0  # rt = rt0 - tau_l offs
+        rs0 = v["s_obs"] - (dm_obs - M0 - beta * tbar0) / alpha  # rs = rs0 + (ratio tau_l - 1 / alpha) offs
+        rc0 = rs0 - c_st * rt0
+        rc1 = ratio * tau_l - 1.0 / alpha + c_st * tau_l
+        # objects x nodes bulk (float32 in mixed precision)
+        offs = sd[:, None] * self.g[None, :]
+        lnprior = self.lnw[None, :] + self._interp(self.a_tab[:, None] + offs * jnp.asarray(self.inv_du, bd))
+        rt = rt0.astype(bd)[:, None] - jnp.asarray(tau_l, bd) * offs
+        rc = rc0.astype(bd)[:, None] + rc1.astype(bd)[:, None] * offs
+        quad = (1.0 / s_tt).astype(bd)[:, None] * rt * rt + (s_tt / det_safe).astype(bd)[:, None] * rc * rc
+        ll = logsumexp(lnprior - 0.5 * quad, axis=1) - logsumexp(lnprior, axis=1)
+        ll = ll.astype(jnp.float64) + ln_norm
         valid = det_ok & jnp.isfinite(alpha) & (jnp.abs(alpha) >= 1e-3)
         if self.cosmo_model == "Flatw0waCDM" and self.early_de_guard:
             valid = valid & (params["w0"] + params["wa"] < 0.0)
         return ll, valid
 
     def per_object(self, params):
-        """Per-object ln p(x_obs | m, z) (bulk dtype) and the validity flag of the point."""
+        """Per-object ln p(x_obs | m, z) (float64) and the validity flag of the point."""
         return self.per_object_from_distances(params, *self.distance_terms(params))
 
     def loglike(self, params):
         ll, valid = self.per_object(params)
-        total = jnp.sum(ll.astype(jnp.float64))
+        total = jnp.sum(ll)
         return jnp.where(valid & jnp.isfinite(total), total, -jnp.inf)
 
     def loglike_vector(self, labels, fixed=None):

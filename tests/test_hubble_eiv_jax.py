@@ -23,8 +23,8 @@ MODELS = (
     ("FlatwCDM", {"w0": -1.3}),
     ("Flatw0waCDM", {"w0": -0.9, "wa": -0.4}),
 )
-# Measured |mixed - float64| of the total ln L for these 1500 objects: 2-3e-5 (float32 rounding of the
-# objects x nodes arrays; grows about like sqrt(N)).
+# Measured |mixed - float64| of the total ln L for these 1500 objects at points near the truth: up to 6e-5
+# (float32 rounding of the objects x nodes arrays; about 3e-4 standard deviation for 21,000 objects).
 MIXED_TOL_1500 = 2e-4
 
 
@@ -99,11 +99,11 @@ def test_mixed_precision_tolerance(data, model, extra):
         theta = theta0 * (1.0 + 1e-2 * rng.standard_normal(theta0.size))
         diffs.append(float(mixed(theta)) - float(f64(theta)))
     assert np.max(np.abs(diffs)) < MIXED_TOL_1500, diffs
-    # the per-object values of the bulk are float32 (the sum is float64; jit and eager differ by float32 rounding)
+    # the per-object results and their sum are float64
     lik = J.EivJaxLikelihood(static, model, precision="mixed")
     ll, _ = lik.per_object({k: float(v) for k, v in zip(labels, theta0)})
-    assert ll.dtype == np.float32
-    assert float(mixed(theta0)) == pytest.approx(float(np.sum(np.asarray(ll, float))), abs=MIXED_TOL_1500)
+    assert ll.dtype == np.float64
+    assert float(mixed(theta0)) == pytest.approx(float(np.sum(np.asarray(ll))), abs=MIXED_TOL_1500)
 
 
 def test_free_error_scale_matches_numpy(data):
