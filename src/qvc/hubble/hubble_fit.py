@@ -4957,7 +4957,6 @@ def _run_single_eiv_plots(
     The residual-driver diagnostics (hubble_eiv_drivers) go to <plot_path>/diagnostics.
     """
     from qvc.hubble.hubble_eiv_plots import eiv_posterior_hubble_products, write_eiv_hubble_products
-    from qvc.hubble.hubble_eiv_drivers import write_eiv_residual_driver_figures
 
     if not _LAST_EIV_POSTERIOR:
         raise RuntimeError("EIV plotting needs the latent-lf hyperparameter samples of this run.")
@@ -5003,6 +5002,8 @@ def _run_single_eiv_plots(
     # a failure here must not lose the fit's other products
     diagnostics_path = os.path.join(plot_path, "diagnostics")
     try:
+        from qvc.hubble.hubble_eiv_drivers import write_eiv_residual_driver_figures
+
         drivers = write_eiv_residual_driver_figures(products, df_plot, fit_mask, diagnostics_path, title=run_label)
         print(f"[EIV] Wrote the residual-driver diagnostics {[os.path.basename(f) for f in drivers['files']]} in {diagnostics_path}")
         for key, reason in drivers["skipped"].items():

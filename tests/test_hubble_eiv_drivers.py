@@ -8,6 +8,8 @@ import pytest
 
 from qvc.hubble.hubble_eiv_drivers import (
     CANDIDATES,
+    _boss_flag,
+    _ew_rest,
     JOINT_REGRESSION_FILENAME,
     RELATION_PANELS_FILENAME,
     write_eiv_residual_driver_figures,
@@ -59,7 +61,7 @@ def test_both_figures_written_and_driver_has_largest_unique_share(tmp_path):
     assert len(out["panels"]) == 11
     joint = out["joint"]
     assert joint.attrs["n"] == fit_mask.sum()
-    assert len(joint) == 10
+    assert len(joint) == 9 and "alpha_nu_att" not in set(joint.param)
     top = joint.sort_values("unique_R2", ascending=False).iloc[0]
     assert top.param == "feii_fwhm"
     others = joint[joint.param != "feii_fwhm"]
@@ -117,3 +119,62 @@ def test_too_few_objects_skips_without_failing(tmp_path, n):
     out = write_eiv_residual_driver_figures(products, df, fit_mask, str(tmp_path))
     assert out["files"] == []
     assert "joint" in out["skipped"]
+
+
+def test_dust_driver_with_derived_attenuated_slope(tmp_path):
+    products, df, fit_mask = _synthetic(driver="a_2500_total", seed=7)
+    # attenuated slope derived from the intrinsic slope and A_2500, as in the spectral fit
+    df["alpha_nu_attenuated_1450_2500"] = df["alpha_nu_intrinsic_1450_2500"] - 0.4 * df["a_2500_total"] * 0.6
+    out = write_eiv_residual_driver_figures(products, df, fit_mask, str(tmp_path))
+    joint = out["joint"].set_index("param")
+    assert joint.unique_R2.idxmax() == "a_2500"
+    assert joint.loc["a_2500", "unique_R2"] > 0.05
+
+
+def test_low_coverage_candidate_is_dropped_from_joint(tmp_path):
+    products, df, fit_mask = _synthetic()
+    df["f_host_2500_psf"] = np.where(np.arange(len(df)) % 2 == 0, 0.0, df["f_host_2500_psf"])  # half zero -> NaN in log
+    df["spectrum_snr_median"] = np.nan
+    out = write_eiv_residual_driver_figures(products, df, fit_mask, str(tmp_path))
+    assert "joint:host_2500" in out["skipped"] and "joint:snr" in out["skipped"]
+    assert out["joint"].attrs["n"] == fit_mask.sum()
+    assert out["joint"].param.iloc[0] == "feii_fwhm"
+
+
+def test_ew_nan_when_line_flux_has_no_valid_continuum():
+    df = pd.DataFrame({f"f_mgii_psf_{b}": [0.1, 0.0, np.nan, 0.1] for b in "ugriz"}
+                      | {f"f_cont_psf_{b}": [0.8, np.nan, 0.8, 0.8] for b in "ugriz"})
+    df.loc[3, "f_cont_psf_g"] = -1.0
+    ew = _ew_rest(df, "mgii", np.ones(4))
+    assert np.isfinite(ew[0]) and ew[0] > 0
+    assert ew[1] == 0.0  # no line flux: the missing continuum does not matter
+    assert np.isnan(ew[2]) and np.isnan(ew[3])
+
+
+def test_boss_flag_prefers_run2d():
+    df = pd.DataFrame({"plate": [1200.0, 4000.0, 3509.0, 3510.0], "SDSS_RUN2D": ["v5_13_2", "26", "", ""]})
+    np.testing.assert_array_equal(_boss_flag(df), [1.0, 0.0, 0.0, 1.0])
+
+
+def test_joint_shares_match_independent_least_squares(tmp_path):
+    products, df, fit_mask = _synthetic(seed=11)
+    out = write_eiv_residual_driver_figures(products, df, fit_mask, str(tmp_path))
+    joint = out["joint"].set_index("param")
+    m = fit_mask
+    z, L = products["z"][m], products["L_hat_median"][m]
+    y = (products["M_relation"] - products["L_hat_median"])[m]
+    d = df.loc[m].reset_index(drop=True)
+    cand = {k: CANDIDATES[k][3](d, z) for k in joint.index}
+    base = [np.ones(len(z)), z, z ** 2, z ** 3, L]
+
+    def r2(cols):
+        A = np.column_stack(base + cols)
+        res = y - A @ np.linalg.lstsq(A, y, rcond=None)[0]
+        A0 = np.column_stack(base)
+        res0 = y - A0 @ np.linalg.lstsq(A0, y, rcond=None)[0]
+        return 1 - res.var() / res0.var()
+
+    full = r2([cand[k] for k in joint.index])
+    for k in joint.index:
+        np.testing.assert_allclose(joint.loc[k, "alone_R2"], r2([cand[k]]), atol=1e-10)
+        np.testing.assert_allclose(joint.loc[k, "unique_R2"], full - r2([cand[j] for j in joint.index if j != k]), atol=1e-10)
