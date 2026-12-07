@@ -288,7 +288,7 @@ def test_fast_distance_terms_match_reference_functions():
     rng = np.random.default_rng(6)
     z = rng.uniform(0.44, 3.16, 500)
     z_err = np.where(rng.random(500) < 0.2, 0.0, rng.uniform(1e-4, 5e-3, 500))
-    for cosmo in (FlatLambdaCDM(H0=73.5, Om0=0.361), Flatw0waCDM(H0=70.0, Om0=0.3, w0=-0.8, wa=-0.5)):
+    for cosmo in (FlatLambdaCDM(H0=73.6, Om0=0.334), Flatw0waCDM(H0=70.0, Om0=0.3, w0=-0.8, wa=-0.5)):
         mu, sl, sz = E.eiv_distance_terms(z, z_err, cosmo)
         np.testing.assert_allclose(mu, cosmo.distmod(z).value, atol=2e-6)
         np.testing.assert_allclose(sl, sigma_lens_from_dc(z, cosmo), rtol=1e-5)
