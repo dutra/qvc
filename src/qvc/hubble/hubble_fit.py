@@ -5152,6 +5152,11 @@ def run_single(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_LogdetC
     _fit_mode_label(only_sna, only_agn)
     use_planck_h0_prior = use_planck_h0_prior or disable_ceph_dist_calibration
     sigma_clip_second_pass_mode = normalize_sigma_clip_second_pass_mode(sigma_clip_second_pass_mode)
+    # QVC_HUBBLE_SAMPLER=nss has no warm start: refuse a warm second pass before anything runs
+    from qvc.hubble.hubble_nss import check_sigma_clip_second_pass
+    check_sigma_clip_second_pass(
+        not (disable_sigma_clip_pass or resume_replot_with_cuts or only_sna), sigma_clip_second_pass_mode
+    )
     plot_path = model_plot_path(prefix, cosmo_model, only_sna=only_sna, only_agn=only_agn)
     os.makedirs(plot_path, exist_ok=True)
     print(f"Saving plots to ", plot_path)
