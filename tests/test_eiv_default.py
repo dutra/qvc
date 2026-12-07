@@ -82,3 +82,10 @@ def test_cli_default_refuses_options_the_eiv_likelihood_does_not_support(conflic
     assert "[EIV] --eiv-mode not given: using 'latent-lf' (the default)." in out.stdout
     assert "--eiv-mode latent-lf (the default) requires" in out.stderr
     assert "Pass --eiv-mode none for the forward likelihood." in out.stderr
+
+
+def test_cli_completeness_magnitude_defaults_to_attenuated_under_eiv():
+    out = _cli("--use_jax")
+    assert "[EIV] --completeness_magnitude not given: using 'attenuated' (the default for --eiv-mode latent-lf)." in out.stdout
+    out = _cli("--use_jax", "--completeness_magnitude", "dereddened")
+    assert "[EIV] WARNING: --completeness_magnitude dereddened with --eiv-mode latent-lf" in out.stdout

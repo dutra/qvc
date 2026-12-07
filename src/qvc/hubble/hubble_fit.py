@@ -7160,10 +7160,13 @@ if __name__ == "__main__":
         "--completeness_magnitude",
         type=str,
         choices=list(VALID_COMPLETENESS_MAGNITUDES),
-        default="dereddened",
+        default=None,
         help=(
-            "m_2500 definition used by the completeness model: "
-            "'dereddened' (default) or 'attenuated'."
+            "m_2500 definition used by the completeness model and, with "
+            "--eiv-mode latent-lf, as the selection magnitude of the parent LF: "
+            "'dereddened' or 'attenuated'. Default: 'attenuated' with "
+            "--eiv-mode latent-lf (the survey selects on the observed, "
+            "attenuated magnitude), 'dereddened' with --eiv-mode none."
         ),
     )
     parser.add_argument(
@@ -7432,6 +7435,19 @@ if __name__ == "__main__":
         print(
             f"[EIV] --eiv-mode not given: using {args.eiv_mode!r}"
             + (" (SN-only fit)." if args.only_sna else " (the default).")
+        )
+    if args.completeness_magnitude is None:
+        args.completeness_magnitude = "attenuated" if eiv_is_active(args.eiv_mode) else "dereddened"
+        if not args.only_sna:
+            print(
+                f"[EIV] --completeness_magnitude not given: using {args.completeness_magnitude!r} "
+                f"(the default for --eiv-mode {args.eiv_mode})."
+            )
+    elif eiv_is_active(args.eiv_mode) and args.completeness_magnitude == "dereddened":
+        print(
+            "[EIV] WARNING: --completeness_magnitude dereddened with --eiv-mode latent-lf: the parent LF "
+            "then selects on the dereddened magnitude, not on the observed (attenuated) magnitude the "
+            "survey selects on."
         )
     if eiv_is_active(args.eiv_mode) and (
         args.use_jax
