@@ -103,6 +103,40 @@ def _eiv_tau_z_fixed_from_env():
 
 
 EIV_TAU_Z_FIXED = _eiv_tau_z_fixed_from_env()
+
+
+def _eiv_err_scale_fixed_from_env():
+    """Fixed light-curve error scale k from QVC_EIV_ERR_SCALE_FIXED (None = default behavior).
+
+    Off by default: unset or empty leaves everything unchanged (k = 1, or the sampled
+    eiv_log_err_scale with --eiv-free-error-scale). A number k fixes the scale: the
+    light-curve covariance is multiplied by k^2 (computed as exp(2 ln k), the same
+    expression as for a sampled ln k), no parameter is added to the sampler (ln Z
+    compares with the k = 1 run), and --eiv-free-error-scale is refused.
+    """
+    raw = os.environ.get("QVC_EIV_ERR_SCALE_FIXED", "").strip()
+    if not raw:
+        return None
+    value = float(raw)
+    low, high = (float(np.exp(v)) for v in EIV_ERR_SCALE_PRIOR[1])
+    if not (np.isfinite(value) and low <= value <= high):
+        raise ValueError(f"QVC_EIV_ERR_SCALE_FIXED must lie in [{low:g}, {high:g}], got {raw!r}.")
+    return value
+
+
+EIV_ERR_SCALE_FIXED = _eiv_err_scale_fixed_from_env()
+
+
+def _eiv_k2(params):
+    """k^2 of a parameter point: exp(2 ln k) of the sampled ln k (default 0), or of the fixed k (QVC_EIV_ERR_SCALE_FIXED)."""
+    if EIV_ERR_SCALE_FIXED is None:
+        return np.exp(2.0 * float(params.get(EIV_LOG_ERR_SCALE_PARAM, 0.0)))
+    if EIV_LOG_ERR_SCALE_PARAM in params:
+        raise ValueError(
+            "eiv_log_err_scale is fixed by QVC_EIV_ERR_SCALE_FIXED but the parameter point samples it "
+            "(--eiv-free-error-scale cannot be combined with the fixed scale)."
+        )
+    return np.exp(2.0 * float(np.log(EIV_ERR_SCALE_FIXED)))
 EIV_LOG_F_PRIOR = (float(np.log(EIV_SIGMA_M_FLOOR)), float(np.log(EIV_SIGMA_M_MAX_DEFAULT)))
 
 
@@ -447,7 +481,7 @@ def eiv_lf_conditional(
     beta = float(params["beta_agn"])
     eta2 = np.exp(2.0 * float(params[EIV_LOG_ETA_PARAM]))
     st2 = np.exp(2.0 * float(params[EIV_LOG_TAU_STD_PARAM]))
-    k2 = np.exp(2.0 * float(params.get(EIV_LOG_ERR_SCALE_PARAM, 0.0)))
+    k2 = _eiv_k2(params)
     tau0 = float(params[EIV_TAU0_PARAM])
     tau_l = float(params[EIV_TAU_LUM_PARAM])
     tau_z = _eiv_tau_z_value(params)
@@ -580,7 +614,7 @@ def eiv_object_terms(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, pivo
     _, det_meas = eiv_lf_conditional(params, n_nodes=n_nodes, return_details=True, **inputs_meas)
     alpha = float(params["alpha_agn"])
     beta = float(params["beta_agn"])
-    k2 = np.exp(2.0 * float(params.get(EIV_LOG_ERR_SCALE_PARAM, 0.0)))
+    k2 = _eiv_k2(params)
     eta2 = np.exp(2.0 * float(params[EIV_LOG_ETA_PARAM]))
     lc_var = k2 * (
         alpha**2 * inputs["var_s"] + beta**2 * inputs["var_t"] + 2.0 * alpha * beta * inputs["cov_st"]

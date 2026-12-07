@@ -98,6 +98,7 @@ from qvc.hubble.hubble_eiv_lf import (
     EIV_MODE_NONE,
     EIV_MODES,
     EIV_TAU_Z_FIXED,
+    EIV_ERR_SCALE_FIXED,
     build_eiv_lf_table,
     eiv_is_active,
     eiv_log_f_prior,
@@ -4005,6 +4006,16 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
         )
         if value is not None
     }
+    if EIV_ERR_SCALE_FIXED is not None:
+        if not eiv_active:
+            raise ValueError("QVC_EIV_ERR_SCALE_FIXED requires --eiv-mode latent-lf.")
+        if eiv_free_error_scale:
+            raise ValueError("QVC_EIV_ERR_SCALE_FIXED cannot be combined with --eiv-free-error-scale.")
+        print(
+            f"[EIV] light-curve error scale fixed at k = {EIV_ERR_SCALE_FIXED:g} (QVC_EIV_ERR_SCALE_FIXED; "
+            "covariance x k^2); not a sampled parameter",
+            flush=True,
+        )
     if eiv_active and EIV_TAU_Z_FIXED is not None:
         print(
             f"[EIV] eiv_tau_z fixed at {EIV_TAU_Z_FIXED:g} (QVC_EIV_TAU_Z_FIXED); "
@@ -4757,6 +4768,7 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                 eiv_free_error_scale=bool(eiv_free_error_scale),
                 **eiv_sigma_m_settings,
                 **({} if EIV_TAU_Z_FIXED is None else {"eiv_tau_z_fixed": float(EIV_TAU_Z_FIXED)}),
+                **({} if EIV_ERR_SCALE_FIXED is None else {"eiv_err_scale_fixed": float(EIV_ERR_SCALE_FIXED)}),
                 eiv_hyper_labels=np.asarray(eiv_hyper_labels_run, dtype=str),
                 eiv_hyper_samples=np.asarray(eiv_hyper_samples, dtype=float),
                 eiv_full_prior_bounds_json=prior_bounds_json,
