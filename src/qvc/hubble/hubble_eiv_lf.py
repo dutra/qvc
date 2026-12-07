@@ -154,7 +154,7 @@ EIV_SELECTION_GH = 9  # Gauss-Hermite nodes per axis of the (s, t) integral
 # _adaptive_gh_log) or "plain" (Gauss-Hermite on N(xbar, Sigma) itself, which fails when the population mean lies
 # far in the low-P tail: it then underestimates P by orders of magnitude). QVC_EIV_SEL_QUAD overrides.
 EIV_SELECTION_QUAD = os.environ.get("QVC_EIV_SEL_QUAD", "").strip() or "adaptive"
-EIV_SELECTION_NEWTON = 6  # Newton iterations for the mode
+EIV_SELECTION_NEWTON = 10  # Newton iterations for the mode
 
 
 def _eiv_k2(params):
@@ -807,10 +807,20 @@ def _adaptive_gh_log(xp, f, ms, mt, c_ss, c_tt, c_st, g, lnw, hs, ht, n_iter=EIV
         da = a_ss * a_tt - a_st * a_st
         us = (a_tt * Gs - a_st * Gt) / da
         ut = (-a_st * Gs + a_ss * Gt) / da
-        # step length limited to 3 in units of C (Mahalanobis)
-        r = xp.sqrt(p_ss * us * us + 2.0 * p_st * us * ut + p_tt * ut * ut)
-        k = xp.minimum(1.0, 3.0 / xp.maximum(r, 1e-30))
-        s, t = s + k * us, t + k * ut
+        # Newton step with a backtracking choice among step fractions 1, 1/2, 1/4, 1/8 (and 0): the best value of
+        # F(x) = f(x) - (x - m) C^-1 (x - m) / 2.  Unbounded length: where ln P is linear the mode is reached at once.
+        def F(a, b):
+            da_, db_ = a - ms, b - mt
+            return f(a, b) - 0.5 * (p_ss * da_ * da_ + 2.0 * p_st * da_ * db_ + p_tt * db_ * db_)
+        best_s, best_t, best_f = s, t, F(s, t)
+        for frac in (1.0, 0.5, 0.25, 0.125):
+            cs, ct = s + frac * us, t + frac * ut
+            cf = F(cs, ct)
+            better = cf > best_f
+            best_s = xp.where(better, cs, best_s)
+            best_t = xp.where(better, ct, best_t)
+            best_f = xp.where(better, cf, best_f)
+        s, t = best_s, best_t
     _, _, hss, htt, hst = derivs(s, t)
     a_ss, a_tt, a_st = p_ss - hss, p_tt - htt, p_st - hst
     da = a_ss * a_tt - a_st * a_st
