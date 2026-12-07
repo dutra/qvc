@@ -6011,12 +6011,14 @@ def test_hubble_fit_jax_cli_declares_and_forwards_magnitude_convention():
 
 
 def test_hubble_fit_clis_default_and_forward_completeness_magnitude():
-    for source_path, run_function in (
-        (Path(hubble_fit.__file__), "run_single"),
-        (SRC / "qvc" / "hubble" / "hubble_fit_jax.py", "run_single_jax"),
+    # hubble_fit: no fixed default; it is resolved after --eiv-mode (attenuated with latent-lf,
+    # dereddened with none). The JAX CLI has only the forward likelihood and keeps dereddened.
+    for source_path, run_function, expected_default in (
+        (Path(hubble_fit.__file__), "run_single", None),
+        (SRC / "qvc" / "hubble" / "hubble_fit_jax.py", "run_single_jax", "dereddened"),
     ):
         tree = ast.parse(source_path.read_text(encoding="utf-8"))
-        default = None
+        default = "<option not found>"
         forwarded = []
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
@@ -6034,7 +6036,7 @@ def test_hubble_fit_clis_default_and_forward_completeness_magnitude():
                     if keyword.arg == "completeness_magnitude":
                         forwarded.append(keyword.value)
 
-        assert default == "dereddened"
+        assert default == expected_default
         assert forwarded
         assert any(
             isinstance(value, ast.Attribute)
