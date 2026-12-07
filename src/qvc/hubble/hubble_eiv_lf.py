@@ -475,6 +475,10 @@ def eiv_object_terms(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, pivo
       predictive standard deviation of the residual given m, z (Var(L | m, z)
       already contains sigma_M^2, e_m^2, sigma_lens^2 and sigma_muz^2, reshaped
       by psi, so they are not added again).
+
+    M_pred is unbiased at fixed true L and is meant only for residuals binned
+    in redshift; as a predictor of L from x it is diluted.  The luminosity
+    predicted from the variability is :func:`eiv_luminosity_from_variability`.
     """
     inputs = _eiv_inputs(
         params, agn_data, mu_cosmo=mu_cosmo, sigma_lens=sigma_lens, sigma_mu_z=sigma_mu_z, pivots=pivots
@@ -508,3 +512,144 @@ def eiv_object_terms(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, pivo
         err_meas=np.sqrt(lc_var + det_meas["var_L_given_m"]),
         err_total=np.sqrt(lc_var + alpha**2 * eta2 + det["var_L_given_m"]),
     )
+
+
+# ---------------------------------------------------------------------------
+# Luminosity predicted from the variability (L2500 figure)
+# ---------------------------------------------------------------------------
+EIV_PREDICTOR_Z_KERNEL = 0.05  # Gaussian kernel width in redshift of the sample luminosity prior
+EIV_PREDICTOR_L_STEP = 0.02  # luminosity grid step (mag)
+
+
+def _x_mean_and_cov(params, L, var_s, var_t, cov_st):
+    """xbar(L) (each (n, G)) and the (n,) entries of Sigma + k^2 C_i of the latent-lf model.
+
+    ``params[EIV_TAU0_PARAM]`` may be a per-object array (shape (n,)), which
+    lets a model with extra per-object terms of the mean timescale be written
+    as tau0_i + tau_L (L - L_ref).
+    """
+    M0 = float(params["M0_agn"])
+    alpha = float(params["alpha_agn"])
+    beta = float(params["beta_agn"])
+    eta2 = np.exp(2.0 * float(params[EIV_LOG_ETA_PARAM]))
+    st2 = np.exp(2.0 * float(params[EIV_LOG_TAU_STD_PARAM]))
+    k2 = np.exp(2.0 * float(params.get(EIV_LOG_ERR_SCALE_PARAM, 0.0)))
+    tau0 = np.broadcast_to(np.asarray(params[EIV_TAU0_PARAM], dtype=float), (L.shape[0],))
+    tau_l = float(params[EIV_TAU_LUM_PARAM])
+    tbar = tau0[:, None] + tau_l * (L - EIV_TAU_LUM_PIVOT)
+    sbar = (L - M0 - beta * tbar) / alpha
+    ratio = beta / alpha
+    s_ss = ratio * ratio * st2 + eta2 + k2 * var_s
+    s_tt = st2 + k2 * var_t
+    s_st = -ratio * st2 + k2 * cov_st
+    return sbar, tbar, s_ss, s_tt, s_st
+
+
+def _ln_x_given_L(params, s_obs, t_obs, L, var_s, var_t, cov_st):
+    """ln N2(x_obs; xbar(L), Sigma + k^2 C_i) for each object (rows) and L value (columns)."""
+    sbar, tbar, s_ss, s_tt, s_st = _x_mean_and_cov(params, L, var_s, var_t, cov_st)
+    det = s_ss * s_tt - s_st * s_st
+    if np.any(~(det > 0.0)):
+        raise ValueError("Non-positive-definite latent-lf regressor covariance.")
+    rs = s_obs[:, None] - sbar
+    rt = t_obs[:, None] - tbar
+    quad = (s_tt[:, None] * rs * rs - 2.0 * s_st[:, None] * rs * rt + s_ss[:, None] * rt * rt) / det[:, None]
+    return -0.5 * quad - 0.5 * np.log(det)[:, None] - _LOG_2PI
+
+
+def eiv_luminosity_from_variability(
+    params,
+    *,
+    s_obs,
+    t_obs,
+    var_s,
+    var_t,
+    cov_st,
+    z,
+    pop_z,
+    pop_L_mean,
+    pop_L_sd,
+    self_index=None,
+    z_kernel=EIV_PREDICTOR_Z_KERNEL,
+    l_step=EIV_PREDICTOR_L_STEP,
+    chunk=2048,
+):
+    """Posterior prediction of the luminosity from the variability: p(L | x_obs, z, in sample).
+
+    This is the predictor of L given x = (s, t) for the L2500 figure.  The
+    latent-lf model specifies x given L, so the direct inversion
+    M_pred = M0 + alpha s_obs + beta t_obs is unbiased at fixed true L (it is
+    used only for residuals binned in redshift) but, as a predictor of L from
+    x, it is diluted (the luminosities against M_pred lie on a line much
+    shallower than 1:1).  The model-consistent predictor is
+
+        p(L | x_i, z_i, in sample) propto N2(x_i; xbar(L), Sigma + k^2 C_i) p(L | z_i, in sample),
+
+    with xbar, Sigma, C_i and k exactly as in :func:`eiv_lf_conditional`.  The
+    selection acts on (m_att, z) only and x is independent of m_att given L,
+    so the luminosity prior is that of the selected sample at z_i.  It is
+    estimated from the sample itself, with no selection function: the mixture
+    of the per-object p(L | m_j, z_j) (Gaussian with mean ``pop_L_mean`` =
+    E[L | m_j, z_j] and sd ``pop_L_sd`` = sd(L | m_j, z_j), as computed by the
+    likelihood) of the other members, weighted by a Gaussian kernel of width
+    ``z_kernel`` in redshift.  Object i's own magnitude is never used:
+    ``self_index[i]`` (index of object i in the population, or -1) removes its
+    own component (leave one out; population redshifts are binned at
+    ``z_kernel / 4``, and the removed term uses the same binned kernel).
+
+    Inputs: (s_obs, t_obs) minus the pivots, the unscaled light-curve
+    covariance (var_s, var_t, cov_st), the redshift z of the objects to
+    predict, and the population (pop_z, pop_L_mean, pop_L_sd).  Returns a dict
+    with ``mean`` and ``sd`` of the predictive distribution (absolute
+    magnitude) for each object.
+    """
+    s_obs, t_obs, var_s, var_t, cov_st, z = (
+        np.asarray(a, dtype=float) for a in (s_obs, t_obs, var_s, var_t, cov_st, z)
+    )
+    pop_z, pop_m, pop_sd = (np.asarray(a, dtype=float) for a in (pop_z, pop_L_mean, pop_L_sd))
+    n = z.size
+    self_index = np.full(n, -1, dtype=np.int64) if self_index is None else np.asarray(self_index, dtype=np.int64)
+    pop_sd = np.maximum(pop_sd, l_step)
+    lo = float(np.min(pop_m - 5.0 * pop_sd)) - 0.5
+    hi = float(np.max(pop_m + 5.0 * pop_sd)) + 0.5
+    grid = np.arange(lo, hi + 0.5 * l_step, l_step)
+
+    def comp(mean, sd):
+        return np.exp(-0.5 * ((grid[None, :] - mean[:, None]) / sd[:, None]) ** 2) / sd[:, None]
+
+    dzb = z_kernel / 4.0
+    zb0 = float(min(pop_z.min(), z.min())) - 4.0 * z_kernel
+    nb = int(np.ceil((float(max(pop_z.max(), z.max())) + 4.0 * z_kernel - zb0) / dzb)) + 1
+    zc = zb0 + dzb * (np.arange(nb) + 0.5)
+    pop_bin = np.clip(np.floor((pop_z - zb0) / dzb).astype(np.int64), 0, nb - 1)
+    S = np.zeros((nb, grid.size))
+    for a in range(0, pop_z.size, chunk):
+        sl = slice(a, a + chunk)
+        np.add.at(S, pop_bin[sl], comp(pop_m[sl], pop_sd[sl]))
+
+    mean = np.empty(n)
+    sd = np.empty(n)
+    for a in range(0, n, chunk):
+        sl = slice(a, a + chunk)
+        K = np.exp(-0.5 * ((z[sl, None] - zc[None, :]) / z_kernel) ** 2)
+        prior = K @ S
+        own = self_index[sl]
+        has = own >= 0
+        if np.any(has):
+            j = own[has]
+            prior[has] -= K[np.flatnonzero(has), pop_bin[j]][:, None] * comp(pop_m[j], pop_sd[j])
+        prior = np.clip(prior, 0.0, None)
+        p_chunk = dict(params)
+        if np.ndim(params[EIV_TAU0_PARAM]) > 0:
+            p_chunk[EIV_TAU0_PARAM] = np.asarray(params[EIV_TAU0_PARAM], dtype=float)[sl]
+        lnx = _ln_x_given_L(p_chunk, s_obs[sl], t_obs[sl], np.broadcast_to(grid, (prior.shape[0], grid.size)),
+                            var_s[sl], var_t[sl], cov_st[sl])
+        w = prior * np.exp(lnx - lnx.max(axis=1, keepdims=True))
+        tot = w.sum(axis=1)
+        if np.any(~(tot > 0.0)):
+            raise ValueError("Empty luminosity prior for some objects (no population members near their redshift).")
+        w /= tot[:, None]
+        m1 = w @ grid
+        mean[sl] = m1
+        sd[sl] = np.sqrt(np.clip(w @ grid**2 - m1**2, 0.0, None))
+    return dict(mean=mean, sd=sd)
