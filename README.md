@@ -292,6 +292,43 @@ The launcher reads `results/data/light_curve_data.h5` and
 HDF5 schema accepted by the Hubble loader; a legacy spectral CSV is not needed.
 It uses redshift ranges 0.44–3.16 (fiducial) and 0.7–3.16 (restricted).
 
+### Optional GPU nested sampling (AGN-only latent-lf fits)
+
+Off by default: without the variable below, the Hubble fit runs dynesty
+exactly as before. Setting `QVC_HUBBLE_SAMPLER=nss` replaces dynesty with
+BlackJAX nested slice sampling on a JAX version of the latent-lf likelihood
+(`src/qvc/hubble/hubble_nss.py`, `src/qvc/hubble/hubble_eiv_jax.py`). It runs
+on a GPU when JAX has one (`QVC_NSS_DEVICE=auto|cpu|gpu`). Only AGN-only fits
+(`--only_agn`) with `--eiv-mode latent-lf` and the flat LambdaCDM, wCDM or
+w0waCDM models are supported; any other configuration stops with an error.
+The prior is the dynesty prior box. The evidence and its error go into the
+same `logZ`/`logZerr` fields as dynesty's, and the checkpoint and plots are
+produced as usual. The checkpoint additionally holds the sampler settings and
+the weighted nested-sampling points.
+
+`QVC_HUBBLE_PRECISION=float64` (default) evaluates everything in float64.
+`QVC_HUBBLE_PRECISION=mixed` keeps per-object vectors and the final sum in
+float64 and evaluates the large objects x quadrature-nodes arrays in float32,
+which is faster on GPUs. The total ln L then differs from float64 by float32
+rounding: about 3e-5 for 1,500 and 4e-5 for 3,000 synthetic objects in the
+tests, growing with the number of objects. The numpy likelihood is
+re-evaluated at every posterior point and must agree with the JAX value within
+`QVC_NSS_LOGL_CHECK_TOL` (0.05). Sampler settings (`QVC_NSS_NLIVE`,
+`QVC_NSS_NDELETE`, `QVC_NSS_INNER_STEPS`, `QVC_NSS_DLOGZ`, `QVC_NSS_SEED`, ...)
+are listed in the module docstring of `hubble_nss.py`.
+
+BlackJAX is not a dependency of this package. Nested slice sampling
+(`blackjax.nss`) first appeared in BlackJAX 1.6, and every BlackJAX release
+since 1.4 declares `jax>=0.9`, while this project pins `jax==0.6.2`.
+BlackJAX is therefore installed by hand, outside its declared requirements:
+
+- CPU, in the pinned environment: `pip install --no-deps "blackjax==1.7.1"`
+  (needs `optax`, already present through the other dependencies). The tests
+  of this sampler pass with this combination.
+- GPU: the same, in an environment with a CUDA build of JAX, for example
+  `pip install "jax[cuda12]==0.6.2"`. This combination is not covered by the
+  tests in this repository.
+
 
 ## System Notes
 

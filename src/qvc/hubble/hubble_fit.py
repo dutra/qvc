@@ -4523,7 +4523,9 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                 if blobs_mode == BLOBS_MODE_RECOMPUTE
                 else _CompactBlobLoglike(loglike_func, integrals_constant=integrals_constant)
             )
-            sampler = DynamicNestedSampler(
+            # QVC_HUBBLE_SAMPLER=nss selects the nested slice sampler (qvc.hubble.hubble_nss); unset: dynesty, unchanged
+            from qvc.hubble.hubble_nss import sampler_class_from_env
+            sampler = sampler_class_from_env(DynamicNestedSampler)(
                 sampler_loglike_func,
                 prior_transform_dynesty,
                 ndim,
@@ -4814,6 +4816,7 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                     "eiv_mode=none runs"
                 ),
             )
+        checkpoint_payload.update(getattr(sampler, "checkpoint_extra", {}))  # nss: sampler summary; dynesty: none
         save_chains(checkpoint_file, **checkpoint_payload)
 
         # Bin dmi in redshift
