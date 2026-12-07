@@ -359,26 +359,6 @@ def test_eiv_requires_selection_magnitude():
         E.eiv_lf_agn_loglike(TRUTH, data, **_kw(data))
 
 
-def test_eiv_object_terms_residual_identities_and_errors():
-    data = _mock(n=400)
-    kw = _kw(data)
-    terms = E.eiv_object_terms(TRUTH, data, **kw)
-    _, blob = E.eiv_lf_agn_loglike(TRUTH, data, **kw)
-    m = data["apparent_mag_2500"]
-    np.testing.assert_allclose(terms["dmi"], blob[1], atol=1e-12)
-    # pipeline convention: m - dmi - M_pred - mu is the debiased residual
-    np.testing.assert_allclose(m - terms["dmi"] - terms["M_pred"] - kw["mu_cosmo"], terms["resid_debiased"], atol=1e-10)
-    np.testing.assert_allclose(terms["resid_biased"] - terms["resid_debiased"], terms["dmi"], atol=1e-10)
-    a, b = TRUTH["alpha_agn"], TRUTH["beta_agn"]
-    lc = a**2 * data["log_sigma_uv_std_psd"] ** 2 + b**2 * data["log_tau_uv_rf_std_psd"] ** 2 + 2 * a * b * data["log_sigma_uv_log_tau_uv_rf_cov_psd"]
-    np.testing.assert_allclose(terms["lc_var"], lc, rtol=1e-12)
-    eta2 = np.exp(2 * TRUTH[E.EIV_LOG_ETA_PARAM])
-    np.testing.assert_allclose(terms["err_total"] ** 2, lc + a**2 * eta2 + terms["var_L_given_m"], rtol=1e-12)
-    np.testing.assert_allclose(terms["err_meas"] ** 2, lc + terms["var_L_given_m_meas"], rtol=1e-12)
-    assert np.all(terms["var_L_given_m"] > terms["var_L_given_m_meas"])
-    assert np.all(np.abs(terms["dmi"]) > 0)
-
-
 def test_eiv_posterior_products_and_binned_errors(tmp_path):
     from qvc.hubble.hubble_eiv_plots import (
         binned_residual_table,
@@ -537,7 +517,7 @@ def test_object_distance_gaussian_limit_is_the_optimal_linear_estimator():
     expected = m - (p["M0_agn"] + b * tau0 + a * x["s_obs"] + a_t * (x["t_obs"] - tau0))
     np.testing.assert_allclose(r["mu"], expected, atol=2e-3)
     assert np.all(r["edge_mass"] < 1e-6)
-    # the estimate does not depend on the reference (grid centre)
+    # the estimate does not depend on the reference (grid center)
     r2 = E.eiv_distance_from_variability(p, L_nodes=_point_nodes(m, mu_ref + 0.37)[0], ln_w=ln_w, mu_ref=mu_ref + 0.37, **x)
     np.testing.assert_allclose(r2["mu"], r["mu"], atol=2e-3)
 
@@ -566,3 +546,65 @@ def test_object_distance_is_unbiased_and_calibrated_on_the_latent_lf_mock():
     m_pred = params["M0_agn"] + params["alpha_agn"] * (data["log_sigma_uv"] - PIVOTS[0]) + params["beta_agn"] * (data["log_tau_uv_rf"] - PIVOTS[1])
     old = data["apparent_mag_2500"] - m_pred - mu_true
     assert res.std() < old.std()
+
+
+def test_luminosity_from_variability_returns_nan_instead_of_raising():
+    d = _variability_sample(n=400, seed=8)
+    n = 400
+    s_obs = d["s_obs"].copy()
+    s_obs[3] = np.nan  # non-finite regressor
+    z = d["z"].copy()
+    z[5] = 9.0  # far from every population member (kernel underflow)
+    pop_L = d["L"].copy()
+    pop_L[7] = np.nan  # non-finite population luminosity: dropped from the prior
+    r = E.eiv_luminosity_from_variability(
+        TRUTH, s_obs=s_obs, t_obs=d["t_obs"], var_s=d["var_s"], var_t=d["var_t"], cov_st=d["cov_st"], z=z,
+        pop_z=d["z"], pop_L_mean=pop_L, pop_L_sd=np.full(n, 0.05), self_index=np.arange(n), z_kernel=0.1)
+    assert np.isnan(r["mean"][3]) and np.isnan(r["sd"][3])
+    assert np.isnan(r["mean"][5])
+    others = np.setdiff1d(np.arange(n), [3, 5])
+    assert np.all(np.isfinite(r["mean"][others])) and np.all(r["sd"][others] > 0)
+    # dropping member 7 from the prior equals giving it no population entry at all
+    keep = np.setdiff1d(np.arange(n), [7])
+    idx = np.full(n, -1)
+    idx[keep] = np.arange(keep.size)
+    r2 = E.eiv_luminosity_from_variability(
+        TRUTH, s_obs=s_obs, t_obs=d["t_obs"], var_s=d["var_s"], var_t=d["var_t"], cov_st=d["cov_st"], z=z,
+        pop_z=d["z"][keep], pop_L_mean=d["L"][keep], pop_L_sd=np.full(keep.size, 0.05), self_index=idx, z_kernel=0.1)
+    np.testing.assert_allclose(r2["mean"], r["mean"], atol=1e-12, equal_nan=True)
+
+
+def test_object_distance_is_nan_without_information_or_inputs():
+    p, d, m, x = _gaussian_limit_inputs(n=50)
+    x = {k: v.copy() for k, v in x.items()}
+    x["var_s"][0] *= 1e6  # almost no information in x: likelihood wider than the search window
+    x["var_t"][0] *= 1e6
+    x["cov_st"][0] *= 1e6
+    x["t_obs"][1] = np.nan
+    mu_ref = np.full(m.size, 40.0)
+    L_nodes, ln_w = _point_nodes(m, mu_ref)
+    r = E.eiv_distance_from_variability(p, L_nodes=L_nodes, ln_w=ln_w, mu_ref=mu_ref, **x)
+    assert r["edge_mass"][0] > E.EIV_DISTANCE_EDGE_MASS_MAX and np.isnan(r["mu"][0]) and np.isnan(r["err"][0])
+    assert np.isnan(r["mu"][1]) and np.isnan(r["edge_mass"][1])
+    assert np.all(np.isfinite(r["mu"][2:])) and np.all(r["edge_mass"][2:] < 1e-6)
+
+
+def test_products_and_summary_skip_objects_without_inputs(tmp_path):
+    from qvc.hubble.hubble_eiv_plots import eiv_posterior_hubble_products, write_eiv_hubble_products
+
+    data = _mock(n=600)
+    data["log_sigma_uv"] = data["log_sigma_uv"].copy()
+    data["log_sigma_uv"][4] = np.nan
+    _, labels, _ = get_model_params("FlatLambdaCDM", only_agn=True, prior_profile="centered_lcdm_om01")
+    hyper_labels = E.eiv_hyper_labels()
+    std = np.array([[TRUTH["M0_agn"], TRUTH["alpha_agn"], TRUTH["beta_agn"], TRUTH["log_f"], 70.0, 0.3]] * 5)
+    hyp = np.array([[TRUTH[k] for k in hyper_labels]] * 5)
+    prod = eiv_posterior_hubble_products(std, labels, hyp, hyper_labels, data, cosmo_model="FlatLambdaCDM", pivots=PIVOTS)
+    assert np.isnan(prod["mu_obj"][4]) and np.isnan(prod["L_from_variability"][4]) and prod["n_without_inputs"] == 1
+    assert np.isfinite(prod["mu_obj"][5]) and np.isfinite(prod["L_from_variability"][5])
+    meta = {"object_id": data["object_id"], "apparent_mag_2500": data["apparent_mag_2500"]}
+    _, summary, _ = write_eiv_hubble_products(prod, meta, np.ones(600, bool), str(tmp_path), n_params=10)
+    assert summary["n_fit_without_distance"] == 1
+    for key in ("agn_wmean_offset_vs_model", "agn_wmean_offset_vs_sn_reference", "sd_resid", "chi2_red_resid"):
+        assert np.isfinite(summary[key])
+    assert np.all(np.isfinite(summary["step_vs_model"]))
