@@ -297,25 +297,62 @@ It uses redshift ranges 0.44–3.16 (fiducial) and 0.7–3.16 (restricted).
 Off by default: without the variable below, the Hubble fit runs dynesty
 exactly as before. Setting `QVC_HUBBLE_SAMPLER=nss` replaces dynesty with
 BlackJAX nested slice sampling on a JAX version of the latent-lf likelihood
-(`src/qvc/hubble/hubble_nss.py`, `src/qvc/hubble/hubble_eiv_jax.py`). It runs
-on a GPU when JAX has one (`QVC_NSS_DEVICE=auto|cpu|gpu`). Only AGN-only fits
-(`--only_agn`) with `--eiv-mode latent-lf` and the flat LambdaCDM, wCDM or
-w0waCDM models are supported; any other configuration stops with an error.
-The prior is the dynesty prior box. The evidence and its error go into the
-same `logZ`/`logZerr` fields as dynesty's, and the checkpoint and plots are
-produced as usual. The checkpoint additionally holds the sampler settings and
-the weighted nested-sampling points.
+(`src/qvc/hubble/hubble_nss.py`, `src/qvc/hubble/hubble_eiv_jax.py`). It
+selects a GPU when JAX has one (`QVC_NSS_DEVICE=auto|cpu|gpu`), but the GPU
+path has never been run; only CPU runs have been tested.
 
-`QVC_HUBBLE_PRECISION=float64` (default) evaluates everything in float64.
-`QVC_HUBBLE_PRECISION=mixed` keeps per-object vectors and the final sum in
-float64 and evaluates the large objects x quadrature-nodes arrays in float32,
-which is faster on GPUs. The total ln L then differs from float64 by float32
-rounding: about 3e-5 for 1,500 and 4e-5 for 3,000 synthetic objects in the
-tests, growing with the number of objects. The numpy likelihood is
-re-evaluated at every posterior point and must agree with the JAX value within
-`QVC_NSS_LOGL_CHECK_TOL` (0.05). Sampler settings (`QVC_NSS_NLIVE`,
-`QVC_NSS_NDELETE`, `QVC_NSS_INNER_STEPS`, `QVC_NSS_DLOGZ`, `QVC_NSS_SEED`, ...)
-are listed in the module docstring of `hubble_nss.py`.
+Scope and behavior:
+
+- Only AGN-only fits (`--only_agn`) with `--eiv-mode latent-lf` and the flat
+  LambdaCDM, wCDM or w0waCDM models are supported. Any other configuration
+  stops with an error.
+- The default warm-start second sigma-clipping pass is not supported, and the
+  fit stops before pass 1. Use `--sigma_clip_second_pass_mode fresh` (two full
+  runs) or `--disable_sigma_clip_pass`.
+- The prior is the dynesty prior box.
+- The run stops on a dlogz-style criterion (`QVC_NSS_DLOGZ`, 0.01). BlackJAX
+  estimates the remaining evidence from the mean live-point likelihood, so the
+  criterion is less conservative than dynesty's, which uses the maximum.
+- A run cut short by `QVC_NSS_MAX_STEPS` is an error unless
+  `QVC_NSS_ALLOW_MAX_STEPS=1`. With that setting the result is kept and
+  `logZ_is_approximate` is set in the checkpoint.
+- The evidence and its error go into the same `logZ`/`logZerr` fields as
+  dynesty's, and the checkpoint and plots are produced as usual.
+- The posterior handed to the rest of the fit holds one row per distinct
+  resampled point, weighted by its multiplicity. The final equal-weight
+  samples therefore have as many rows as there are distinct points (at most
+  `QVC_NSS_POSTERIOR_DRAWS`, 4000).
+- The checkpoint additionally holds the sampler settings and the weighted
+  nested-sampling points.
+- The per-object values are recomputed with the numpy likelihood at every
+  posterior point, in the dynesty worker pool. That run must agree with the
+  JAX ln L within `QVC_NSS_LOGL_CHECK_TOL` (0.05). The pooled evaluation is
+  untested: the tests run it serially.
+
+Precision:
+
+- `QVC_HUBBLE_PRECISION=float64` (default) evaluates everything in float64.
+- `QVC_HUBBLE_PRECISION=mixed` keeps every per-object quantity and the final
+  sum in float64, and evaluates the large objects x quadrature-nodes arrays in
+  float32, which is faster on GPUs. The total ln L then differs from float64
+  by float32 rounding, which grows with the number of objects. On synthetic
+  samples near the true parameters the standard deviation was about 2e-5 for
+  1,500 objects and 3e-4 (largest 8e-4) for 21,000.
+
+Resources:
+
+- On a CPU, XLA uses all host threads. On a shared machine, limit the
+  process's CPU affinity (for example `taskset -c 0-7` on Linux). Setting
+  `XLA_FLAGS` from outside has no effect, because `hubble_fit` overwrites it
+  on import.
+- Memory grows with `QVC_NSS_NDELETE`, because the likelihood is evaluated for
+  that many points at once. For 2 x 10^4 objects and 250 points per step, the
+  peak resident memory on a CPU was about 5 GB in float64 and 3 GB in mixed
+  precision. Lower `QVC_NSS_NDELETE` on GPUs with little memory.
+
+Sampler settings (`QVC_NSS_NLIVE`, `QVC_NSS_NDELETE`, `QVC_NSS_INNER_STEPS`,
+`QVC_NSS_DLOGZ`, `QVC_NSS_SEED`, ...) are listed in the module docstring of
+`hubble_nss.py`.
 
 BlackJAX is not a dependency of this package. Nested slice sampling
 (`blackjax.nss`) first appeared in BlackJAX 1.6, and every BlackJAX release
@@ -326,8 +363,7 @@ BlackJAX is therefore installed by hand, outside its declared requirements:
   (needs `optax`, already present through the other dependencies). The tests
   of this sampler pass with this combination.
 - GPU: the same, in an environment with a CUDA build of JAX, for example
-  `pip install "jax[cuda12]==0.6.2"`. This combination is not covered by the
-  tests in this repository.
+  `pip install "jax[cuda12]==0.6.2"`. This has never been run.
 
 
 ## System Notes

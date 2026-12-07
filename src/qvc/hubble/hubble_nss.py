@@ -37,8 +37,12 @@ Settings (environment variables, all optional):
   QVC_NSS_NLIVE          live points (500)
   QVC_NSS_NDELETE        points deleted and replaced per step (default: half the live points)
   QVC_NSS_INNER_STEPS    slice steps per new point (default: max(5, 2 x number of sampled parameters))
-  QVC_NSS_DLOGZ          stop when ln(Z_dead + Z_live) - ln Z_dead < DLOGZ (0.01, as dynesty's dlogz_init)
-  QVC_NSS_MAX_STEPS      stop after this many steps even if not converged (0: no limit); flagged in the summary
+  QVC_NSS_DLOGZ          stop when ln(Z_dead + Z_live) - ln Z_dead < DLOGZ (0.01); Z_live is BlackJAX's mean
+                         live-point likelihood times the remaining volume, so this dlogz-style criterion is less
+                         conservative than dynesty's (which uses the maximum live likelihood)
+  QVC_NSS_MAX_STEPS      stop after this many steps (0: no limit); a run stopped this way, before the dlogz
+                         criterion, is an error unless QVC_NSS_ALLOW_MAX_STEPS=1, which keeps the result, prints
+                         a warning and sets logZ_is_approximate in the checkpoint
   QVC_NSS_SEED           random seed (default: drawn from the fit's seeded random state)
   QVC_NSS_VOLUME_SAMPLES simulated prior-volume sequences for ln Z and its error (200)
   QVC_NSS_POSTERIOR_DRAWS multinomial posterior draws (4000)
@@ -134,6 +138,7 @@ def nss_settings_from_env(environ=None):
         inner_steps=_env_int(environ, "QVC_NSS_INNER_STEPS", None),
         dlogz=_env_float(environ, "QVC_NSS_DLOGZ", 0.01),
         max_steps=_env_int(environ, "QVC_NSS_MAX_STEPS", 0),
+        allow_max_steps=bool(_env_int(environ, "QVC_NSS_ALLOW_MAX_STEPS", 0)),
         seed=_env_int(environ, "QVC_NSS_SEED", None),
         volume_samples=_env_int(environ, "QVC_NSS_VOLUME_SAMPLES", 200),
         posterior_draws=_env_int(environ, "QVC_NSS_POSTERIOR_DRAWS", 4000),
@@ -442,6 +447,22 @@ def _select_device(name):
 # ---------------------------------------------------------------------------
 # dynesty-compatible adapter used by hubble_fit
 # ---------------------------------------------------------------------------
+def check_sigma_clip_second_pass(apply_two_pass, second_pass_mode, environ=None):
+    """Refuse the warm-start second sigma-clipping pass with QVC_HUBBLE_SAMPLER=nss (called before pass 1).
+
+    The warm second pass seeds dynesty's live points with the pass-1 posterior, which nested slice sampling does
+    not support; the fresh second pass is an ordinary run and works.  Dynesty (variable unset): no effect.
+    """
+    if sampler_name_from_env(environ) != "nss" or not apply_two_pass:
+        return
+    if str(second_pass_mode).strip().lower() == "warm":
+        raise NotImplementedError(
+            f"{SAMPLER_ENV}=nss does not support the warm-start second sigma-clipping pass (the default). "
+            "Use --sigma_clip_second_pass_mode fresh (two full nested-sampling runs) or --disable_sigma_clip_pass "
+            "(one pass)."
+        )
+
+
 def check_supported(logl_kwargs, ndim, labels):
     """Raise for every configuration the nested slice sampler does not reproduce."""
     from qvc.hubble.hubble_eiv_lf import EIV_MODE_LATENT_LF, resolve_eiv_mode
@@ -530,9 +551,16 @@ class NssDynestyAdapter:
         _log(f"{run['status']} after {run['n_steps']} steps ({run['n_dead']} dead points, ~"
              f"{run['n_likelihood_evaluations']} likelihood evaluations) in {run['wall_seconds']:.1f} s; "
              f"ln Z = {run['lnZ']:.3f} +- {run['lnZ_err']:.3f}")
-        if run["status"] != "converged":
-            _log(f"WARNING: stopped at QVC_NSS_MAX_STEPS={s['max_steps']} before the dlogz criterion; ln Z is "
-                 "incomplete.")
+        converged = run["status"] == "converged"
+        if not converged and not s["allow_max_steps"]:
+            raise RuntimeError(
+                f"{SAMPLER_ENV}=nss stopped at QVC_NSS_MAX_STEPS={s['max_steps']} before the dlogz criterion: the "
+                "evidence and posterior are incomplete. Raise or unset QVC_NSS_MAX_STEPS, or set "
+                "QVC_NSS_ALLOW_MAX_STEPS=1 to keep an approximate result."
+            )
+        if not converged:
+            _log(f"WARNING: stopped at QVC_NSS_MAX_STEPS={s['max_steps']} before the dlogz criterion "
+                 "(QVC_NSS_ALLOW_MAX_STEPS=1): ln Z and the posterior are APPROXIMATE; logZ_is_approximate is set.")
         # every point in the original parameters (H0 drawn from its conditional under the reparametrization)
         theta_all = space.original_from_unit(run["positions"], rng)
         uniq, counts, ess = posterior_resample(run["mean_log_weight"], s["posterior_draws"], rng)
@@ -583,6 +611,7 @@ class NssDynestyAdapter:
         )
         self.checkpoint_extra = dict(
             sampler="nss",
+            nss_converged=bool(converged),
             nss_summary_json=json.dumps(self.summary, default=_json_default),
             nss_labels=np.asarray(self.labels, dtype=str),
             nss_points=theta_all,
@@ -590,6 +619,8 @@ class NssDynestyAdapter:
             nss_points_mean_log_weight=run["mean_log_weight"],
             nss_lnz_samples=run["lnz_samples"],
         )
+        if not converged:
+            self.checkpoint_extra["logZ_is_approximate"] = True  # overrides hubble_fit's flag in the checkpoint
         return self.results
 
     def _numpy_points(self, theta):
