@@ -402,6 +402,8 @@ def test_eiv_posterior_products_and_binned_errors(tmp_path):
     meta = {"object_id": data["object_id"], "apparent_mag_2500": data["apparent_mag_2500"]}
     csv, summary, tables = write_eiv_hubble_products(prod, meta, np.ones(1500, bool), str(tmp_path), n_params=10)
     assert (tmp_path / "hubble_diagram_eiv_debiased.png").exists() and (tmp_path / "eiv_hubble_binned_residuals.csv").exists()
+    assert (tmp_path / "l2500_eiv.pdf").exists() and np.all(prod["sd_L_from_variability"] > 0)
+    assert "l2500_binned_slope_vs_prediction" in summary
     t = binned_residual_table(prod["z"], prod["resid_debiased"], prod["err_total"], edges=(0.5, 1.0, 1.5, 2.0, 3.0))
     np.testing.assert_allclose(t["median_err_boot"], t["median_err"], rtol=0.35)
     np.testing.assert_allclose(t["wmean_err_boot"], t["wmean_err"] * np.sqrt(t["chi2_red_in_bin"]), rtol=0.35)
@@ -441,3 +443,67 @@ def test_joint_sn_plus_eiv_likelihood_is_the_sum_of_its_parts():
     params2 = dict(params, H0=65.0)
     ll_agn2, _ = E.eiv_lf_agn_loglike(params2, data, **_kw(data, FlatLambdaCDM(H0=65.0, Om0=0.33)))
     assert abs(ll_agn2 - ll_agn) > 1.0
+
+
+def _variability_sample(n=6000, seed=11):
+    """L depending on z, x = (s, t) from the latent-lf model with per-object light-curve errors."""
+    rng = np.random.default_rng(seed)
+    p = TRUTH
+    z = rng.uniform(0.5, 3.0, n)
+    L = -24.0 - 1.2 * (z - 1.5) + rng.normal(0.0, 0.9, n)
+    t = p[E.EIV_TAU0_PARAM] + p[E.EIV_TAU_LUM_PARAM] * (L - E.EIV_TAU_LUM_PIVOT) + rng.normal(0, np.exp(p[E.EIV_LOG_TAU_STD_PARAM]), n)
+    s = (L - p["M0_agn"] - p["beta_agn"] * t) / p["alpha_agn"] + rng.normal(0, np.exp(p[E.EIV_LOG_ETA_PARAM]), n)
+    es = rng.uniform(0.03, 0.2, n)
+    et = rng.uniform(0.05, 0.4, n)
+    cv = 0.6 * es * et
+    g1, g2 = rng.normal(size=(2, n))
+    s_obs = s + es * g1
+    t_obs = t + cv / es * g1 + np.sqrt(et**2 - (cv / es) ** 2) * g2
+    return dict(z=z, L=L, s_obs=s_obs, t_obs=t_obs, var_s=es**2, var_t=et**2, cov_st=cv)
+
+
+def test_luminosity_from_variability_is_calibrated_and_the_inversion_is_diluted():
+    from qvc.hubble.hubble_eiv_plots import binned_luminosity_line
+
+    d = _variability_sample()
+    n = d["z"].size
+    pred = E.eiv_luminosity_from_variability(
+        TRUTH, s_obs=d["s_obs"], t_obs=d["t_obs"], var_s=d["var_s"], var_t=d["var_t"], cov_st=d["cov_st"], z=d["z"],
+        pop_z=d["z"], pop_L_mean=d["L"], pop_L_sd=np.full(n, 0.02), self_index=np.arange(n), z_kernel=0.1)
+    _, fit = binned_luminosity_line(pred["mean"], d["L"])
+    assert abs(fit["slope"] - 1.0) < max(0.05, 3 * fit["slope_err"])
+    assert abs(fit["offset"]) < 0.05
+    pull = (d["L"] - pred["mean"]) / pred["sd"]
+    assert abs(pull.mean()) < 0.05 and abs(pull.std() - 1.0) < 0.05
+    m_pred = TRUTH["M0_agn"] + TRUTH["alpha_agn"] * d["s_obs"] + TRUTH["beta_agn"] * d["t_obs"]
+    _, fit_old = binned_luminosity_line(m_pred, d["L"])
+    assert fit_old["slope"] < 0.8
+
+
+def test_luminosity_from_variability_leaves_own_object_out_and_accepts_per_object_tau0():
+    d = _variability_sample(n=300, seed=4)
+    kw = dict(s_obs=d["s_obs"], t_obs=d["t_obs"], var_s=d["var_s"], var_t=d["var_t"], cov_st=d["cov_st"], z=d["z"],
+              pop_z=d["z"], pop_L_sd=np.full(300, 0.05), z_kernel=0.2, chunk=64)
+    a = E.eiv_luminosity_from_variability(TRUTH, pop_L_mean=d["L"], self_index=np.arange(300), **kw)
+    shifted = d["L"].copy()
+    shifted[7] += 3.0  # the object's own luminosity must not matter
+    b = E.eiv_luminosity_from_variability(TRUTH, pop_L_mean=shifted, self_index=np.arange(300), **kw)
+    assert a["mean"][7] == pytest.approx(b["mean"][7], abs=1e-9)
+    c = E.eiv_luminosity_from_variability(TRUTH, pop_L_mean=shifted, **kw)
+    assert abs(c["mean"][7] - a["mean"][7]) > 1e-4
+    per_object = dict(TRUTH)
+    per_object[E.EIV_TAU0_PARAM] = np.full(300, TRUTH[E.EIV_TAU0_PARAM])
+    e = E.eiv_luminosity_from_variability(per_object, pop_L_mean=d["L"], self_index=np.arange(300), **kw)
+    np.testing.assert_allclose(e["mean"], a["mean"], atol=1e-12)
+
+
+def test_l2500_figure_runs_on_a_small_table(tmp_path):
+    from qvc.hubble.hubble_eiv_plots import EIV_L2500_FILENAME, write_eiv_l2500_figure
+
+    rng = np.random.default_rng(2)
+    L = rng.normal(-25.0, 1.0, 200)
+    prod = {"L_from_variability": -25.0 + 0.5 * (L + 25.0) + rng.normal(0, 0.5, 200), "L_hat_median": L,
+            "sd_L_from_variability": np.full(200, 0.7), "sd_L_given_m_meas": np.full(200, 0.05)}
+    fit = write_eiv_l2500_figure(prod, np.ones(200, bool), str(tmp_path), title="test")
+    assert (tmp_path / EIV_L2500_FILENAME).exists() and (tmp_path / "l2500_eiv_binned.csv").exists()
+    assert np.isfinite(fit["slope"])
