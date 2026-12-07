@@ -653,3 +653,128 @@ def eiv_luminosity_from_variability(
         mean[sl] = m1
         sd[sl] = np.sqrt(np.clip(w @ grid**2 - m1**2, 0.0, None))
     return dict(mean=mean, sd=sd)
+
+
+# ---------------------------------------------------------------------------
+# Distance modulus of each object (Hubble-diagram points)
+# ---------------------------------------------------------------------------
+EIV_DISTANCE_COARSE = (-20.0, 20.0, 0.1)  # mag: first pass, mu - mu_ref grid (min, max, step)
+EIV_DISTANCE_N_SD = 8.0  # second pass spans the first-pass mean +- this many first-pass sd
+EIV_DISTANCE_N_GRID = 801  # second-pass grid points per object
+
+
+def _distance_posterior(params, L_nodes, ln_w, delta, s_obs, t_obs, var_s, var_t, cov_st, chunk):
+    """Normalized flat-prior posterior of mu - mu_ref on the per-object grid ``delta`` (n, G)."""
+    n, k = L_nodes.shape
+    g = delta.shape[1]
+    w_all = np.empty((n, g))
+    tau0 = params[EIV_TAU0_PARAM]
+    for a in range(0, n, chunk):
+        sl = slice(a, a + chunk)
+        m = L_nodes[sl].shape[0]
+        p_chunk = dict(params)
+        if np.ndim(tau0) > 0:
+            p_chunk[EIV_TAU0_PARAM] = np.asarray(tau0, dtype=float)[sl]
+        L = (L_nodes[sl, None, :] - delta[sl, :, None]).reshape(m, g * k)
+        lnl = _ln_x_given_L(p_chunk, s_obs[sl], t_obs[sl], L, var_s[sl], var_t[sl], cov_st[sl]).reshape(m, g, k)
+        lnl = lnl + ln_w[sl, None, :]
+        like = np.exp(lnl - lnl.max(axis=(1, 2), keepdims=True)).sum(axis=2)
+        w_all[sl] = like / like.sum(axis=1, keepdims=True)
+    return w_all
+
+
+def eiv_distance_from_variability(
+    params,
+    *,
+    L_nodes,
+    ln_w,
+    mu_ref,
+    s_obs,
+    t_obs,
+    var_s,
+    var_t,
+    cov_st,
+    coarse=EIV_DISTANCE_COARSE,
+    n_sd=EIV_DISTANCE_N_SD,
+    n_grid=EIV_DISTANCE_N_GRID,
+    chunk=256,
+):
+    """Model estimate of each object's distance modulus from its own likelihood.
+
+    For object i the latent-lf likelihood as a function of its distance
+    modulus mu is
+
+        L_i(mu) = p(x_i | m_i, z_i; mu) = int du p(u | m_i, z_i) N2(x_i; xbar(u - mu - Delta_att,i), Sigma + k^2 C_i),
+
+    where u is the true attenuated apparent magnitude and
+    p(u | m, z) propto psi(u | z) N(u; m_att, v_i) does not depend on mu (the
+    parent LF is fixed in apparent magnitude).  With the quadrature nodes of
+    :func:`eiv_lf_conditional` evaluated at a reference ``mu_ref``,
+    L_k(mu_ref) = ``L_nodes[:, k]`` with normalized log weights ``ln_w``, the
+    luminosity at any mu is L_k(mu) = L_k(mu_ref) - (mu - mu_ref).  The
+    estimate is the mean of the normalized L_i(mu) under a flat prior in mu;
+    ``err`` is half the 16-84% range and ``sd`` the standard deviation.  Two
+    passes: a coarse grid ``coarse`` = (min, max, step) in mu - mu_ref locates
+    each object's likelihood (mean c_i, sd s_i); the second pass uses
+    ``n_grid`` points on c_i +- ``n_sd`` s_i.  The fitted cosmology enters only
+    through mu_ref (grid placement and the negligible lensing and
+    redshift-error terms in v_i), not through the estimate.
+
+    In the Gaussian limit (flat psi, v_i -> 0, tau_L = 0) this is
+    mu = m - [M0 + beta tau0 + alpha s + a_t (t - tau0)] with the per-object
+    a_t = (beta s_t^2 - alpha k^2 C_st) / (s_t^2 + k^2 C_tt), which becomes
+    the direct inversion m - M_pred when C_i -> 0.
+
+    ``params[EIV_TAU0_PARAM]`` may be a per-object array.  Returns a dict of
+    arrays: ``mu``, ``err``, ``sd`` and ``edge_mass`` (second-pass mass
+    beyond 0.9 of the half width; ~0 when the grid contains the likelihood).
+    """
+    L_nodes, ln_w = np.asarray(L_nodes, dtype=float), np.asarray(ln_w, dtype=float)
+    mu_ref, s_obs, t_obs, var_s, var_t, cov_st = (
+        np.asarray(a, dtype=float) for a in (mu_ref, s_obs, t_obs, var_s, var_t, cov_st)
+    )
+    n = mu_ref.size
+    args = (s_obs, t_obs, var_s, var_t, cov_st, chunk)
+    lo, hi, step = (float(v) for v in coarse)
+    grid0 = np.arange(lo, hi + 0.5 * step, step)
+    w = _distance_posterior(params, L_nodes, ln_w, np.broadcast_to(grid0, (n, grid0.size)), *args)
+    c = w @ grid0
+    sc = np.maximum(np.sqrt(np.clip(w @ grid0**2 - c**2, 0.0, None)), step)
+    u = np.linspace(-n_sd, n_sd, int(n_grid))
+    delta = c[:, None] + sc[:, None] * u[None, :]
+    w = _distance_posterior(params, L_nodes, ln_w, delta, *args)
+    mean = np.sum(w * delta, axis=1)
+    cdf = np.cumsum(w, axis=1)
+    q16 = np.array([np.interp(0.16, cc, dd) for cc, dd in zip(cdf, delta)])
+    q84 = np.array([np.interp(0.84, cc, dd) for cc, dd in zip(cdf, delta)])
+    return dict(
+        mu=mu_ref + mean,
+        err=0.5 * (q84 - q16),
+        sd=np.sqrt(np.clip(np.sum(w * delta**2, axis=1) - mean**2, 0.0, None)),
+        edge_mass=w[:, np.abs(u) > 0.9 * n_sd].sum(axis=1),
+    )
+
+
+def eiv_object_distance(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, pivots, n_nodes=EIV_DEFAULT_NODES, **grid):
+    """:func:`eiv_distance_from_variability` with the nodes and psi weights of the likelihood (``_eiv_inputs``)."""
+    inputs = _eiv_inputs(
+        params, agn_data, mu_cosmo=mu_cosmo, sigma_lens=sigma_lens, sigma_mu_z=sigma_mu_z, pivots=pivots
+    )
+    g, lnw = _gh_nodes(n_nodes)
+    offs = np.sqrt(inputs["v_mag"])[:, None] * g[None, :]
+    lnprior = lnw[None, :] + _interp_rows(
+        inputs["lnpsi_table"], inputs["u0"], inputs["du"], inputs["m_att"][:, None] + offs, rows=inputs["lnpsi_rows"]
+    )
+    lnprior = lnprior - _logsumexp_rows(lnprior)[:, None]
+    return eiv_distance_from_variability(
+        params,
+        L_nodes=inputs["dm_obs"][:, None] + offs,
+        ln_w=lnprior,
+        mu_ref=np.asarray(mu_cosmo, dtype=float),
+        s_obs=inputs["s_obs"],
+        t_obs=inputs["t_obs"],
+        var_s=inputs["var_s"],
+        var_t=inputs["var_t"],
+        cov_st=inputs["cov_st"],
+        **grid,
+    )

@@ -3,18 +3,19 @@
 Everything here is computed from the latent-lf model itself (the forward
 likelihood's completeness-map debiasing has no meaning in that mode):
 
-* per posterior draw theta and object i (see hubble_eiv_lf.eiv_object_terms):
-  L_hat_i = E[L | m_i, z_i, theta], M_pred_i = M0 + alpha s_obs + beta t_obs,
-  debiased residual r_i = L_hat_i - M_pred_i, biased residual (m_i - mu_i) - M_pred_i,
-  object distance modulus mu_obj_i = mu(z_i; theta) + r_i = m_i + E[d | m, z] - M_pred_i;
-* errors err_meas = sqrt(a k^2 C_i a + Var(L | m, z; sigma_M = 0)) and
-  err_total = sqrt(a k^2 C_i a + alpha^2 eta^2 + Var(L | m, z));
-* posterior summaries over (at most) ``max_draws`` evenly spaced draws;
+* per object, at the posterior-median parameters, the model estimate of its
+  distance modulus: the mean (error bar: half the 16-84% range) of its own
+  likelihood p(x_i | m_i, z_i; mu) as a function of mu under a flat prior
+  (hubble_eiv_lf.eiv_object_distance).  It uses Sigma, the light-curve
+  covariance C_i and the parent LF exactly as the likelihood does and does
+  not use the fitted cosmology.  The direct inversion m - M_pred is not used
+  in the Hubble diagram;
+* residuals mu_obj - mu(z; posterior median) and mu_obj - mu_SN(z), binned in
+  redshift as inverse-variance weighted means (w = 1 / mu_obj_err^2);
 * the luminosity predicted from the variability alone, p(L | x_i, z_i, in sample)
   (hubble_eiv_lf.eiv_luminosity_from_variability, at the posterior-median
-  parameters), which is the x axis of the L2500 figure.  M_pred is the direct
-  inversion of the relation: unbiased at fixed true L, so it is used only in
-  residuals binned in redshift, never as a predictor of L from x.
+  parameters), the x axis of the L2500 figure, with E[L | m, z] (posterior
+  median over at most ``max_draws`` evenly spaced draws) on the y axis.
 """
 
 from __future__ import annotations
@@ -29,8 +30,10 @@ from qvc.hubble.hubble_eiv_lf import (
     EIV_LNPSI_COL,
     build_eiv_lf_table,
     eiv_distance_terms,
+    eiv_lf_conditional,
     eiv_luminosity_from_variability,
-    eiv_object_terms,
+    eiv_object_distance,
+    _eiv_inputs,
 )
 from qvc.hubble.hubble_utils import convert_M2500_to_logL2500
 
@@ -41,26 +44,19 @@ SN_REFERENCE_OM0 = 0.334
 EIV_Z_EDGES = (0.44, 0.7, 0.9, 1.1, 1.3, 1.5, 1.75, 2.0, 2.3, 2.6, 3.16)
 EIV_RESIDUAL_COLUMN_DOCS = {
     "mu_model_median": "posterior median of the model distance modulus mu(z; theta)",
-    "M_pred_median": "posterior median of M_pred = M0 + alpha s_obs + beta t_obs",
-    "L_hat_median": "posterior median of E[L | m, z, theta] (Eddington-corrected absolute magnitude)",
-    "dmi_median": "posterior median of the EIV debias term (m - mu) - E[L | m, z]; residual = m - dmi - M_pred - mu",
-    "sigma_dmi": "half the 16-84% posterior range of dmi",
-    "mu_obj_biased": "posterior median of m - M_pred (object distance modulus without the Eddington term)",
-    "mu_obj_debiased": "posterior median of m + E[d | m, z] - M_pred = mu(z) + resid_debiased",
-    "resid_biased": "posterior median of (m - mu(z; theta)) - M_pred",
-    "resid_debiased": "posterior median of E[L | m, z] - M_pred (zero mean at fixed L under the model)",
-    "err_lc": "sqrt(a k^2 C_i a), a = (alpha, beta), C_i the full (s, t) light-curve covariance",
-    "err_intrinsic_x": "alpha * eta (intrinsic scatter of log sigma at fixed L, in magnitudes)",
+    "mu_obj": "model estimate of the object's distance modulus: mean of its likelihood p(x | m, z; mu) in mu, flat prior, posterior-median nuisance parameters (no cosmology used)",
+    "mu_obj_err": "half the 16-84% range of that likelihood; error bars and inverse-variance weights",
+    "mu_obj_sd": "standard deviation of that likelihood",
+    "resid": "mu_obj - mu_model_median",
+    "resid_vs_sn": "mu_obj - mu_SN(z), mu_SN from the published Pantheon+ flat LCDM (Brout et al. 2022: H0=73.6, Om0=0.334; no offset removed)",
+    "L_hat_median": "posterior median of E[L | m, z, theta] (luminosity from the magnitude; y axis of the L2500 figure)",
     "sd_L_given_m": "sd(L | m, z) with the full magnitude variance (sigma_M, e_m, lensing, redshift error)",
     "sd_L_given_m_meas": "sd(L | m, z) with sigma_M = 0 (e_m, lensing, redshift error only)",
-    "err_meas": "measurement-only error sqrt(err_lc^2 + sd_L_given_m_meas^2)",
-    "err_total": "total predictive error of the residual sqrt(err_lc^2 + err_intrinsic_x^2 + sd_L_given_m^2); used for error bars and binned errors",
-    "resid_vs_sn_debiased": "mu_obj_debiased - mu_SN(z), mu_SN from the published Pantheon+ flat LCDM (Brout et al. 2022: H0=73.6, Om0=0.334; no offset removed)",
-    "resid_vs_sn_biased": "mu_obj_biased - mu_SN(z)",
     "L_from_variability": "mean of p(L | x_obs, z, in sample): absolute magnitude predicted from the variability alone (posterior-median parameters; luminosity prior = the fit sample's p(L | m_j, z_j) near z, own object left out); x axis of the L2500 figure",
     "sd_L_from_variability": "standard deviation of p(L | x_obs, z, in sample)",
 }
 EIV_L2500_FILENAME = "l2500_eiv.pdf"
+EIV_HUBBLE_FILENAME = "hubble_diagram_eiv"
 STYLE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "style.mplstyle")
 
 
@@ -93,7 +89,7 @@ def eiv_posterior_hubble_products(
     lf_model=None,
     population_mask=None,
 ):
-    """Posterior summaries of the per-object EIV Hubble-diagram quantities.
+    """Per-object EIV Hubble-diagram and L2500 quantities.
 
     ``flat_samples``/``model_labels`` are the standard columns and
     ``hyper_samples``/``hyper_labels`` the latent-lf hyperparameters of the
@@ -115,46 +111,44 @@ def eiv_posterior_hubble_products(
         data.update(build_eiv_lf_table(np.asarray(data["z"], dtype=float), **kwargs))
     z = np.asarray(data["z"], dtype=float)
     z_err = np.asarray(data["z_err"], dtype=float)
-    keys = ("mu", "M_pred", "L_hat", "dmi", "resid_debiased", "resid_biased", "err_meas", "err_total",
-            "lc_var", "intrinsic_x_var", "var_L_given_m", "var_L_given_m_meas")
+    keys = ("mu", "L_hat", "var_L_given_m", "var_L_given_m_meas")
     draws = {k: [] for k in keys}
     rows = _evenly_spaced(len(samples), max_draws)
     for row in rows:
         params = dict(zip(labels, samples[row]))
-        cosmo = _cosmology(cosmo_model, params)
-        mu, sl, sz = eiv_distance_terms(z, z_err, cosmo)
-        terms = eiv_object_terms(params, data, mu_cosmo=mu, sigma_lens=sl, sigma_mu_z=sz, pivots=pivots)
+        mu, sl, sz = eiv_distance_terms(z, z_err, _cosmology(cosmo_model, params))
+        terms = {}
+        for key, include in (("", True), ("_meas", False)):
+            inputs = _eiv_inputs(params, data, mu_cosmo=mu, sigma_lens=sl, sigma_mu_z=sz, pivots=pivots,
+                                 include_sigma_m=include)
+            _, det = eiv_lf_conditional(params, return_details=True, **inputs)
+            terms["var_L_given_m" + key] = det["var_L_given_m"]
+            if include:
+                terms["L_hat"] = det["E_L_given_m"]
         draws["mu"].append(mu)
         for k in keys[1:]:
             draws[k].append(terms[k])
-    draws = {k: np.asarray(v) for k, v in draws.items()}
-    med = {k: np.median(v, axis=0) for k, v in draws.items()}
-    dmi16, dmi84 = np.percentile(draws["dmi"], [16, 84], axis=0)
+    med = {k: np.median(np.asarray(v), axis=0) for k, v in draws.items()}
+    med_params = dict(zip(labels, np.median(samples, axis=0)))
     out = dict(
         n_draws=len(rows),
         z=z,
         mu_model_median=med["mu"],
-        M_pred_median=med["M_pred"],
         L_hat_median=med["L_hat"],
-        dmi_median=med["dmi"],
-        sigma_dmi=0.5 * (dmi84 - dmi16),
-        mu_obj_biased=np.median(draws["mu"] + draws["resid_biased"], axis=0),
-        mu_obj_debiased=np.median(draws["mu"] + draws["resid_debiased"], axis=0),
-        resid_biased=med["resid_biased"],
-        resid_debiased=med["resid_debiased"],
-        err_lc=np.sqrt(med["lc_var"]),
-        err_intrinsic_x=np.sqrt(med["intrinsic_x_var"]),
         sd_L_given_m=np.sqrt(med["var_L_given_m"]),
         sd_L_given_m_meas=np.sqrt(med["var_L_given_m_meas"]),
-        err_meas=med["err_meas"],
-        err_total=med["err_total"],
     )
+    # per-object distance modulus at the posterior-median parameters (the grid is placed with the
+    # posterior-median cosmology; the estimate does not depend on it)
+    mu_ref, sl, sz = eiv_distance_terms(z, z_err, _cosmology(cosmo_model, med_params))
+    dist = eiv_object_distance(med_params, data, mu_cosmo=mu_ref, sigma_lens=sl, sigma_mu_z=sz, pivots=pivots)
+    out["mu_obj"] = dist["mu"]
+    out["mu_obj_err"] = dist["err"]
+    out["mu_obj_sd"] = dist["sd"]
+    out["resid"] = dist["mu"] - med["mu"]
     sn = FlatLambdaCDM(H0=SN_REFERENCE_H0, Om0=SN_REFERENCE_OM0).distmod(z).value
     out["mu_sn"] = sn
-    out["resid_vs_sn_debiased"] = out["mu_obj_debiased"] - sn
-    out["resid_vs_sn_biased"] = out["mu_obj_biased"] - sn
-    # posterior-median cosmology curve for plotting
-    med_params = dict(zip(labels, np.median(samples, axis=0)))
+    out["resid_vs_sn"] = dist["mu"] - sn
     if population_mask is None:
         population_mask = data.get("is_fit_selection", np.ones(z.size, dtype=bool))
     pop = np.asarray(population_mask, dtype=bool)
@@ -224,8 +218,11 @@ def residual_step(z, resid, *, n_boot=1000, seed=7):
 
 def write_eiv_hubble_products(products, df_meta, fit_mask, plot_path, *, n_params, label="EIV latent-lf",
                               shift_to_agn_scale=True, sn_points=None):
-    """Residual CSV, binned tables, summary and Hubble-diagram figures.
+    """Residual CSV, binned tables, summary, the Hubble diagram and the L2500 figure.
 
+    The Hubble-diagram points are the per-object model distance moduli
+    ``mu_obj`` with error bars ``mu_obj_err``; binned points are inverse-variance
+    weighted means (w = 1 / mu_obj_err^2, error 1 / sqrt(sum w)).
     ``shift_to_agn_scale=True`` (AGN-only fits, where M0 is degenerate with H0)
     shifts the SN and model curves to the AGN median.  For joint SN + AGN fits
     use ``False``: the curves are drawn as fitted (joint posterior-median
@@ -248,110 +245,97 @@ def write_eiv_hubble_products(products, df_meta, fit_mask, plot_path, *, n_param
     csv_path = os.path.join(plot_path, "eiv_hubble_residuals.csv")
     df.to_csv(csv_path, index=False)
     with open(os.path.join(plot_path, "eiv_hubble_residuals_columns.txt"), "w") as fh:
-        fh.write(f"Columns of eiv_hubble_residuals.csv ({label}; posterior medians over {products['n_draws']} draws)\n")
+        fh.write(f"Columns of eiv_hubble_residuals.csv ({label}; posterior medians over {products['n_draws']} draws "
+                 "where a column says so, otherwise at the posterior-median parameters)\n")
         for c in cols:
             fh.write(f"{c}: {EIV_RESIDUAL_COLUMN_DOCS[c]}\n")
 
     zf = z[fit_mask]
-    err_t = products["err_total"][fit_mask]
-    err_m = products["err_meas"][fit_mask]
+    err = products["mu_obj_err"][fit_mask]
+    r_model = products["resid"][fit_mask]
+    r_sn = products["resid_vs_sn"][fit_mask]
+    w = 1.0 / err**2
     summary = {"n_fit": int(fit_mask.sum()), "n_draws": products["n_draws"],
-               "median_err_total": float(np.median(err_t)), "median_err_meas": float(np.median(err_m)),
-               "median_err_lc": float(np.median(products["err_lc"][fit_mask])),
-               "median_err_intrinsic_x": float(np.median(products["err_intrinsic_x"][fit_mask])),
-               "median_sd_L_given_m": float(np.median(products["sd_L_given_m"][fit_mask])),
-               "median_abs_dmi": float(np.median(np.abs(products["dmi_median"][fit_mask]))),
-               "median_sigma_dmi": float(np.median(products["sigma_dmi"][fit_mask])),
-               "agn_median_offset_vs_sn_reference": float(np.median(products["resid_vs_sn_debiased"][fit_mask])),
-               "agn_median_offset_vs_model": float(np.median(products["resid_debiased"][fit_mask])),
+               "median_mu_obj_err": float(np.median(err)),
+               "sd_resid": float(np.std(r_model)),
+               "agn_median_offset_vs_sn_reference": float(np.median(r_sn)),
+               "agn_wmean_offset_vs_sn_reference": float(np.sum(w * r_sn) / np.sum(w)),
+               "agn_wmean_offset_vs_model": float(np.sum(w * r_model) / np.sum(w)),
                "curves_shifted_to_agn_scale": bool(shift_to_agn_scale)}
-    tables = {}
-    for kind in ("debiased", "biased"):
-        r_model = products[f"resid_{kind}"][fit_mask]
-        r_sn = products[f"resid_vs_sn_{kind}"][fit_mask]
-        dof = max(r_model.size - int(n_params), 1)
-        summary[f"chi2_red_{kind}_err_total"] = float(np.sum((r_model / err_t) ** 2) / dof)
-        summary[f"chi2_red_{kind}_err_meas"] = float(np.sum((r_model / err_m) ** 2) / dof)
-        summary[f"step_vs_model_{kind}"] = residual_step(zf, r_model)
-        summary[f"step_vs_sn_{kind}"] = residual_step(zf, r_sn)
-        t_model = binned_residual_table(zf, r_model, err_t)
-        t_sn = binned_residual_table(zf, r_sn - np.median(r_sn), err_t)
-        t_model.insert(0, "residual", f"{kind} vs AGN posterior model")
-        t_sn.insert(0, "residual", f"{kind} vs Pantheon+ flat LCDM reference (overall median removed)")
-        tables[kind] = (t_model, t_sn)
-    pd.concat([t for pair in tables.values() for t in pair]).to_csv(
-        os.path.join(plot_path, "eiv_hubble_binned_residuals.csv"), index=False)
-    pd.Series({k: (v if not isinstance(v, tuple) else "%.4f +- %.4f" % v) for k, v in summary.items()}).to_csv(
-        os.path.join(plot_path, "eiv_hubble_summary.csv"), header=["value"])
+    dof = max(r_model.size - int(n_params), 1)
+    summary["chi2_red_resid"] = float(np.sum((r_model / err) ** 2) / dof)
+    summary["step_vs_model"] = residual_step(zf, r_model)
+    summary["step_vs_sn"] = residual_step(zf, r_sn)
+    t_model = binned_residual_table(zf, r_model, err)
+    offset_sn = summary["agn_wmean_offset_vs_sn_reference"]
+    t_sn = binned_residual_table(zf, r_sn - offset_sn, err)
+    t_model.insert(0, "residual", "model distance modulus vs AGN posterior model")
+    t_sn.insert(0, "residual", "model distance modulus vs Pantheon+ flat LCDM reference (overall weighted mean removed)")
+    pd.concat([t_model, t_sn]).to_csv(os.path.join(plot_path, "eiv_hubble_binned_residuals.csv"), index=False)
 
     model_curve = products["model_curve"]
     om = products["median_params"].get("Om0", np.nan)
+    h0 = products["median_params"].get("H0", np.nan)
     zz = np.linspace(0.4, 3.2, 300)
     sn_curve = FlatLambdaCDM(H0=SN_REFERENCE_H0, Om0=SN_REFERENCE_OM0).distmod(zz).value
-    for kind in ("debiased", "biased"):
-        mu_obj = products[f"mu_obj_{kind}"][fit_mask]
-        r_sn = products[f"resid_vs_sn_{kind}"][fit_mask]
-        offset = float(np.median(r_sn)) if shift_to_agn_scale else 0.0
-        agn_curve = model_curve(zz)
-        agn_offset = float(np.median(mu_obj - model_curve(zf))) if shift_to_agn_scale else 0.0
-        t_model, t_sn = tables[kind]
-        fig, ax = plt.subplots(3, 1, figsize=(7.5, 10), sharex=True, gridspec_kw=dict(height_ratios=[2.2, 1, 1], hspace=0.06))
-        ax[0].errorbar(zf, mu_obj, yerr=err_t, fmt="none", ecolor="0.75", alpha=0.25, lw=0.5, zorder=1)
-        ax[0].plot(zf, mu_obj, ".", ms=2, color="0.55", alpha=0.5, zorder=2, label="AGN (individual, err_total)")
-        if sn_points is not None:
-            zs, mus, es = (np.asarray(v, dtype=float) for v in sn_points)
-            ax[0].errorbar(zs, mus, yerr=es, fmt="none", ecolor="#eda100", alpha=0.3, lw=0.5, zorder=1)
-            ax[0].plot(zs, mus, ".", ms=2.5, color="#eda100", zorder=3, label="SNe Ia (m_b_corr - M0_sn, joint median)")
-        shift_note = " (shifted to AGN scale)" if shift_to_agn_scale else " (H0=%.1f, as published)" % SN_REFERENCE_H0
-        ax[0].plot(zz, sn_curve + offset, "-", color="#e34948", lw=2,
-                   label=r"Pantheon+ (Brout+22): flat $\Lambda$CDM, $\Omega_m$=%.3f%s" % (SN_REFERENCE_OM0, shift_note))
-        h0 = products["median_params"].get("H0", np.nan)
-        ax[0].plot(zz, agn_curve + agn_offset, "--", color="#2a78d6", lw=2,
-                   label=r"%s posterior median, $\Omega_m$=%.3f, $H_0$=%.1f" % ("EIV" if shift_to_agn_scale else "joint EIV", om, h0))
-        zmed = t_sn["z_median"].to_numpy()
-        ax[0].errorbar(zmed, t_sn["median"].to_numpy() + offset + FlatLambdaCDM(H0=SN_REFERENCE_H0, Om0=SN_REFERENCE_OM0).distmod(zmed).value,
-                       yerr=t_sn["median_err"].to_numpy(), fmt="o", color="k", ms=5, capsize=2, label="AGN binned median", zorder=5)
-        ax[0].set_ylabel(r"distance modulus $\mu$ (%s)" % ("AGN scale" if shift_to_agn_scale else "as fitted"))
-        ylo = np.percentile(mu_obj, 0.5) - 0.5
-        if sn_points is not None:
-            ylo = min(ylo, float(np.min(sn_points[1])) - 0.5)
-        ax[0].set_ylim(ylo, np.percentile(mu_obj, 99.5) + 0.5)
-        if sn_points is not None:
-            ax[0].set_xscale("log")
-        ax[0].legend(fontsize=7.5, loc="lower right", frameon=False)
-        ax[0].set_title(f"{label}: {kind} (N={fit_mask.sum()}, {products['n_draws']} posterior draws)", fontsize=10)
-        ax[1].axhline(0, color="#e34948", lw=1.5)
-        ax[1].plot(zz, agn_curve + agn_offset - sn_curve - offset, "--", color="#2a78d6", lw=2)
-        ax[1].errorbar(zmed, t_sn["median"], yerr=t_sn["median_err"], fmt="o", color="k", ms=5, capsize=2)
-        ax[1].set_ylabel(r"$\mu_{\rm AGN}-\mu_{\rm SN}$ (median removed)", fontsize=8.5)
-        if not shift_to_agn_scale:
-            ax[1].text(0.02, 0.88, "AGN median offset vs Pantheon+ reference (removed here): %+.3f mag" % float(np.median(r_sn)),
-                       transform=ax[1].transAxes, fontsize=8)
-        s_sn = summary[f"step_vs_sn_{kind}"]
-        ax[1].text(0.02, 0.06, "step med(z>=2) - med(z<1.5) = %+.3f +- %.3f mag" % s_sn, transform=ax[1].transAxes, fontsize=8)
-        ax[2].axhline(0, color="#2a78d6", lw=1.5, ls="--")
-        ax[2].errorbar(t_model["z_median"], t_model["median"], yerr=t_model["median_err"], fmt="o", color="k", ms=5, capsize=2,
-                       label="binned median")
-        ax[2].errorbar(t_model["z_median"] + 0.02, t_model["wmean"], yerr=t_model["wmean_err"], fmt="s", color="#1baf7a", ms=4,
-                       capsize=2, label="binned inverse-variance mean (err_total)")
-        ax[2].set_ylabel("residual vs AGN model (mag)", fontsize=8.5)
-        ax[2].legend(fontsize=7.5, frameon=False, loc="lower left")
-        ax[2].set_xlabel("redshift")
-        for a in ax[1:]:
-            lim = np.nanmax(np.abs(np.concatenate([t_sn["median"], t_model["median"]]))) + 0.25
-            a.set_ylim(-max(lim, 0.4), max(lim, 0.4))
-            a.grid(alpha=0.3)
-        ax[0].grid(alpha=0.3)
-        for ext in ("pdf", "png"):
-            fig.savefig(os.path.join(plot_path, f"hubble_diagram_eiv_{kind}.{ext}"), dpi=160, bbox_inches="tight")
-        plt.close(fig)
+    mu_obj = products["mu_obj"][fit_mask]
+    offset = offset_sn if shift_to_agn_scale else 0.0
+    agn_curve = model_curve(zz)
+    agn_offset = summary["agn_wmean_offset_vs_model"] if shift_to_agn_scale else 0.0
+    fig, ax = plt.subplots(3, 1, figsize=(7.5, 10), sharex=True, gridspec_kw=dict(height_ratios=[2.2, 1, 1], hspace=0.06))
+    ax[0].errorbar(zf, mu_obj, yerr=err, fmt="none", ecolor="0.75", alpha=0.25, lw=0.5, zorder=1)
+    ax[0].plot(zf, mu_obj, ".", ms=2, color="0.55", alpha=0.5, zorder=2, label="AGN (model distance modulus)")
+    if sn_points is not None:
+        zs, mus, es = (np.asarray(v, dtype=float) for v in sn_points)
+        ax[0].errorbar(zs, mus, yerr=es, fmt="none", ecolor="#eda100", alpha=0.3, lw=0.5, zorder=1)
+        ax[0].plot(zs, mus, ".", ms=2.5, color="#eda100", zorder=3, label="SNe Ia (m_b_corr - M0_sn, joint median)")
+    shift_note = " (shifted to AGN scale)" if shift_to_agn_scale else " (H0=%.1f, as published)" % SN_REFERENCE_H0
+    ax[0].plot(zz, sn_curve + offset, "-", color="#e34948", lw=2,
+               label=r"Pantheon+ (Brout+22): flat $\Lambda$CDM, $\Omega_m$=%.3f%s" % (SN_REFERENCE_OM0, shift_note))
+    ax[0].plot(zz, agn_curve + agn_offset, "--", color="#2a78d6", lw=2,
+               label=r"%s posterior median, $\Omega_m$=%.3f, $H_0$=%.1f" % ("EIV" if shift_to_agn_scale else "joint EIV", om, h0))
+    zmed = t_sn["z_median"].to_numpy()
+    sn_at = FlatLambdaCDM(H0=SN_REFERENCE_H0, Om0=SN_REFERENCE_OM0).distmod(zmed).value
+    ax[0].errorbar(zmed, t_sn["wmean"].to_numpy() + offset + sn_at, yerr=t_sn["wmean_err"].to_numpy(), fmt="o", color="k", ms=5,
+                   capsize=2, label="AGN, inverse-variance mean in redshift bins", zorder=5)
+    ax[0].set_ylabel(r"distance modulus $\mu$ (%s)" % ("AGN scale" if shift_to_agn_scale else "as fitted"))
+    ylo = np.percentile(mu_obj, 0.5) - 0.5
+    if sn_points is not None:
+        ylo = min(ylo, float(np.min(sn_points[1])) - 0.5)
+    ax[0].set_ylim(ylo, np.percentile(mu_obj, 99.5) + 0.5)
+    if sn_points is not None:
+        ax[0].set_xscale("log")
+    ax[0].legend(fontsize=7.5, loc="lower right", frameon=False)
+    ax[0].set_title(f"{label}: model distance modulus per AGN (N={fit_mask.sum()})", fontsize=10)
+    ax[1].axhline(0, color="#e34948", lw=1.5)
+    ax[1].plot(zz, agn_curve + agn_offset - sn_curve - offset, "--", color="#2a78d6", lw=2)
+    ax[1].errorbar(zmed, t_sn["wmean"], yerr=t_sn["wmean_err"], fmt="o", color="k", ms=5, capsize=2)
+    ax[1].set_ylabel(r"$\mu_{\rm AGN}-\mu_{\rm SN}$ (mean removed)", fontsize=8.5)
+    if not shift_to_agn_scale:
+        ax[1].text(0.02, 0.88, "AGN weighted-mean offset vs Pantheon+ reference (removed here): %+.3f mag" % offset_sn,
+                   transform=ax[1].transAxes, fontsize=8)
+    ax[1].text(0.02, 0.06, "step med(z>=2) - med(z<1.5) = %+.3f +- %.3f mag" % summary["step_vs_sn"], transform=ax[1].transAxes, fontsize=8)
+    ax[2].axhline(0, color="#2a78d6", lw=1.5, ls="--")
+    ax[2].errorbar(t_model["z_median"], t_model["wmean"], yerr=t_model["wmean_err"], fmt="o", color="k", ms=5, capsize=2,
+                   label="inverse-variance mean in redshift bins")
+    ax[2].set_ylabel("residual vs AGN model (mag)", fontsize=8.5)
+    ax[2].legend(fontsize=7.5, frameon=False, loc="lower left")
+    ax[2].set_xlabel("redshift")
+    for a in ax[1:]:
+        lim = np.nanmax(np.abs(np.concatenate([t_sn["wmean"], t_model["wmean"]]))) + 0.25
+        a.set_ylim(-max(lim, 0.4), max(lim, 0.4))
+        a.grid(alpha=0.3)
+    ax[0].grid(alpha=0.3)
+    for ext in ("pdf", "png"):
+        fig.savefig(os.path.join(plot_path, f"{EIV_HUBBLE_FILENAME}.{ext}"), dpi=160, bbox_inches="tight")
+    plt.close(fig)
     l2500_fit = write_eiv_l2500_figure(products, fit_mask, plot_path,
                                        title=f"{label}: L2500 against the value predicted from variability")
     summary["l2500_binned_slope_vs_prediction"] = (l2500_fit["slope"], l2500_fit["slope_err"])
     summary["l2500_binned_offset_vs_prediction_dex"] = (l2500_fit["offset"], l2500_fit["offset_err"])
     pd.Series({k: (v if not isinstance(v, tuple) else "%.4f +- %.4f" % v) for k, v in summary.items()}).to_csv(
         os.path.join(plot_path, "eiv_hubble_summary.csv"), header=["value"])
-    return csv_path, summary, tables
+    return csv_path, summary, (t_model, t_sn)
 
 
 L2500_PREDICTED_XLABEL = r"$L_{2500\,\mathrm{\AA}}$ predicted from variability (erg s$^{-1}$)"
