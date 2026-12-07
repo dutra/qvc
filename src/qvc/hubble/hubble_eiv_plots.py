@@ -66,14 +66,15 @@ EIV_RESIDUAL_COLUMN_DOCS = {
     "L_from_variability": "mean of p(L | x_obs, z, in sample): absolute magnitude predicted from the variability alone (posterior-median parameters; luminosity prior = the fit sample's p(L | m_j, z_j) near z, own object left out); x axis of the PREDICTOR figures",
     "sd_L_from_variability": "standard deviation of p(L | x_obs, z, in sample)",
     "M_relation": "M0 + alpha s_obs + beta t_obs at the posterior-median parameters: the fitted relation evaluated at the measured variability; unbiased against the true magnitude (E[M_relation | true M] = true M), not a per-object luminosity estimate; y axis of the INVERSION figures",
-    "M_relation_err_lc": "light-curve error of M_relation, sqrt(alpha^2 C_ss + beta^2 C_tt + 2 alpha beta C_st) (intrinsic scatter not included)",
+    "M_relation_err_lc": "light-curve error of M_relation, k sqrt(alpha^2 C_ss + beta^2 C_tt + 2 alpha beta C_st), k the fitted light-curve error scale (1 if not fitted); intrinsic scatter not included",
 }
 _EIV_OBJECT_INPUTS = ("z", "apparent_mag_2500", "apparent_mag_2500_err", "completeness_m_2500", "log_sigma_uv", "log_tau_uv_rf",
                       "log_sigma_uv_std_psd", "log_tau_uv_rf_std_psd", "log_sigma_uv_log_tau_uv_rf_cov_psd")
 EIV_L2500_FILENAMES = {"inversion": "l2500_eiv_inversion.pdf", "predictor": "l2500_eiv_predictor.pdf"}
 EIV_M2500_FILENAMES = {"inversion": "m2500_binned_eiv_inversion.pdf", "predictor": "m2500_binned_eiv_predictor.pdf"}
-# Suberlak, Ivezic & MacLeod 2021 (ApJ 907, 96), luminosity dependence of the variability amplitude and timescale:
-# d log10(sigma) / dM = 0.118 +- 0.003 and d log10(tau) / dM = 0.035 +- 0.007
+# Suberlak, Ivezić & MacLeod 2021 (ApJ 907, 96), Table 2 (SDSS-PS1): luminosity coefficients of SF_inf and tau,
+# d log10(SF_inf) / dM_i = 0.118 +- 0.003 and d log10(tau) / dM_i = 0.035 +- 0.007. These are partial slopes at fixed
+# black-hole mass and against M_i (their fit also has a log M_BH term), drawn here as the luminosity dependence alone.
 SUBERLAK21_DLOGSIGMA_DM = (0.118, 0.003)
 SUBERLAK21_DLOGTAU_DM = (0.035, 0.007)
 EIV_HUBBLE_FILENAME = "hubble_diagram_eiv"
@@ -199,9 +200,10 @@ def eiv_posterior_hubble_products(
     s_obs = np.asarray(data["log_sigma_uv"], dtype=float) - float(pivots[0])
     t_obs = np.asarray(data["log_tau_uv_rf"], dtype=float) - float(pivots[1])
     out["M_relation"] = float(med_params["M0_agn"]) + a * s_obs + b * t_obs
-    out["M_relation_err_lc"] = np.sqrt(a * a * np.asarray(data["log_sigma_uv_std_psd"], dtype=float) ** 2
-                                       + b * b * np.asarray(data["log_tau_uv_rf_std_psd"], dtype=float) ** 2
-                                       + 2 * a * b * np.asarray(data["log_sigma_uv_log_tau_uv_rf_cov_psd"], dtype=float))
+    k_err = float(np.exp(med_params.get("eiv_log_err_scale", 0.0)))  # light-curve error scale k (1 unless --eiv-free-error-scale)
+    out["M_relation_err_lc"] = k_err * np.sqrt(a * a * np.asarray(data["log_sigma_uv_std_psd"], dtype=float) ** 2
+                                               + b * b * np.asarray(data["log_tau_uv_rf_std_psd"], dtype=float) ** 2
+                                               + 2 * a * b * np.asarray(data["log_sigma_uv_log_tau_uv_rf_cov_psd"], dtype=float))
     out["mu_obj_edge_mass"] = dist["edge_mass"]
     for key, value in list(out.items()):
         if isinstance(value, np.ndarray) and value.shape == (z.size,):
@@ -487,7 +489,7 @@ def plot_l2500_comparison(ax, M_x, M_y, *, err_x=None, err_y=None, xlabel=L2500_
         slope, draws = suberlak
         xc = float(np.mean(lx))
         gg = np.linspace(np.log10(lims[0]), np.log10(lims[1]), 200)
-        ax.plot(10.0**gg, 10.0 ** (xc + (gg - xc) * slope), color="c", lw=2, ls="--", zorder=10, label="Suberlak+2021 relation")
+        ax.plot(10.0**gg, 10.0 ** (xc + (gg - xc) * slope), color="c", lw=2, ls="--", zorder=10, label=r"Suberlak+2021 (fixed $M_{\rm BH}$)")
         band = np.percentile(xc + (gg[None, :] - xc) * np.asarray(draws)[:, None], [16, 84], axis=0)
         ax.fill_between(10.0**gg, 10.0 ** band[0], 10.0 ** band[1], color="c", alpha=0.25, zorder=7)
     table, fit = binned_luminosity_line(lx, ly)
@@ -613,6 +615,8 @@ def write_eiv_m2500_binned_figures(products, fit_mask, plot_path, *, title, z_wi
     eta = float(np.exp(params[EIV_LOG_ETA_PARAM]))
     z = np.asarray(products["z"], dtype=float)[mask]
     y, ey = products["L_hat_median"][mask], products["sd_L_given_m_meas"][mask]
+    # chi2: E[M | m, z] differs from the true M by sd(L | m, z) including sigma_M; the drawn error bar stays the measurement part
+    ey_chi = products["sd_L_given_m"][mask] if "sd_L_given_m" in products else ey
     n_all = int(mask.sum())
     pred = {"inversion": (products["M_relation"][mask], np.sqrt(products["M_relation_err_lc"][mask] ** 2 + (a * eta) ** 2)),
             "predictor": (products["L_from_variability"][mask], products["sd_L_from_variability"][mask])}
@@ -646,7 +650,7 @@ def write_eiv_m2500_binned_figures(products, fit_mask, plot_path, *, title, z_wi
                 if kind == "inversion":
                     gg = np.linspace(*sorted(lim), 100)
                     ax.plot(gg, mean_actual + slope * (gg - mean_actual), color="c", lw=2, ls="--", zorder=10,
-                            label="Suberlak+2021 relation" if i == 0 else None)
+                            label=r"Suberlak+2021 (fixed $M_{\rm BH}$)" if i == 0 else None)
                     band = np.percentile(mean_actual + np.asarray(draws)[:, None] * (gg[None, :] - mean_actual), [16, 84], axis=0)
                     ax.fill_between(gg, band[0], band[1], color="c", alpha=0.25, zorder=7)
                 ax.plot(xx, xx, color="m", lw=2.2, zorder=9)
@@ -667,7 +671,7 @@ def write_eiv_m2500_binned_figures(products, fit_mask, plot_path, *, title, z_wi
                     cx, cy = lim[0] + 0.14 * span, lim[0] + 0.17 * span
                     ax.errorbar([cx], [cy], xerr=[[np.median(eH)]], yerr=[[np.median(eV)]], fmt="o", color="k", ms=3, capsize=2,
                                 elinewidth=1, zorder=12)
-                chi = float(np.mean((xp[k] - y[k]) ** 2 / (ex[k] ** 2 + ey[k] ** 2))) if n > 1 else np.nan
+                chi = float(np.mean((xp[k] - y[k]) ** 2 / (ex[k] ** 2 + ey_chi[k] ** 2))) if n > 1 else np.nan
                 rows.append(dict(z_lo=edges[i], z_hi=edges[i + 1], n=n, chi2_nu=chi,
                                  mean_pred_minus_actual=float(np.mean(xp[k] - y[k])) if n else np.nan,
                                  slope_y_on_x=float(np.polyfit(H, V, 1)[0]) if n > 2 else np.nan))
