@@ -4951,8 +4951,10 @@ def _run_single_eiv_plots(
 
     For joint SN + AGN fits (M0_sn in the parameter vector) the curves are drawn
     as fitted, without shifting to the AGN median, and the SNe are overplotted.
+    The residual-driver diagnostics (hubble_eiv_drivers) go to <plot_path>/diagnostics.
     """
     from qvc.hubble.hubble_eiv_plots import eiv_posterior_hubble_products, write_eiv_hubble_products
+    from qvc.hubble.hubble_eiv_drivers import write_eiv_residual_driver_figures
 
     if not _LAST_EIV_POSTERIOR:
         raise RuntimeError("EIV plotting needs the latent-lf hyperparameter samples of this run.")
@@ -4984,15 +4986,26 @@ def _run_single_eiv_plots(
             np.asarray(df_pantheon["m_b_corr"], dtype=float)[sn_sel] - m0_sn,
             np.asarray(df_pantheon["MU_SH0ES_ERR_DIAG"], dtype=float)[sn_sel],
         )
+    run_label = f"{'AGN + SN' if joint else 'AGN only'}, EIV latent-lf, {'/'.join(Path(plot_path).parts[-2:])}"
     csv_path, summary, _tables = write_eiv_hubble_products(
         products, df_plot, fit_mask, plot_path, n_params=n_params,
         label="EIV latent-lf joint SN+AGN" if joint else "EIV latent-lf",
         shift_to_agn_scale=not joint, sn_points=sn_points,
-        run_label=f"{'AGN + SN' if joint else 'AGN only'}, EIV latent-lf, {'/'.join(Path(plot_path).parts[-2:])}",
+        run_label=run_label,
     )
     print(f"[EIV] Wrote {csv_path}, hubble_diagram_eiv, the L2500 and binned M2500 figures (inversion and predictor) in {plot_path}")
     for key, value in summary.items():
         print(f"[EIV]   {key}: {value}")
+    # residual-driver diagnostics (least squares on the posterior-median products, not likelihood fits);
+    # a failure here must not lose the fit's other products
+    diagnostics_path = os.path.join(plot_path, "diagnostics")
+    try:
+        drivers = write_eiv_residual_driver_figures(products, df_plot, fit_mask, diagnostics_path, title=run_label)
+        print(f"[EIV] Wrote the residual-driver diagnostics {[os.path.basename(f) for f in drivers['files']]} in {diagnostics_path}")
+        for key, reason in drivers["skipped"].items():
+            print(f"[EIV]   residual-driver candidate {key} skipped: {reason}")
+    except Exception as exc:  # pragma: no cover - diagnostics only
+        print(f"[EIV] WARNING: residual-driver diagnostics failed: {exc!r}")
     plot_cosmo_corner(None, flat_samples, cosmo_model, z_pivot_sna, z_pivot_agn, show=False,
                       plot_path=plot_path, speed=speed, gauss_sigma=1.5, kde_bw_scale=1.5,
                       include_alpha_beta=True, only_agn=only_agn, model_labels=model_labels)
