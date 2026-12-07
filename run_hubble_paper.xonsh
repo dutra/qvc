@@ -202,6 +202,7 @@ for result_prefix, prefix, z_min in (
         --bright-subsample-completeness-min 0.1 --bright-subsample-margin @(f"{bright_subsample_margin:g}") \
         --cosmo_models @(cosmo_models) \
         --run @(run_mode) \
+        --eiv-mode none \
         --speed @(speed) \
         --spectra_fit_csv @(spectra_fit_csv) \
         --magnitude-convention @(magnitude_convention) \

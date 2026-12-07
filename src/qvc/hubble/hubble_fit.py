@@ -99,6 +99,7 @@ from qvc.hubble.hubble_eiv_lf import (
     build_eiv_lf_table,
     eiv_is_active,
     normalize_eiv_mode,
+    resolve_eiv_mode,
 )
 from qvc.hubble.hubble_likelihood import (
     JOINT_ATTENUATED_MAG_DRAWS_COL,
@@ -2994,6 +2995,7 @@ def _compute_direct_full_sample_completeness_summaries(
             only_sna=False,
             only_agn=only_agn,
             use_full_cov=use_full_cov,
+            eiv_mode=EIV_MODE_NONE,  # replay of the forward likelihood's selection blob
         )
         if not np.isfinite(_):
             raise RuntimeError(
@@ -3231,7 +3233,7 @@ def _run_fit_stage(
     df_agn_completeness=None,
     completeness_z_range=None,
     bright_subsample_cut=None,
-    eiv_mode=EIV_MODE_NONE,
+    eiv_mode=None,
     eiv_free_error_scale=False,
     eiv_lf_model=None,
 ):
@@ -3526,11 +3528,12 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                       df_agn_completeness=None,
                       completeness_z_range=None,
                       bright_subsample_cut=None,
-                      eiv_mode=EIV_MODE_NONE,
+                      eiv_mode=None,
                       eiv_free_error_scale=False,
                       eiv_lf_model=None,
                       ):
-    eiv_mode = normalize_eiv_mode(eiv_mode)
+    # eiv_mode None: the default (latent-lf; none for SN-only fits). "none" gives the forward likelihood.
+    eiv_mode = resolve_eiv_mode(eiv_mode, only_sna=only_sna)
     eiv_active = eiv_is_active(eiv_mode)
     if eiv_active and (only_sna or df_calibrators is not None):
         raise NotImplementedError(
@@ -4108,6 +4111,10 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                     eiv_mode=eiv_mode,
                     eiv_free_error_scale=bool(eiv_free_error_scale),
                 )
+            elif agn_calibrators_data is None or only_sna:
+                # log_likelihood defaults to latent-lf: pass the forward mode explicitly
+                # (log_likelihood_nearbylcs, the calibrator likelihood, is forward-only).
+                logl_kwargs.update(eiv_mode=eiv_mode)
             ptform_kwargs = dict(priors=priors, model_labels=model_labels)
             loglike_func = (
                 log_likelihood_nearbylcs
@@ -4589,9 +4596,11 @@ def run_single(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_LogdetC
                bright_subsample_plot_data=None,
                skip_debiased_residual_plot=False,
                agn_xray_counts=None,
-               eiv_mode=EIV_MODE_NONE,
+               eiv_mode=None,
                eiv_free_error_scale=False,
                eiv_lf_model=None):
+    # eiv_mode None: the default (latent-lf; none for SN-only fits). "none" gives the forward likelihood.
+    eiv_mode = resolve_eiv_mode(eiv_mode, only_sna=only_sna)
     if eiv_lf_model is None:
         eiv_lf_model = completeness_lf_model
     if only_sna:
@@ -6467,7 +6476,8 @@ def run_all(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_LogdetCov,
                        df_agn_completeness_parent=df_agn_completeness_parent,
                        bright_subsample_cut=bright_subsample_cut,
                        bright_subsample_plot_data=bright_subsample_plot_data,
-                       skip_debiased_residual_plot=skip_debiased_residual_plot)
+                       skip_debiased_residual_plot=skip_debiased_residual_plot,
+                       eiv_mode=EIV_MODE_NONE)  # --run full supports only the forward likelihood
         
         samples_joint, model_labels_joint, dm_interp_joint, logZ_joint, logZerr_joint, debiased_residuals_joint, age_joint, age_err_joint = r
         cosmo_models_result_dict[cosmo_model]['logZ'] = logZ_joint
@@ -7206,16 +7216,20 @@ if __name__ == "__main__":
         "--eiv_mode",
         dest="eiv_mode",
         choices=EIV_MODES,
-        default=EIV_MODE_NONE,
+        default=None,
         help=(
-            "Errors-in-variables AGN likelihood. 'none' (default) keeps the "
-            "standard forward likelihood. 'latent-lf' uses latent true "
-            "regressors and luminosities with the completeness-mock parent LF "
-            "as population prior, intrinsic scatter in log sigma at fixed L "
-            "(eiv_log_eta) and in M at fixed regressors (log_f), and the "
-            "selection-free conditional likelihood p(x_obs | m, z) (see "
-            "qvc.hubble.hubble_eiv_lf). Requires --run single, NumPy/Dynesty "
-            "and covariance light-curve uncertainties."
+            "AGN likelihood. 'latent-lf' (default) is the errors-in-variables "
+            "likelihood: latent true regressors and luminosities with the "
+            "completeness-mock parent LF as population prior, intrinsic scatter "
+            "in log sigma at fixed L (eiv_log_eta) and in M at fixed regressors "
+            "(log_f), and the selection-free conditional likelihood "
+            "p(x_obs | m, z) (see qvc.hubble.hubble_eiv_lf). It requires --run "
+            "single, the NumPy/Dynesty backend, covariance light-curve "
+            "uncertainties, --selection-attenuation-mode fixed-offset, "
+            "completeness enabled, no --agn_calibrators and none of the extra "
+            "standardization terms. 'none' is the forward likelihood (the "
+            "default before the EIV likelihood). SN-only fits (--only_sna) use "
+            "'none' when the option is not given."
         ),
     )
     parser.add_argument(
@@ -7412,6 +7426,13 @@ if __name__ == "__main__":
             "only by the CPU/Dynesty Hubble model and cannot be used with "
             "--use_jax."
         )
+    eiv_mode_given = args.eiv_mode is not None
+    args.eiv_mode = resolve_eiv_mode(args.eiv_mode, only_sna=args.only_sna)
+    if not eiv_mode_given:
+        print(
+            f"[EIV] --eiv-mode not given: using {args.eiv_mode!r}"
+            + (" (SN-only fit)." if args.only_sna else " (the default).")
+        )
     if eiv_is_active(args.eiv_mode) and (
         args.use_jax
         or args.run != "single"
@@ -7420,12 +7441,24 @@ if __name__ == "__main__":
         or args.agn_calibrators is not None
         or args.disable_completeness
         or args.selection_attenuation_mode != "fixed-offset"
+        or args.fit_alpha_lambda_term
+        or args.fit_eta_sigma_term
+        or args.fit_redshift_mean_term
+        or args.fit_redshift_log_f_term
+        or args.fit_f_agn_psf_2500_sigmoid_term
+        or args.fit_f_agn_psf_2500_flux_fraction_term
     ):
         raise ValueError(
-            "--eiv-mode latent-lf requires --run single, the NumPy/Dynesty "
+            "--eiv-mode latent-lf"
+            + ("" if eiv_mode_given else " (the default)")
+            + " requires --run single, the NumPy/Dynesty "
             "backend, --light-curve-uncertainty-mode covariance, "
             "--selection-attenuation-mode fixed-offset, completeness enabled "
-            "(no --disable_completeness), AGN data and no --agn_calibrators."
+            "(no --disable_completeness), AGN data, no --agn_calibrators and "
+            "none of the extra standardization terms (--fit_alpha_lambda_term, "
+            "--fit_eta_sigma_term, --fit_redshift_mean_term, "
+            "--fit_redshift_log_f_term, --fit_f_agn_psf_2500_*). Pass "
+            "--eiv-mode none for the forward likelihood."
         )
     if args.use_jax and args.light_curve_uncertainty_mode != "covariance":
         raise NotImplementedError(

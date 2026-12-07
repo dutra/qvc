@@ -333,11 +333,23 @@ To fetch appendix datasets:
 python -m qvc.setup_data --appendix
 ```
 
+The AGN part of the Hubble fit uses the errors-in-variables likelihood by
+default (`--eiv-mode latent-lf`, see `src/qvc/hubble/hubble_eiv_lf.py`):
+latent true luminosities and variability parameters with the completeness
+mock's parent luminosity function as population prior, conditioned on the
+observed magnitude and redshift so that the selection cancels. Pass
+`--eiv-mode none` to `qvc.hubble.hubble_fit` (or set `QVC_HUBBLE_EIV_MODE=none`
+for `run_hubble.xonsh`) for the forward likelihood with the completeness
+correction. The paper reproduction (`run_hubble_paper.xonsh`,
+`scripts/run_demo.sh hubble`) uses the forward likelihood. SN-only fits are
+unaffected.
+
 The Hubble launcher supports optional redshift evolution in the mean AGN
-absolute-magnitude relation and in its intrinsic scatter:
+absolute-magnitude relation and in its intrinsic scatter. These terms belong
+to the forward likelihood:
 
 ```bash
-QVC_HUBBLE_MODE=agn-only-no-bright-cut \
+QVC_HUBBLE_MODE=agn-only-no-bright-cut QVC_HUBBLE_EIV_MODE=none \
 xonsh run_hubble.xonsh --fit_redshift_mean_term --fit_redshift_log_f_term
 ```
 

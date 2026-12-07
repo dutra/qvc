@@ -175,7 +175,7 @@ def test_likelihood_treats_bright_cut_as_hard_selection():
     value, blob = log_likelihood(
         theta, agn_data=data, pantheon_data={}, _sna_L=None, _sna_Lower=True, _sna_LogdetCov=None,
         cosmo_model="FlatLambdaCDM", completeness_params=params, z_pivot_agn=1.5,
-        agn_pivot_context=context, only_agn=True, use_full_cov=False,
+        agn_pivot_context=context, only_agn=True, use_full_cov=False, eiv_mode="none"
     )
     assert np.isfinite(value)
     center = (
@@ -197,7 +197,7 @@ def test_likelihood_treats_bright_cut_as_hard_selection():
     _, blob_plain = log_likelihood(
         theta, agn_data=data, pantheon_data={}, _sna_L=None, _sna_Lower=True, _sna_LogdetCov=None,
         cosmo_model="FlatLambdaCDM", completeness_params=(model, mag_grid, z_grid, dm, dz),
-        z_pivot_agn=1.5, agn_pivot_context=context, only_agn=True, use_full_cov=False,
+        z_pivot_agn=1.5, agn_pivot_context=context, only_agn=True, use_full_cov=False, eiv_mode="none"
     )
     assert np.all(np.abs(blob[1]) >= np.abs(blob_plain[1]) - 1e-9)
 
@@ -306,7 +306,7 @@ def test_run_single_wraps_completeness_and_records_cut(monkeypatch, tmp_path):
         df_agn=df_agn, df_agn_all=df_agn.copy(), df_pantheon=df_pantheon, _sna_L=None,
         _sna_Lower=True, _sna_LogdetCov=None, cosmo_model="FlatLambdaCDM", completeness=True,
         use_full_cov=False, only_sna=False, speed="fastest", z_range=(0.44, 3.16),
-        disable_sigma_clip_pass=True, prefix="unit", skip_plots=True, bright_subsample_cut=cut,
+        disable_sigma_clip_pass=True, prefix="unit", skip_plots=True, bright_subsample_cut=cut, eiv_mode="none"
     )
     assert seen["pipeline_cut"] == cut
     plot_dirs = list(tmp_path.rglob("bright_subsample_thresholds.csv"))
@@ -437,7 +437,7 @@ def test_model_completeness_outputs_preserve_selection(monkeypatch, tmp_path, di
     if dispatch == "full":
         hubble_fit.run_all(*args, cosmo_models=models, **kwargs)
     else:
-        hubble_fit.run_single(*args, cosmo_model=models[0], **kwargs)
+        hubble_fit.run_single(*args, cosmo_model=models[0], eiv_mode="none", **kwargs)
     root = Path("plots/hubble/outputs")
     assert not (root / "completeness").exists()
     assert len(map_calls) == len(models)

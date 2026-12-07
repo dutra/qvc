@@ -44,7 +44,7 @@ def evaluate(data, params, context, enabled=True, scatter=False):
         agn_data=data, pantheon_data={}, _sna_L=None, _sna_Lower=None,
         _sna_LogdetCov=None, cosmo_model='FlatLambdaCDM', completeness_params=None,
         z_pivot_agn=1.5, agn_pivot_context=context, only_agn=True,
-        use_redshift_mean_term=enabled, use_redshift_log_f_term=scatter)[0]
+        use_redshift_mean_term=enabled, use_redshift_log_f_term=scatter, eiv_mode="none")[0]
 
 
 def test_zero_gamma_baseline_and_nonzero_likelihood_recovery():
@@ -109,7 +109,7 @@ def test_completeness_and_posterior_draws_keep_mean_evolution():
     _,labels,_=model.get_model_params('FlatLambdaCDM',only_agn=True,use_redshift_mean_term=True,use_redshift_log_f_term=True)
     common=dict(agn_data=data,pantheon_data={},_sna_L=None,_sna_Lower=None,_sna_LogdetCov=None,
         cosmo_model='FlatLambdaCDM',completeness_params=(selection,grid),z_pivot_agn=1.5,
-        agn_pivot_context=context,only_agn=True,use_redshift_mean_term=True,use_redshift_log_f_term=True)
+        agn_pivot_context=context,only_agn=True,use_redshift_mean_term=True,use_redshift_log_f_term=True,eiv_mode='none')
     theta=np.array([params[k] for k in labels])
     covariance=likelihood.log_likelihood(theta,**common)
     empirical=likelihood.log_likelihood(theta,light_curve_uncertainty_mode='posterior-draws',**common)

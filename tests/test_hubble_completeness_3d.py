@@ -1284,7 +1284,7 @@ def test_log_likelihood_does_not_use_completeness_smoothing_as_extra_scatter(mon
         agn_pivot_context=pivot_context,
         agn_calibrators_data=None,
         only_sna=False,
-        use_full_cov=False,
+        use_full_cov=False, eiv_mode="none"
     )
 
     assert np.isfinite(logl)
@@ -1530,7 +1530,7 @@ def test_get_completeness_function_3d_fhost_and_loglikelihood_smoke(tmp_path):
         agn_pivot_context=pivot_context,
         agn_calibrators_data=None,
         only_sna=False,
-        use_full_cov=False,
+        use_full_cov=False, eiv_mode="none"
     )
 
     assert np.isfinite(logl)
