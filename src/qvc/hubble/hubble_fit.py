@@ -97,6 +97,7 @@ from qvc.hubble.hubble_eiv_lf import (
     EIV_MODE_LATENT_LF,
     EIV_MODE_NONE,
     EIV_MODES,
+    EIV_TAU_Z_FIXED,
     build_eiv_lf_table,
     eiv_is_active,
     eiv_log_f_prior,
@@ -4004,6 +4005,12 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
         )
         if value is not None
     }
+    if eiv_active and EIV_TAU_Z_FIXED is not None:
+        print(
+            f"[EIV] eiv_tau_z fixed at {EIV_TAU_Z_FIXED:g} (QVC_EIV_TAU_Z_FIXED); "
+            "removed from the sampled parameters",
+            flush=True,
+        )
     if eiv_sigma_m_settings:
         print(
             "[EIV] sigma_M = exp(log_f): "
@@ -4749,6 +4756,7 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                 eiv_mode=eiv_mode,
                 eiv_free_error_scale=bool(eiv_free_error_scale),
                 **eiv_sigma_m_settings,
+                **({} if EIV_TAU_Z_FIXED is None else {"eiv_tau_z_fixed": float(EIV_TAU_Z_FIXED)}),
                 eiv_hyper_labels=np.asarray(eiv_hyper_labels_run, dtype=str),
                 eiv_hyper_samples=np.asarray(eiv_hyper_samples, dtype=float),
                 eiv_full_prior_bounds_json=prior_bounds_json,

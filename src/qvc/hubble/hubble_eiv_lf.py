@@ -82,6 +82,27 @@ def _eiv_sigma_m_floor_from_env():
 
 
 EIV_SIGMA_M_FLOOR = _eiv_sigma_m_floor_from_env()
+
+
+def _eiv_tau_z_fixed_from_env():
+    """Fixed value of eiv_tau_z from QVC_EIV_TAU_Z_FIXED (None = free parameter).
+
+    Off by default: unset or empty keeps eiv_tau_z a sampled parameter with the
+    prior in EIV_HYPER_PRIORS. A number removes eiv_tau_z from the sampled
+    hyperparameters (one dimension fewer, so ln Z compares with the free run)
+    and the likelihood uses that value instead.
+    """
+    raw = os.environ.get("QVC_EIV_TAU_Z_FIXED", "").strip()
+    if not raw:
+        return None
+    value = float(raw)
+    low, high = dict(EIV_HYPER_PRIORS)[EIV_TAU_Z_PARAM]
+    if not (np.isfinite(value) and low <= value <= high):
+        raise ValueError(f"QVC_EIV_TAU_Z_FIXED must lie in [{low:g}, {high:g}], got {raw!r}.")
+    return value
+
+
+EIV_TAU_Z_FIXED = _eiv_tau_z_fixed_from_env()
 EIV_LOG_F_PRIOR = (float(np.log(EIV_SIGMA_M_FLOOR)), float(np.log(EIV_SIGMA_M_MAX_DEFAULT)))
 
 
@@ -162,8 +183,13 @@ def eiv_is_active(mode):
 
 
 def eiv_hyper_priors(*, free_error_scale=False):
-    """Ordered (label, bounds) of the extra latent-lf hyperparameters."""
+    """Ordered (label, bounds) of the extra latent-lf hyperparameters.
+
+    With QVC_EIV_TAU_Z_FIXED set (EIV_TAU_Z_FIXED not None), eiv_tau_z is left out.
+    """
     priors = list(EIV_HYPER_PRIORS)
+    if EIV_TAU_Z_FIXED is not None:
+        priors = [(label, bounds) for label, bounds in priors if label != EIV_TAU_Z_PARAM]
     if free_error_scale:
         priors.append(EIV_ERR_SCALE_PRIOR)
     return priors
@@ -375,6 +401,18 @@ def _gh_nodes(k):
     return _GH_CACHE[k]
 
 
+def _eiv_tau_z_value(params):
+    """eiv_tau_z of a parameter point: the sampled value, or the fixed one (QVC_EIV_TAU_Z_FIXED)."""
+    if EIV_TAU_Z_FIXED is None:
+        return float(params[EIV_TAU_Z_PARAM])
+    if EIV_TAU_Z_PARAM in params and float(params[EIV_TAU_Z_PARAM]) != EIV_TAU_Z_FIXED:
+        raise ValueError(
+            f"eiv_tau_z is fixed at {EIV_TAU_Z_FIXED:g} (QVC_EIV_TAU_Z_FIXED) but the parameter point "
+            f"has {float(params[EIV_TAU_Z_PARAM]):g}."
+        )
+    return EIV_TAU_Z_FIXED
+
+
 def eiv_lf_conditional(
     params,
     *,
@@ -412,7 +450,7 @@ def eiv_lf_conditional(
     k2 = np.exp(2.0 * float(params.get(EIV_LOG_ERR_SCALE_PARAM, 0.0)))
     tau0 = float(params[EIV_TAU0_PARAM])
     tau_l = float(params[EIV_TAU_LUM_PARAM])
-    tau_z = float(params[EIV_TAU_Z_PARAM])
+    tau_z = _eiv_tau_z_value(params)
 
     g, lnw = _gh_nodes(n_nodes)
     sd = np.sqrt(v_mag)
