@@ -4481,7 +4481,8 @@ EIV_SKIPPED_FORWARD_PRODUCTS = (
     "completeness replay of the forward-model debias (dmi, sigma_dmi, sigma_sel)",
     "plot_completeness_diagnostics (forward-model dmi panels)",
     "forward-model Hubble diagrams, residual CSV and error budget (plot_hubble)",
-    "L2500/M2500 predicted-vs-actual, sigma-tau and residual diagnostics built on forward-model errors and dmi",
+    "forward-model L2500/M2500 predicted-vs-actual (the latent-lf versions are written instead), sigma-tau and residual "
+    "diagnostics built on forward-model errors and dmi",
     "alpha_OX residual panels and debias-impact / redshift-bin summaries",
 )
 
@@ -4547,8 +4548,9 @@ def _run_single_eiv_plots(
         products, df_plot, fit_mask, plot_path, n_params=n_params,
         label="EIV latent-lf joint SN+AGN" if joint else "EIV latent-lf",
         shift_to_agn_scale=not joint, sn_points=sn_points,
+        run_label=f"{'AGN + SN' if joint else 'AGN only'}, EIV latent-lf, {'/'.join(Path(plot_path).parts[-2:])}",
     )
-    print(f"[EIV] Wrote {csv_path}, hubble_diagram_eiv and l2500_eiv.pdf in {plot_path}")
+    print(f"[EIV] Wrote {csv_path}, hubble_diagram_eiv, the L2500 and binned M2500 figures (inversion and predictor) in {plot_path}")
     for key, value in summary.items():
         print(f"[EIV]   {key}: {value}")
     plot_cosmo_corner(None, flat_samples, cosmo_model, z_pivot_sna, z_pivot_agn, show=False,
