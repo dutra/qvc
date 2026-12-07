@@ -252,7 +252,7 @@ def test_run_mcmc_pipeline_default_resume_uses_result_dir(monkeypatch, tmp_path)
         use_full_cov=False,
         resume=True,
         speed="fastest",
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     assert captured["path"] == str(expected)
@@ -320,7 +320,7 @@ def test_run_mcmc_pipeline_explicit_resume_path_bypasses_default(monkeypatch, tm
         use_full_cov=False,
         resume=str(explicit),
         speed="fastest",
-        prefix="unit",
+        prefix="unit", eiv_mode="none"
     )
 
     assert captured["path"] == str(explicit)
@@ -396,7 +396,7 @@ def test_run_mcmc_pipeline_new_checkpoint_writes_fit_object_ids(
         speed="fastest",
         prefix="unit",
         minimal_plots=minimal_plots,
-        compare_sigma_only=compare_sigma_only,
+        compare_sigma_only=compare_sigma_only, eiv_mode="none"
     )
 
     assert len(corner_calls) == (0 if compare_sigma_only else 1)

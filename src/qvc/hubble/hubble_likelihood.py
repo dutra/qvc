@@ -27,6 +27,7 @@ from qvc.hubble.hubble_eiv_lf import (
     eiv_is_active,
     eiv_lf_agn_loglike,
     normalize_eiv_mode,
+    resolve_eiv_mode,
 )
 from qvc.light_curve.posterior_draws import (
     LIGHT_CURVE_LOG_SIGMA_DRAW_COL,
@@ -1159,8 +1160,10 @@ def log_likelihood(theta, *, agn_data, pantheon_data,
                    use_full_cov=False,
                    selection_attenuation_mode="fixed-offset",
                    light_curve_uncertainty_mode="covariance",
-                   eiv_mode=EIV_MODE_NONE,
+                   eiv_mode=None,
                    eiv_free_error_scale=False):
+    # eiv_mode None: the default (latent-lf; none for SN-only fits). "none" gives the forward likelihood.
+    eiv_mode = resolve_eiv_mode(eiv_mode, only_sna=only_sna)
     selection_attenuation_mode = normalize_selection_attenuation_mode(
         selection_attenuation_mode
     )

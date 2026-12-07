@@ -138,6 +138,7 @@ def test_zero_gamma_is_exactly_the_baseline_model_and_likelihood():
             z_pivot_agn=1.5,
             agn_pivot_context=pivot_context,
             only_agn=True,
+            eiv_mode="none",
             **{FLAG: enabled},
         )[0]
 
