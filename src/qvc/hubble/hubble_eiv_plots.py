@@ -407,23 +407,19 @@ def binned_luminosity_line(x, y, *, n_bins=12, lo=2.5, hi=97.5, min_count=None):
     return table, fit
 
 
-def plot_l2500_against_prediction(ax, M_pred_x, M_y, *, sd_x=None, err_y=None, xlabel=L2500_PREDICTED_XLABEL,
-                                  bin_label=r"mean in bins of predicted $L_{2500}$", lims=None):
-    """Draw L2500 (y) against a prediction of L2500 (x) with KDE contours, the 1:1 line and binned means.
+def plot_l2500_against_prediction(ax, M_pred_x, M_y, *, sd_x=None, err_y=None, xlabel=L2500_PREDICTED_XLABEL, lims=None):
+    """Draw L2500 (y) against a prediction of L2500 (x): points, KDE contours, the 1:1 line (the model)
+    and one median error bar in the lower right corner.
 
-    Inputs are absolute magnitudes M_2500 (converted to erg/s here) with
-    optional 1-sigma magnitude errors.  Returns (binned table, line fit) of
-    :func:`binned_luminosity_line` in log10 L2500.
+    Inputs are absolute magnitudes M_2500 (converted to erg/s here) with optional 1-sigma magnitude
+    errors.  By default both axes share one range centered on the data.  Returns (binned table, line fit)
+    of :func:`binned_luminosity_line` in log10 L2500 (the binned means are not drawn).
     """
     from scipy.stats import gaussian_kde
 
     lx = np.asarray(convert_M2500_to_logL2500(np.asarray(M_pred_x, dtype=float)))
     ly = np.asarray(convert_M2500_to_logL2500(np.asarray(M_y, dtype=float)))
-    X, Y = 10.0**lx, 10.0**ly
-    xerr = None if sd_x is None else np.vstack([X - 10.0 ** (lx - 0.4 * np.asarray(sd_x)), 10.0 ** (lx + 0.4 * np.asarray(sd_x)) - X])
-    yerr = None if err_y is None else np.vstack([Y - 10.0 ** (ly - 0.4 * np.asarray(err_y)), 10.0 ** (ly + 0.4 * np.asarray(err_y)) - Y])
-    ax.errorbar(X, Y, xerr=xerr, yerr=yerr, fmt="o", ms=3, mfc=(0, 0, 0, 0.35), mec="none", ecolor=(0.2, 0.2, 0.2, 0.06),
-                elinewidth=0.6, zorder=1, label="AGN")
+    ax.scatter(10.0**lx, 10.0**ly, s=6, color=(0, 0, 0, 0.4), edgecolors="none", zorder=1, label="AGN", rasterized=True)
     if lx.size >= 20:
         kde = gaussian_kde(np.vstack([lx, ly]))
         qx, qy = np.quantile(lx, [0.01, 0.99]), np.quantile(ly, [0.01, 0.99])
@@ -431,17 +427,21 @@ def plot_l2500_against_prediction(ax, M_pred_x, M_y, *, sd_x=None, err_y=None, x
         gy = np.linspace(qy[0] - 0.1 * np.ptp(qy), qy[1] + 0.1 * np.ptp(qy), 160)
         GX, GY = np.meshgrid(gx, gy)
         Z = kde(np.vstack([GX.ravel(), GY.ravel()])).reshape(GX.shape)
-        ax.contour(10.0**GX, 10.0**GY, Z, levels=_kde_levels(Z), colors="tab:blue", linewidths=(2.2, 2.8), zorder=4)
+        ax.contour(10.0**GX, 10.0**GY, Z, levels=_kde_levels(Z), colors="tab:blue", linewidths=(2.6, 3.2), zorder=4)
     table, fit = binned_luminosity_line(lx, ly)
     if lims is None:
         both = np.concatenate([lx, ly])
-        lims = (10.0 ** (np.percentile(both, 0.5) - 0.3), 10.0 ** (np.percentile(both, 99.5) + 0.3))
-    ax.plot(lims, lims, color="m", lw=2, zorder=8, label="1:1")
-    if len(table):
-        ax.errorbar(10.0 ** table["x_mean"], 10.0 ** table["y_mean"],
-                    yerr=[10.0 ** table["y_mean"] - 10.0 ** (table["y_mean"] - table["y_mean_err"]),
-                          10.0 ** (table["y_mean"] + table["y_mean_err"]) - 10.0 ** table["y_mean"]],
-                    fmt="o", color="tab:orange", mec="k", ms=7, capsize=2, zorder=10, label=bin_label)
+        lo, hi = np.percentile(both, [0.5, 99.5])
+        center, half = 0.5 * (lo + hi), 0.5 * (hi - lo) + 1.2
+        lims = (10.0 ** (center - half), 10.0 ** (center + half))
+    ax.plot(lims, lims, color="m", lw=2, zorder=8, label="model")
+    ex = 0.4 * float(np.nanmedian(sd_x)) if sd_x is not None else 0.0
+    ey = 0.4 * float(np.nanmedian(err_y)) if err_y is not None else 0.0
+    if ex > 0 or ey > 0:
+        llo, lhi = np.log10(lims[0]), np.log10(lims[1])
+        cx, cy = 10.0 ** (lhi - 0.11 * (lhi - llo)), 10.0 ** (llo + 0.11 * (lhi - llo))
+        ax.errorbar([cx], [cy], xerr=[[cx - cx * 10.0**-ex], [cx * 10.0**ex - cx]], yerr=[[cy - cy * 10.0**-ey], [cy * 10.0**ey - cy]],
+                    fmt="o", color="k", ms=4, elinewidth=1.2, capsize=3, zorder=12, label="median error")
     ax.set_xscale("log")
     ax.set_yscale("log")
     ax.set_xlim(lims)
@@ -467,12 +467,12 @@ def write_eiv_l2500_figure(products, fit_mask, plot_path, *, title):
     fit_mask = np.asarray(fit_mask, dtype=bool)
     fit_mask = fit_mask & np.isfinite(products["L_from_variability"]) & np.isfinite(products["L_hat_median"])
     with plt.style.context(STYLE_FILE):
-        fig, ax = plt.subplots(figsize=(7.5, 7.0))
+        fig, ax = plt.subplots(figsize=(8, 6))
         table, fit = plot_l2500_against_prediction(
             ax, products["L_from_variability"][fit_mask], products["L_hat_median"][fit_mask],
             sd_x=products["sd_L_from_variability"][fit_mask], err_y=products["sd_L_given_m_meas"][fit_mask])
-        ax.legend(loc="lower left", bbox_to_anchor=(0.0, 1.0), ncol=3, frameon=False, fontsize=10)
-        fig.tight_layout(rect=(0, 0, 1, 0.93))
+        ax.legend(loc="upper left")
+        fig.tight_layout(rect=(0, 0, 1, 0.95))
         text = f"{title}, N = {int(fit_mask.sum()):,} AGN"
         fig.text(0.01, 0.99, text, weight="bold", fontsize=min(11.0, 900.0 / max(len(text), 1)), ha="left", va="top")
         fig.savefig(os.path.join(plot_path, EIV_L2500_FILENAME))
