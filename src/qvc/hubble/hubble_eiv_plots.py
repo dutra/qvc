@@ -15,7 +15,9 @@ likelihood's completeness-map debiasing has no meaning in that mode):
 * the luminosity predicted from the variability alone, p(L | x_i, z_i, in sample)
   (hubble_eiv_lf.eiv_luminosity_from_variability, at the posterior-median
   parameters), the x axis of the L2500 figure, with E[L | m, z] (posterior
-  median over at most ``max_draws`` evenly spaced draws) on the y axis.
+  median over at most ``max_draws`` evenly spaced draws) on the y axis;
+* the fitted relation evaluated at the measured variability, M_relation =
+  M0 + alpha s_obs + beta t_obs (posterior-median parameters).
 """
 
 from __future__ import annotations
@@ -55,6 +57,8 @@ EIV_RESIDUAL_COLUMN_DOCS = {
     "sd_L_given_m_meas": "sd(L | m, z) with sigma_M = 0 (e_m, lensing, redshift error only)",
     "L_from_variability": "mean of p(L | x_obs, z, in sample): absolute magnitude predicted from the variability alone (posterior-median parameters; luminosity prior = the fit sample's p(L | m_j, z_j) near z, own object left out); x axis of the L2500 figure",
     "sd_L_from_variability": "standard deviation of p(L | x_obs, z, in sample)",
+    "M_relation": "M0 + alpha s_obs + beta t_obs at the posterior-median parameters: the fitted relation evaluated at the measured variability; unbiased against the true magnitude (E[M_relation | true M] = true M), not a per-object luminosity estimate",
+    "M_relation_err_lc": "light-curve error of M_relation, sqrt(alpha^2 C_ss + beta^2 C_tt + 2 alpha beta C_st) (intrinsic scatter not included)",
 }
 _EIV_OBJECT_INPUTS = ("z", "apparent_mag_2500", "apparent_mag_2500_err", "completeness_m_2500", "log_sigma_uv", "log_tau_uv_rf",
                       "log_sigma_uv_std_psd", "log_tau_uv_rf_std_psd", "log_sigma_uv_log_tau_uv_rf_cov_psd")
@@ -178,6 +182,13 @@ def eiv_posterior_hubble_products(
     )
     out["L_from_variability"] = pred["mean"]
     out["sd_L_from_variability"] = pred["sd"]
+    a, b = float(med_params["alpha_agn"]), float(med_params["beta_agn"])
+    s_obs = np.asarray(data["log_sigma_uv"], dtype=float) - float(pivots[0])
+    t_obs = np.asarray(data["log_tau_uv_rf"], dtype=float) - float(pivots[1])
+    out["M_relation"] = float(med_params["M0_agn"]) + a * s_obs + b * t_obs
+    out["M_relation_err_lc"] = np.sqrt(a * a * np.asarray(data["log_sigma_uv_std_psd"], dtype=float) ** 2
+                                       + b * b * np.asarray(data["log_tau_uv_rf_std_psd"], dtype=float) ** 2
+                                       + 2 * a * b * np.asarray(data["log_sigma_uv_log_tau_uv_rf_cov_psd"], dtype=float))
     out["mu_obj_edge_mass"] = dist["edge_mass"]
     for key, value in list(out.items()):
         if isinstance(value, np.ndarray) and value.shape == (z.size,):
@@ -186,6 +197,7 @@ def eiv_posterior_hubble_products(
             out[key] = full
     out["n_without_inputs"] = int((~valid).sum())
     out["median_params"] = med_params
+    out["pivots"] = (float(pivots[0]), float(pivots[1]))
     out["model_curve"] = lambda zz: _cosmology(cosmo_model, med_params).distmod(np.asarray(zz)).value
     return out
 

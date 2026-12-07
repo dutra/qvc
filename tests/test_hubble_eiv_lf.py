@@ -383,7 +383,13 @@ def test_eiv_posterior_products_and_binned_errors(tmp_path):
     assert (tmp_path / "hubble_diagram_eiv.png").exists() and (tmp_path / "eiv_hubble_binned_residuals.csv").exists()
     import pandas as pd
     written = pd.read_csv(csv)
-    assert "M_pred_median" not in written and {"mu_obj", "mu_obj_err", "resid", "L_from_variability"} <= set(written)
+    assert "M_pred_median" not in written
+    assert {"mu_obj", "mu_obj_err", "resid", "L_from_variability", "M_relation", "M_relation_err_lc"} <= set(written)
+    np.testing.assert_allclose(
+        prod["M_relation"],
+        prod["median_params"]["M0_agn"] + prod["median_params"]["alpha_agn"] * (data["log_sigma_uv"] - PIVOTS[0])
+        + prod["median_params"]["beta_agn"] * (data["log_tau_uv_rf"] - PIVOTS[1]))
+    assert np.all(prod["M_relation_err_lc"] > 0)
     assert (tmp_path / "l2500_eiv.pdf").exists() and np.all(prod["sd_L_from_variability"] > 0)
     assert "l2500_binned_slope_vs_prediction" in summary
     t = binned_residual_table(prod["z"], prod["resid"], prod["mu_obj_err"], edges=(0.5, 1.0, 1.5, 2.0, 3.0))
