@@ -70,7 +70,7 @@ EIV_LATEX_LABELS = {
     EIV_LOG_ERR_SCALE_PARAM: r"$\ln k_{\rm err}$",
 }
 
-EIV_TAU_LUM_PIVOT = -25.0  # L_ref (mag)
+EIV_TAU_LUM_PIVOT = -24.0  # L_ref (mag)
 EIV_DEFAULT_NODES = 24
 EIV_DEFAULT_LF_MODEL = "wang2026_type1_lade_a"
 EIV_ALPHA_NU_MEAN = -0.5  # parent continuum slope of the completeness mock

@@ -248,6 +248,26 @@ def test_model_without_redshift_term_equals_earlier_model_at_tau_z_zero():
     np.testing.assert_allclose(ll, _conditional_with_tau_z(TRUTH, 0.0, zeta, **inputs), rtol=0, atol=1e-12)
     assert np.max(np.abs(ll - _conditional_with_tau_z(TRUTH, -0.6, zeta, **inputs))) > 1e-3
 
+def test_luminosity_pivot_is_a_reparametrization_of_tau0(monkeypatch):
+    """Moving L_ref by d equals shifting tau0 by tau_L * d; the pivot is -24 mag."""
+    assert E.EIV_TAU_LUM_PIVOT == -24.0
+    rng = np.random.default_rng(11)
+    n = 200
+    table = np.zeros((1, 400))
+    kw = dict(
+        dm_obs=rng.normal(-24.5, 1.0, n), m_att=np.full(n, 20.0), v_mag=np.full(n, 0.04),
+        s_obs=rng.normal(0, 0.2, n), t_obs=rng.normal(0, 0.3, n),
+        var_s=np.full(n, 0.01), var_t=np.full(n, 0.02), cov_st=np.full(n, 0.005),
+        lnpsi_table=table, u0=10.0, du=0.05,
+    )
+    reference = E.eiv_lf_conditional(dict(TRUTH), **kw)
+    d = -1.0
+    monkeypatch.setattr(E, "EIV_TAU_LUM_PIVOT", E.EIV_TAU_LUM_PIVOT + d)
+    shifted = dict(TRUTH)
+    shifted[E.EIV_TAU0_PARAM] = TRUTH[E.EIV_TAU0_PARAM] + TRUTH[E.EIV_TAU_LUM_PARAM] * d
+    np.testing.assert_allclose(E.eiv_lf_conditional(shifted, **kw), reference, atol=1e-10)
+
+
 def test_log_likelihood_eiv_ignores_selection_and_prefers_truth():
     data = _mock(n=2500)
     ctx = _pivot_context()
