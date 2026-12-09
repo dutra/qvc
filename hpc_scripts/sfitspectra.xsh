@@ -595,6 +595,16 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
+    "--map-starts",
+    type=positive_int,
+    default=argparse.SUPPRESS,
+    help=(
+        "Pass --map-starts N to fit_spectra_jaxsedfit_joint.py (number of MAP starts, "
+        "lowest final loss kept; 1 = single-start MAP). Absent: not passed (the "
+        "fitter's default, 3 starts; on --resume, the resumed run's value)."
+    ),
+)
+parser.add_argument(
     "--pjrt-nproc",
     type=positive_int,
     default=argparse.SUPPRESS,
@@ -755,6 +765,7 @@ fresh_run_options = (
     "--allow-missing-reference-chi2",
     "--xla-memory-saving",
     "--fit-method",
+    "--map-starts",
     "--pjrt-nproc",
 )
 fresh_run_option_was_explicit = any(
@@ -930,6 +941,10 @@ if getattr(cli_args, "fit_method", None) is not None:
     if fit_script != "fit_spectra_jaxsedfit_joint.py":
         parser.error("--fit-method is supported only with fit_spectra_jaxsedfit_joint.py")
     joint_prediction_args.extend(["--fit-method", cli_args.fit_method])
+if getattr(cli_args, "map_starts", None) is not None:
+    if fit_script != "fit_spectra_jaxsedfit_joint.py":
+        parser.error("--map-starts is supported only with fit_spectra_jaxsedfit_joint.py")
+    joint_prediction_args.extend(["--map-starts", str(cli_args.map_starts)])
 pjrt_nproc = getattr(cli_args, "pjrt_nproc", None)
 if pjrt_nproc is not None:
     if fit_script != "fit_spectra_jaxsedfit_joint.py":
