@@ -24,7 +24,16 @@ class BinnedChiSquaredResult:
 
 
 def gap_aligned_bins(times, bin_width=365.0, gap_threshold=180.0):
-    """Build annual bins, restarting after the first large seasonal gap."""
+    """Build annual bins, restarting after the first large seasonal gap.
+
+    The bins of the first cluster start half a bin before its first epoch and
+    those after the first gap larger than ``gap_threshold`` half a bin before
+    the first epoch after it. If that restart edge would fall at or before the
+    last epoch of the first cluster (a gap shorter than half a bin), it is put
+    at the middle of the gap instead, so that the edges always increase and
+    no epoch of the first cluster moves into the next bin. Otherwise the edges
+    are unchanged.
+    """
 
     times = np.sort(np.asarray(times, dtype=float))
     if len(times) == 0:
@@ -41,6 +50,8 @@ def gap_aligned_bins(times, bin_width=365.0, gap_threshold=180.0):
             bin_edges.append(start_time)
             start_time += bin_width
         start_time = times[large_gaps[0] + 1] - bin_width / 2.0
+        if start_time <= first_cluster_end:
+            start_time = 0.5 * (first_cluster_end + times[large_gaps[0] + 1])
     else:
         start_time = times[0] - bin_width / 2.0
 
@@ -255,3 +266,114 @@ def compute_variability_metrics_for_flat_row(row, *, bands=None):
         errs_by_band,
         bands=bands,
     )
+
+
+# ---------------------------------------------------------------------------
+# Gate statistic on a chosen set of surveys (e.g. G_S: SDSS g epochs only)
+# ---------------------------------------------------------------------------
+GATE_CLIP_HALF_WINDOW_DAYS = 30.0
+GATE_CLIP_MIN_NEIGHBORS = 8
+GATE_CLIP_THRESHOLD = 3.0
+
+
+@dataclass(frozen=True)
+class GateStatisticResult:
+    """Binned reduced chi-squared of one band on the selected epochs.
+
+    ``G`` is NaN when fewer than two bins hold epochs. ``times``, ``mags`` and
+    ``errs`` are the epochs that entered the statistic (time ordered, after the
+    outlier clip); the selection-probability tables use exactly these.
+    """
+
+    G: float
+    chi_sq: float
+    n_raw: int
+    n_clipped: int
+    n_used: int
+    n_bins: int
+    dof: int
+    median_mag: float
+    times: np.ndarray
+    mags: np.ndarray
+    errs: np.ndarray
+
+
+def gate_epochs(times, mags, errs, *, clip=True, half_window_days=GATE_CLIP_HALF_WINDOW_DAYS,
+                min_neighbors=GATE_CLIP_MIN_NEIGHBORS, threshold=GATE_CLIP_THRESHOLD):
+    """Epochs entering the gate statistic: finite time, magnitude and error with error > 0, time ordered (stable),
+    then (``clip=True``) without the isolated outliers of
+    :func:`qvc.light_curve.multiband_generate_lc.rolling_photometric_outlier_mask` computed on these epochs alone.
+
+    Returns (times, mags, errs, n_raw, n_clipped), n_raw counting the valid epochs before the clip.
+    """
+    t = np.asarray(times, dtype=float)
+    m = np.asarray(mags, dtype=float)
+    e = np.asarray(errs, dtype=float)
+    ok = np.isfinite(t) & np.isfinite(m) & np.isfinite(e) & (e > 0)
+    t, m, e = t[ok], m[ok], e[ok]
+    order = np.argsort(t, kind="mergesort")
+    t, m, e = t[order], m[order], e[order]
+    n_raw = int(t.size)
+    if not clip or t.size == 0:
+        return t, m, e, n_raw, 0
+    from qvc.light_curve.multiband_generate_lc import rolling_photometric_outlier_mask
+
+    rej = rolling_photometric_outlier_mask(
+        t, m, e, half_window_days=half_window_days, min_neighbors=min_neighbors, threshold=threshold
+    )
+    return t[~rej], m[~rej], e[~rej], n_raw, int(rej.sum())
+
+
+def gate_statistic(times, mags, errs, *, clip=True, bin_width=365.0, gap_threshold=180.0, **clip_kwargs):
+    """Gate statistic of one band: :func:`compute_binned_chi_squared` on :func:`gap_aligned_bins` of the epochs of
+    :func:`gate_epochs`, as a reduced chi-squared (chi^2 / (n_bins - 1)).
+
+    The caller chooses the epochs (band, surveys); see :func:`gate_statistic_from_table` for a light-curve table.
+    """
+    t, m, e, n_raw, n_clip = gate_epochs(times, mags, errs, clip=clip, **clip_kwargs)
+    med = float(np.median(m)) if t.size else np.nan
+    G, chi_sq, n_bins = np.nan, np.nan, 0
+    if t.size >= 2:
+        r = compute_binned_chi_squared(t, m, e, gap_aligned_bins(t, bin_width=bin_width, gap_threshold=gap_threshold))
+        G, chi_sq, n_bins = float(r.chi_sq_red), float(r.chi_sq), int(r.n_valid_bins)
+    return GateStatisticResult(
+        G=G, chi_sq=chi_sq, n_raw=n_raw, n_clipped=n_clip, n_used=int(t.size), n_bins=n_bins,
+        dof=max(n_bins - 1, 0), median_mag=med, times=t, mags=m, errs=e,
+    )
+
+
+def select_epochs(table, *, band="g", surveys=None, band_col="band", survey_col="survey"):
+    """Rows of a light-curve table in ``band`` (None: any band) and, if ``surveys`` is given, in those surveys
+    (case-insensitive names, e.g. ``("sdss",)`` for the SDSS-only statistic G_S)."""
+    mask = np.ones(len(table), dtype=bool)
+    if band is not None:
+        mask &= np.asarray(table[band_col]).astype(str) == str(band)
+    if surveys is not None:
+        if isinstance(surveys, str):
+            surveys = (surveys,)
+        wanted = {str(s).strip().lower() for s in surveys}
+        mask &= np.isin(np.char.lower(np.asarray(table[survey_col]).astype(str)), sorted(wanted))
+    return table[mask]
+
+
+def gate_statistic_from_table(table, *, band="g", surveys=None, object_col="object_id", time_col="time",
+                              mag_col="mag", err_col="magerr", band_col="band", survey_col="survey", clip=True,
+                              **kwargs):
+    """Per-object gate statistic of a long light-curve table (one row per epoch; the column names of
+    :mod:`qvc.light_curve.multiband_generate_lc` by default: object_id, band, survey, time, mag, magerr).
+
+    ``surveys=("sdss",)`` gives G_S, the SDSS-only statistic; ``surveys=None`` uses every survey in ``band``.
+    Returns {object_id (str): :class:`GateStatisticResult`} for the objects with at least one selected row.
+    """
+    sub = select_epochs(table, band=band, surveys=surveys, band_col=band_col, survey_col=survey_col)
+    ids = np.asarray(sub[object_col]).astype(str)
+    t = np.asarray(sub[time_col], dtype=float)
+    m = np.asarray(sub[mag_col], dtype=float)
+    e = np.asarray(sub[err_col], dtype=float)
+    order = np.argsort(ids, kind="mergesort")
+    ids, t, m, e = ids[order], t[order], m[order], e[order]
+    uniq, start = np.unique(ids, return_index=True)
+    stop = np.append(start[1:], ids.size)
+    return {
+        oid: gate_statistic(t[a:b], m[a:b], e[a:b], clip=clip, **kwargs) for oid, a, b in zip(uniq, start, stop)
+    }
