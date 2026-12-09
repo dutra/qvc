@@ -141,3 +141,40 @@ def test_rejects_unknown_options(data):
         J.EivJaxLikelihood(static, "FlatLambdaCDM", precision="float16")
     with pytest.raises(ValueError):
         J.EivJaxLikelihood(static, "FlatLambdaCDM", distance_mode="other")
+
+
+@pytest.mark.parametrize("tau_z_setting", [0.0, 0.35, None])  # None = free (QVC_EIV_TAU_Z_FIXED=free)
+@pytest.mark.parametrize("model,extra", [MODELS[0], MODELS[2]])
+def test_float64_equals_numpy_tau_z_fixed_and_free(data, monkeypatch, model, extra, tau_z_setting):
+    """JAX float64 likelihood = numpy #35 likelihood (no sigma_M, tau_z fixed or free) at several points."""
+    monkeypatch.setattr(E, "EIV_TAU_Z_FIXED", tau_z_setting)
+    _, labels, _ = get_model_params(model, only_agn=True, eiv_mode="latent-lf", prior_profile=PROFILE)
+    assert "log_f" not in labels
+    assert (E.EIV_TAU_Z_PARAM in labels) == (tau_z_setting is None)
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    lik = J.EivJaxLikelihood(static, model, distance_mode="numpy_grid")
+    f = lik.loglike_vector(labels)
+    truth = dict(TRUTH)
+    if tau_z_setting is None:
+        truth[E.EIV_TAU_Z_PARAM] = -0.4
+    theta0 = _theta(truth, {"H0": 72.0, "Om0": 0.31, **extra}, labels)
+    rng = np.random.default_rng(7)
+    cls = {"FlatLambdaCDM": FlatLambdaCDM, "FlatwCDM": FlatwCDM, "Flatw0waCDM": Flatw0waCDM}[model]
+    for k in range(4):
+        theta = theta0 * (1.0 + (0.0 if k == 0 else 1e-2) * rng.standard_normal(theta0.size))
+        assert abs(_numpy_ll(data, model, theta) - float(f(theta))) < 1e-8
+        p = {lab: float(v) for lab, v in zip(labels, theta)}
+        cosmo = cls(H0=p["H0"], Om0=p["Om0"], **{k_: p[k_] for k_ in extra})
+        mu, sl, sz = E.eiv_distance_terms(data["z"], data["z_err"], cosmo)
+        ref = E.eiv_lf_conditional(p, **E._eiv_inputs(p, data, mu_cosmo=mu, sigma_lens=sl, sigma_mu_z=sz,
+                                                       pivots=_pivot_context().values))
+        per_obj, valid = lik.per_object_from_distances(p, mu, sl, sz)
+        assert bool(valid)
+        np.testing.assert_allclose(np.asarray(per_obj), ref, rtol=0, atol=1e-11)
+    # the tau_z term matters (so the equality above tests it)
+    if tau_z_setting != 0.0:
+        monkeypatch.setattr(E, "EIV_TAU_Z_FIXED", 0.0)
+        lab0 = [lab for lab in labels if lab != E.EIV_TAU_Z_PARAM]
+        th0 = np.array([dict(zip(labels, theta0))[lab] for lab in lab0])
+        f0 = J.EivJaxLikelihood(static, model, distance_mode="numpy_grid").loglike_vector(lab0)
+        assert abs(float(f0(th0)) - float(f(theta0))) > 1.0

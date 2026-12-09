@@ -135,16 +135,14 @@ def jax_distmod(z, cosmo_model, H0, Om0, w0=-1.0, wa=0.0):
 def eiv_static_inputs(agn_data, pivots):
     """Per-object arrays of the latent-lf likelihood that do not depend on the parameters (numpy, float64).
 
-    Built with the numpy likelihood's own :func:`qvc.hubble.hubble_eiv_lf._eiv_inputs` (mu = 0, no sigma_M),
-    so selection, pivots, table and row weights cannot drift from the numpy path.
+    Built with the numpy likelihood's own :func:`qvc.hubble.hubble_eiv_lf._eiv_inputs` (mu = 0), so
+    selection, pivots, table, row weights and the redshift variable zeta of the tau_z term cannot drift from
+    the numpy path.
     """
     z = np.asarray(agn_data["z"], dtype=float)
     z_err = np.asarray(agn_data["z_err"], dtype=float)
     zeros = np.zeros(z.size)
-    inp = E._eiv_inputs(
-        {"log_f": 0.0}, agn_data, mu_cosmo=zeros, sigma_lens=zeros, sigma_mu_z=zeros, pivots=pivots,
-        include_sigma_m=False,
-    )
+    inp = E._eiv_inputs({}, agn_data, mu_cosmo=zeros, sigma_lens=zeros, sigma_mu_z=zeros, pivots=pivots)
     m_err = np.asarray(agn_data["apparent_mag_2500_err"], dtype=float)
     j, fz = inp["lnpsi_rows"]
     has_err = np.isfinite(z_err) & (z_err > 0.0)
@@ -164,6 +162,7 @@ def eiv_static_inputs(agn_data, pivots):
         var_s=np.asarray(inp["var_s"], dtype=float),
         var_t=np.asarray(inp["var_t"], dtype=float),
         cov_st=np.asarray(inp["cov_st"], dtype=float),
+        zeta=np.asarray(inp["zeta"], dtype=float),
         lnpsi_table=np.asarray(inp["lnpsi_table"]).astype(float),
         row_j=np.asarray(j, dtype=np.int64),
         row_f=np.asarray(fz, dtype=float),
@@ -179,10 +178,15 @@ class EivJaxLikelihood:
     """Jit-able latent-lf log-likelihood (AGN-only term) for one data set and one cosmology model.
 
     ``loglike(params)`` takes a dict of scalars with the labels of ``get_model_params`` (M0_agn, alpha_agn,
-    beta_agn, log_f, H0, Om0, [w0, [wa]], eiv_log_eta, eiv_tau0, eiv_tau_lum, eiv_log_tau_std,
+    beta_agn, H0, Om0, [w0, [wa]], eiv_log_eta, eiv_tau0, eiv_tau_lum, eiv_log_tau_std, [eiv_tau_z],
     [eiv_log_err_scale]) and returns the sum over objects of ln p(x_obs | m, z) (float64), -inf where the
     numpy code returns -inf inside the prior box (|alpha| < 1e-3, early-DE guard, non-positive-definite
     covariance).  Prior bounds are not checked here (the sampler keeps the points inside the box).
+
+    As in the numpy likelihood, there is no magnitude scatter term (sigma_M), and the redshift term tau_z of
+    the mean log timescale follows ``QVC_EIV_TAU_Z_FIXED`` (read at construction from
+    ``hubble_eiv_lf.EIV_TAU_Z_FIXED``): fixed at 0 by default, fixed at a number, or sampled
+    (``eiv_tau_z`` in ``params``) when it is ``free``.
     """
 
     def __init__(
@@ -205,6 +209,7 @@ class EivJaxLikelihood:
         self.early_de_guard = bool(early_de_guard)
         self.precision = precision
         self.distance_mode = distance_mode
+        self.tau_z_fixed = E.EIV_TAU_Z_FIXED  # None: eiv_tau_z is a parameter
         bd = jnp.float64 if precision == "float64" else jnp.float32  # objects x nodes bulk
         self.bd = bd
         g, lnw = E._gh_nodes(n_nodes)
@@ -222,7 +227,7 @@ class EivJaxLikelihood:
             self.interp_grid = (jnp.asarray(nodes), jnp.asarray(z_all))
         # per-object vectors: float64
         self.v = {k: jnp.asarray(np.asarray(static[k], dtype=float)) for k in
-                  ("z", "z_lo", "z_hi", "has_z_err", "m", "m_err2", "s_obs", "t_obs", "var_s", "var_t", "cov_st")}
+                  ("z", "z_lo", "z_hi", "has_z_err", "m", "m_err2", "s_obs", "t_obs", "var_s", "var_t", "cov_st", "zeta")}
         u0, du = float(static["u0"]), float(static["du"])
         # table coordinate of m_att formed in float64, then cast
         self.a_tab = jnp.asarray((np.asarray(static["m_att"], dtype=float) - u0) / du, dtype=bd)
@@ -279,9 +284,12 @@ class EivJaxLikelihood:
         k2 = jnp.exp(2.0 * params.get(E.EIV_LOG_ERR_SCALE_PARAM, 0.0))
         tau0 = params[E.EIV_TAU0_PARAM]
         tau_l = params[E.EIV_TAU_LUM_PARAM]
-        sigma_m2 = jnp.exp(2.0 * params["log_f"])
         v = self.v
-        v_mag = sigma_m2 + v["m_err2"] + sigma_lens**2 + sigma_mu_z**2
+        if self.tau_z_fixed is None:
+            tau_z = params[E.EIV_TAU_Z_PARAM]
+        else:
+            tau_z = self.tau_z_fixed
+        v_mag = v["m_err2"] + sigma_lens**2 + sigma_mu_z**2
         dm_obs = v["m"] - mu
         sd = jnp.sqrt(v_mag).astype(bd)
         # Per-object terms in float64: the 2x2 covariance of (s, t) given L, its log-determinant, and the
@@ -296,7 +304,7 @@ class EivJaxLikelihood:
         det_safe = jnp.where(det > 0.0, det, 1.0)
         c_st = s_st / s_tt
         ln_norm = -0.5 * jnp.log(det_safe) - _LOG_2PI
-        tbar0 = tau0 + tau_l * (dm_obs - E.EIV_TAU_LUM_PIVOT)  # tbar at offs = 0
+        tbar0 = tau0 + tau_l * (dm_obs - E.EIV_TAU_LUM_PIVOT) + tau_z * v["zeta"]  # tbar at offs = 0
         rt0 = v["t_obs"] - tbar0  # rt = rt0 - tau_l offs
         rs0 = v["s_obs"] - (dm_obs - M0 - beta * tbar0) / alpha  # rs = rs0 + (ratio tau_l - 1 / alpha) offs
         rc0 = rs0 - c_st * rt0
