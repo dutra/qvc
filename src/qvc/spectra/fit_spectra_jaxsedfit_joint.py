@@ -2655,6 +2655,7 @@ def _base_result(rec, args, *, execution_mode, resumed_from_path=""):
     )
     result.update(empty_joint_chi2_summary())
     result.update(empty_spectral_component_fraction_summary())
+    result.update(empty_map_starts_columns(_map_start_count(args)))
     result.update(empty_psf_agn_fraction_summary())
     result.update(empty_band_component_fraction_summary())
     result.update(empty_host_2500_psf_summary())
@@ -2743,6 +2744,11 @@ def initialization_spectrum_figure_path(fig_dir, rec, stage):
 
 DEFAULT_MAP_STARTS = 3
 MAP_START_SEED_STEP = 10
+MAP_STARTS_ALL_NONFINITE_MESSAGE = (
+    "every MAP start ended with a non-finite loss; start 0 was kept and the row is not a good fit"
+)
+# How many bundles of a --resume directory are read to learn the run's --map-starts.
+_RESUME_MAP_STARTS_PROBE = 20
 
 
 def _positive_map_starts(value):
@@ -2752,72 +2758,141 @@ def _positive_map_starts(value):
     return number
 
 
-def resolve_map_seeds(args):
-    """MAP start seeds of a run, or None for the single-start MAP.
+def _map_start_count(args):
+    """--map-starts of a run (DEFAULT_MAP_STARTS when not set)."""
+    value = getattr(args, "map_starts", None)
+    return DEFAULT_MAP_STARTS if value is None else int(value)
 
-    --map-starts N gives the seeds --seed + 10 * i (3, 13, 23 for the defaults).
-    N = 1 returns None, so the fitter's own fit_map runs unchanged.
+
+def resume_map_starts(resume_dir):
+    """--map-starts recorded in the bundles of a --resume directory; 1 when none is recorded.
+
+    Runs made before several MAP starts became the default record no "map_starts", and
+    their MAP had one start, so a resume refits its fallback rows with one start too.
     """
-    n_starts = int(getattr(args, "map_starts", DEFAULT_MAP_STARTS))
-    if n_starts <= 1:
-        return None
-    seed = int(getattr(args, "seed", 3))
-    return [seed + MAP_START_SEED_STEP * i for i in range(n_starts)]
+    for path in sorted(Path(resume_dir).glob("*_samples.h5"))[:_RESUME_MAP_STARTS_PROBE]:
+        try:
+            record = read_hdf5_provenance(path)
+        except (OSError, ValueError):
+            continue
+        parsed = ((record or {}).get("module") or {}).get("parsed_args")
+        if not isinstance(parsed, dict):
+            continue
+        value = parsed.get("map_starts")
+        return int(value) if isinstance(value, int) and value >= 1 else 1
+    return 1
+
+
+def empty_map_starts_columns(n_starts):
+    """Catalog columns of the MAP starts, NaN-filled (single start, resumed or failed rows)."""
+    out = {"map_best_start": np.nan, "map_best_seed": np.nan, "map_all_starts_nonfinite": False}
+    out.update({f"map_loss_start{i}": np.nan for i in range(max(1, int(n_starts)))})
+    return out
+
+
+def _final_map_loss(map_result):
+    losses = np.asarray(map_result.get("losses", []), dtype=float).ravel()
+    return float(losses[-1]) if losses.size else np.nan
+
+
+def _jaxsedfit_core():
+    try:
+        import jaxsedfit.fitting.core as core
+    except ImportError:  # flat jaxsedfit package layout
+        import jaxsedfit.core as core
+    return core
+
+
+def reusing_svi_steps(updates):
+    """A drop-in for jaxsedfit's ``core._run_svi_steps`` that reuses one jit-compiled
+    SVI step per model between MAP starts (``updates`` maps model name to the step).
+
+    The model and the data are the same for every start; only the starting values and
+    the random key differ, and those enter through ``svi.init``, not the step.
+    """
+
+    def run_svi_steps(svi, rng_key, num_steps, *, progress_bar=False):
+        import jax
+        from numpyro.infer.svi import SVIRunResult
+
+        state = svi.init(rng_key)
+        name = svi.model.__name__
+        update = updates.get(name)
+        if update is None:
+            update = updates[name] = jax.jit(svi.update)
+        steps = range(int(num_steps))
+        if progress_bar:
+            from tqdm.auto import trange
+
+            steps = trange(int(num_steps))
+        losses = []
+        for _ in steps:
+            state, loss = update(state)
+            losses.append(loss)
+        losses = jax.numpy.stack(losses) if losses else jax.numpy.zeros((0,))
+        return SVIRunResult(svi.get_params(state), state, losses)
+
+    return run_svi_steps
 
 
 def enable_map_starts(fitter, seeds):
     """Make ``fitter.fit_map`` run once per seed and keep the start with the lowest final loss.
 
-    The loss is the negative log posterior of the MAP optimization. Everything after
-    the MAP (NUTS, prediction) uses the unchanged ``inference.seed``. The compiled
-    optimizer step of each MAP stage is reused between starts: the model and the
-    data are the same, only the starting values and the random key differ.
-    Per-start losses and scalar parameters are kept in ``fitter.qvc_map_starts``.
+    The loss is the negative log posterior of the MAP optimization. A start with a
+    non-finite final loss (or no steps) is never preferred; when every start is
+    non-finite, start 0 is kept and ``all_nonfinite`` is set (the row is then marked
+    as failed by run_one_fit). Everything after the MAP uses the unchanged
+    ``inference.seed``. With plot_init, the starts run without plotting and the kept
+    start is run once more with plotting, so the initialization figures and the
+    ``init_*`` attributes describe the kept start.
+
+    This relies on private jaxsedfit internals: ``core._run_svi_steps`` (the SVI step
+    loop of every MAP stage, replaced during the starts), ``JAXSEDFit._reset_fit_state``
+    and ``JAXSEDFit._make_result``, and on ``fit``, ``fit_laplace`` and ``fit_nuts``
+    calling ``self.fit_map`` with keyword arguments. Checked against jaxsedfit 041f51f
+    (flat layout) and the package layout (``jaxsedfit.fitting.core``).
     """
-    import jax
-    from numpyro.infer.svi import SVIRunResult
-
-    try:
-        import jaxsedfit.fitting.core as core
-    except ImportError:  # flat jaxsedfit package layout
-        import jaxsedfit.core as core
-
+    core = _jaxsedfit_core()
+    seeds = [int(seed) for seed in seeds]
     single_fit_map = fitter.fit_map
 
     def fit_map(*args, **kwargs):
         inference = fitter.config.inference
-        base_seed, original_steps, updates, starts = inference.seed, core._run_svi_steps, {}, []
-
-        def run_svi_steps(svi, rng_key, num_steps, *, progress_bar=False):
-            state = svi.init(rng_key)
-            update = updates.setdefault(svi.model.__name__, jax.jit(svi.update))
-            losses = []
-            for _ in range(int(num_steps)):
-                state, loss = update(state)
-                losses.append(loss)
-            return SVIRunResult(svi.get_params(state), state, jax.numpy.stack(losses))
-
-        core._run_svi_steps = run_svi_steps
+        plot_init = kwargs.pop("plot_init", None)
+        if plot_init is None:
+            output = getattr(fitter.config, "output", None)
+            plot_init = bool(getattr(inference, "plot_init", False) or getattr(output, "plot_init", False))
+        base_seed, original_steps, starts = inference.seed, core._run_svi_steps, []
+        core._run_svi_steps = reusing_svi_steps({})
         try:
             for seed in seeds:
                 inference.seed = seed
-                single_fit_map(*args, **kwargs)
+                single_fit_map(*args, plot_init=False, **kwargs)
                 starts.append((seed, fitter.map_result))
+            final = np.asarray([_final_map_loss(r) for _, r in starts], dtype=float)
+            finite = np.isfinite(final)
+            best = int(np.argmin(np.where(finite, final, np.inf))) if finite.any() else 0
+            plotted = None
+            if plot_init:
+                inference.seed = seeds[best]
+                plotted = single_fit_map(*args, plot_init=True, **kwargs)
         finally:
             inference.seed, core._run_svi_steps = base_seed, original_steps
-        final = [float(r["losses"][-1]) for _, r in starts]
-        best = int(np.argmin(np.where(np.isfinite(final), final, np.inf)))
         fitter.qvc_map_starts = {
-            "best_seed": starts[best][0],
+            "best_start": best,
+            "best_seed": seeds[best],
+            "all_nonfinite": not bool(finite.any()),
             "starts": [
                 {
                     "seed": seed,
-                    "loss": loss,
+                    "loss": float(loss),
                     "parameters": {k: float(v) for k, v in r["median"].items() if np.ndim(v) == 0},
                 }
                 for (seed, r), loss in zip(starts, final)
             ],
         }
+        if plotted is not None:
+            return plotted
         fitter._reset_fit_state()
         fitter.map_result = starts[best][1]
         fitter.samples = {k: np.asarray(v)[None, ...] for k, v in starts[best][1]["median"].items()}
@@ -2827,13 +2902,29 @@ def enable_map_starts(fitter, seeds):
     fitter.fit_map = fit_map
 
 
-def map_starts_columns(fitter):
-    """Catalog columns of a several-start MAP: the kept seed and each start's final loss."""
+def resolve_map_seeds(args):
+    """MAP start seeds of a run, or None for the single-start MAP.
+
+    --map-starts N gives the seeds --seed + 10 * i (3, 13, 23 for the defaults).
+    N = 1 returns None, so the fitter's own fit_map runs unchanged.
+    """
+    n_starts = _map_start_count(args)
+    if n_starts <= 1:
+        return None
+    seed = int(getattr(args, "seed", 3))
+    return [seed + MAP_START_SEED_STEP * i for i in range(n_starts)]
+
+
+def map_starts_columns(fitter, n_starts):
+    """Catalog columns of a several-start MAP: kept start and seed, each start's final loss."""
     starts = fitter.qvc_map_starts
-    return {
-        "map_best_seed": starts["best_seed"],
-        **{f"map_loss_seed{s['seed']}": s["loss"] for s in starts["starts"]},
-    }
+    out = empty_map_starts_columns(max(int(n_starts), len(starts["starts"])))
+    out["map_best_start"] = starts["best_start"]
+    out["map_best_seed"] = starts["best_seed"]
+    out["map_all_starts_nonfinite"] = bool(starts["all_nonfinite"])
+    for index, start in enumerate(starts["starts"]):
+        out[f"map_loss_start{index}"] = start["loss"]
+    return out
 
 
 def fit_with_saved_initialization_plots(fitter, rec, args):
@@ -3031,7 +3122,7 @@ def run_one_fit(
             enable_map_starts(fitter, map_seeds)
         fit_result = fit_with_saved_initialization_plots(fitter, rec, args)
         if map_seeds:
-            result.update(map_starts_columns(fitter))
+            result.update(map_starts_columns(fitter, len(map_seeds)))
         prediction = predict_catalog_posterior(
             fitter,
             kind="plot",
@@ -3158,6 +3249,10 @@ def run_one_fit(
             else ""
         )
         result["fit_ok"] = True
+        if result.get("map_all_starts_nonfinite") is True:
+            # Start 0 was kept, but no start reached a finite loss: not a good fit.
+            result["fit_ok"] = False
+            result["error_message"] = MAP_STARTS_ALL_NONFINITE_MESSAGE
     except M2500ReconstructionError:
         raise
     except Exception as exc:
@@ -3737,12 +3832,13 @@ def parse_args(argv=None):
     parser.add_argument(
         "--map-starts",
         type=_positive_map_starts,
-        default=DEFAULT_MAP_STARTS,
+        default=None,
         help=(
             "Number of MAP starts, with seeds --seed, --seed+10, --seed+20, ...; the start "
             "with the lowest final loss is kept and everything after the MAP (NUTS, "
-            "prediction) starts from it. 1 = the single-start MAP used before "
-            "(default: %(default)s, seeds 3, 13, 23 with the default --seed)."
+            "prediction) starts from it. 1 = the single-start MAP used before. Default: "
+            f"{DEFAULT_MAP_STARTS} (seeds 3, 13, 23 with the default --seed); with --resume, "
+            "the value the resumed bundles record, or 1 for runs made before this option."
         ),
     )
     parser.add_argument("--nproc", type=int, default=1)
@@ -3845,6 +3941,9 @@ def parse_args(argv=None):
                     f"{resume_records_path}"
                 )
             args.resume_records_path = str(resume_records_path)
+        if args.map_starts is None:
+            args.map_starts = resume_map_starts(resume_dir)
+            print(f"--resume: fallback fits use --map-starts {args.map_starts} (from the resumed run)")
     elif (
         args.resume_only
         or args.allow_unannotated_resume_bundle
@@ -3854,6 +3953,8 @@ def parse_args(argv=None):
             "--resume-only, --allow-unannotated-resume-bundle, and "
             "--resume-records-path require --resume."
         )
+    if args.map_starts is None:
+        args.map_starts = DEFAULT_MAP_STARTS
     args.dense_mass = {"true": True, "false": False}.get(args.dense_mass, args.dense_mass)
     return args
 

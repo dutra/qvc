@@ -314,6 +314,46 @@ def test_sfitspectra_forwards_fit_bal_to_joint_backend(tmp_path):
     assert 'export RESUME_RUN_NAME="old_BAL"' in source
 
 
+def test_sfitspectra_forwards_map_starts_only_when_given(tmp_path):
+    root, script_path, csv_path, _, env = _fresh_workspace(tmp_path)
+
+    result = _run_fresh(
+        root, script_path, env, "--chisq-csv", str(csv_path), "--description", "starts", "--map-starts", "1",
+    )
+
+    assert result.returncode == 0, result.stderr
+    generated = next((root / "hpc_scripts/submit/jaxqsofit").glob("submit_*.sbatch"))
+    source = generated.read_text(encoding="utf-8")
+    assert 'export MAP_STARTS="1"' in source
+    assert 'cmd.extend(["--map-starts", map_starts])' in source
+
+
+def test_sfitspectra_leaves_map_starts_to_the_fitter_by_default(tmp_path):
+    root, script_path, csv_path, _, env = _fresh_workspace(tmp_path)
+
+    result = _run_fresh(root, script_path, env, "--chisq-csv", str(csv_path), "--description", "default")
+
+    assert result.returncode == 0, result.stderr
+    generated = next((root / "hpc_scripts/submit/jaxqsofit").glob("submit_*.sbatch"))
+    assert 'export MAP_STARTS=""' in generated.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "error_text"),
+    [
+        (("--map-starts", "0"), "--map-starts must be at least 1"),
+        (("--fit-script", "fit_spectra.py", "--map-starts", "2"), "--map-starts is supported only"),
+    ],
+)
+def test_sfitspectra_rejects_bad_map_starts(tmp_path, extra_args, error_text):
+    root, script_path, csv_path, _, env = _fresh_workspace(tmp_path)
+
+    result = _run_fresh(root, script_path, env, "--chisq-csv", str(csv_path), "--description", "x", *extra_args)
+
+    assert result.returncode != 0
+    assert error_text in result.stderr
+
+
 def test_sfitspectra_rejects_fit_bal_with_standalone_backend(tmp_path):
     root, script_path, csv_path, _, env = _fresh_workspace(tmp_path)
 
@@ -531,6 +571,7 @@ def test_sfitspectra_retry_requires_original_artifacts_and_sufficient_cpus(tmp_p
         ("--resume", ""),
         ("--fit-script", "fit_spectra.py"),
         ("--fit-bal",),
+        ("--map-starts", "1"),
     ],
 )
 def test_sfitspectra_retry_rejects_fresh_run_options(tmp_path, fresh_args):
