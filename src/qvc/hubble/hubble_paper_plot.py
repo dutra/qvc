@@ -9,8 +9,8 @@ QVC figure (9 x 7 in, main panel and residual panel 3:1, project stylesheet):
 * the fitted model (flat LCDM, flat wCDM or flat w0waCDM) with the 68% band of
   posterior-draw curves, placed on the AGN by the median offset of the fit
   sample (the AGN zero point is degenerate with H0);
-* two published flat-LCDM reference lines: the Pantheon+ fit
-  (``SN_LINE_H0``, ``SN_LINE_OM0``) and Planck 2018;
+* two flat-LCDM reference lines: the Pantheon+ fit (the published
+  Brout et al. 2022 values) and Planck 2018;
 * optionally (``with_sn=True``) the Pantheon+ SNe as faint points and as
   inverse-variance weighted means in log-redshift bins (blue squares);
 * a log-z inset, lower right;
@@ -41,12 +41,12 @@ import numpy as np
 import pandas as pd
 from astropy.cosmology import FlatLambdaCDM, Flatw0waCDM, Planck18
 
+from qvc.hubble.hubble_eiv_plots import SN_REFERENCE_H0, SN_REFERENCE_OM0
 from qvc.hubble.hubble_plotting import _hubble_linear_bin_edges, _range_partitioned_weighted_bin_stats
 
 STYLE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "style.mplstyle")
-# Reference flat LCDM line labelled "Pantheon+ fit" in the paper-style figures (kept as in those figures).
-SN_LINE_H0 = 73.5
-SN_LINE_OM0 = 0.361
+# Default flat LCDM line labelled "Pantheon+ fit": the published Pantheon+ result (Brout et al. 2022).
+SN_LINE = (SN_REFERENCE_H0, SN_REFERENCE_OM0)
 FIT_Z_RANGE = (0.44, 3.16)
 RESID_YLIM = 0.5
 SN_Z_MIN = 0.01
@@ -113,7 +113,7 @@ def _pick_column(df, explicit, candidates, what):
 
 # ----------------------------------------------------------------------------- helpers
 
-def _flat_lcdm_mu(z, h0=SN_LINE_H0, om0=SN_LINE_OM0):
+def _flat_lcdm_mu(z, h0, om0):
     return FlatLambdaCDM(H0=h0, Om0=om0).distmod(np.asarray(z, float)).value
 
 
@@ -247,12 +247,12 @@ def hubble_diagram_paper(
     # --- zero point: AGN onto the SN scale through the Pantheon+ line
     if sn is not None:
         zs, ms, es = (np.asarray(a, float) for a in sn)
-        d_sn = float(np.median(ms - _flat_lcdm_mu(zs)))
-        shift = d_sn - float(np.median(mu[fit] - _flat_lcdm_mu(z[fit])))
+        d_sn = float(np.median(ms - _flat_lcdm_mu(zs, *SN_LINE)))
+        shift = d_sn - float(np.median(mu[fit] - _flat_lcdm_mu(z[fit], *SN_LINE)))
     else:
         zs = ms = es = None
         shift = 0.0
-        d_sn = float(np.median(mu[fit] - _flat_lcdm_mu(z[fit])))
+        d_sn = float(np.median(mu[fit] - _flat_lcdm_mu(z[fit], *SN_LINE)))
     mu = mu + shift
 
     # --- curves
@@ -265,7 +265,7 @@ def hubble_diagram_paper(
     draws = np.array([_placed_model_mu(zg, z[fit], mu[fit], om_s[i], h0_s[i], w0_s[i], wa_s[i]) for i in idx])
     m16, m84 = np.percentile(draws, [16, 84], axis=0)
     mu_planck = Planck18.distmod(zg).value
-    mu_snline = _flat_lcdm_mu(zg) + d_sn
+    mu_snline = _flat_lcdm_mu(zg, *SN_LINE) + d_sn
     mu_ref = mu_snline if resid_ref == "sn" else mu_mod
     ref_of_z = lambda zz: np.interp(zz, zg, mu_ref)  # noqa: E731
 
