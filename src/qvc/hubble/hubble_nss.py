@@ -515,7 +515,8 @@ class NssDynestyAdapter:
     def run_nested(self, live_points=None, **ignored):
         import jax
 
-        from qvc.hubble.hubble_eiv_jax import EivJaxLikelihood, eiv_static_inputs
+        from qvc.hubble import hubble_eiv_lf
+        from qvc.hubble.hubble_eiv_jax import EivJaxLikelihood, eiv_static_inputs, selection_from_env
 
         if live_points is not None:
             raise NotImplementedError(f"{SAMPLER_ENV}=nss does not support warm-start live points.")
@@ -542,8 +543,12 @@ class NssDynestyAdapter:
         rng = np.random.default_rng(int(s["seed"]))
         with jax.default_device(device):
             static = eiv_static_inputs(kw["agn_data"], kw["agn_pivot_context"].values)
+            selection = selection_from_env(kw["agn_data"]["object_id"])  # QVC_EIV_SELECTION_TABLE, off by default
+            if selection is not None:
+                _log(f"variability-selection term on: table {selection['path']}, numerator "
+                     f"{hubble_eiv_lf.EIV_SELECTION_NUMERATOR}, quadrature {hubble_eiv_lf.EIV_SELECTION_QUAD}")
             lik = EivJaxLikelihood(static, kw["cosmo_model"], early_de_guard=bool(kw.get("early_de_guard", False)),
-                                   precision=s["precision"])
+                                   precision=s["precision"], selection=selection)
             init_u = space.draw_prior_unit(rng, int(s["nlive"]))
             run = run_nested_slice(space.cube_loglike(lik.loglike), space.log_prior, init_u,
                                    num_delete=s["num_delete"], inner_steps=s["inner_steps"], dlogz=s["dlogz"],
