@@ -154,7 +154,15 @@ EIV_SELECTION_GH = 9  # Gauss-Hermite nodes per axis of the (s, t) integral
 # _adaptive_gh_log) or "plain" (Gauss-Hermite on N(xbar, Sigma) itself, which fails when the population mean lies
 # far in the low-P tail: it then underestimates P by orders of magnitude). QVC_EIV_SEL_QUAD overrides.
 EIV_SELECTION_QUAD = os.environ.get("QVC_EIV_SEL_QUAD", "").strip() or "adaptive"
-EIV_SELECTION_NEWTON = 10  # Newton iterations for the mode
+EIV_SELECTION_NEWTON = int(os.environ.get("QVC_EIV_SEL_NEWTON", "").strip() or 10)  # Newton iterations for the mode
+EIV_SELECTION_MULTISTART = os.environ.get("QVC_EIV_SEL_MULTISTART", "").strip() not in ("0",)  # GH-node starts
+# Numerator of the selected-sample likelihood. "true-x" (default): the selection acts on the TRUE (s, t) and is
+# independent of the measurement noise of (s_obs, t_obs) given them, so the numerator is
+# int dL p(L|m,z) N(x_obs; xbar(L), Sigma + k^2 C) int dx P_i(x) N(x; mu(L), S), S = (Sigma^-1 + (k^2 C)^-1)^-1,
+# mu(L) = S (Sigma^-1 xbar(L) + (k^2 C)^-1 x_obs).  "data": P(pass | x_obs) treated as data only (numerator dropped);
+# The true-x form ignores any correlation between the chi^2 realization (pass) and the measurement noise of
+# (s_obs, t_obs), which come from the same light curve.  "data" is only consistent when P_i(pass | x) is no sharper than a convolution with N(0, k^2 C), and runs away otherwise.
+EIV_SELECTION_NUMERATOR = os.environ.get("QVC_EIV_SEL_NUMERATOR", "").strip() or "true-x"
 
 
 def _eiv_k2(params):
@@ -614,7 +622,10 @@ def eiv_lf_agn_loglike(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, pi
     sel = _selection_for(agn_data)
     if sel is not None:
         lnsel = eiv_selection_log_prob(params, sel=sel, n_nodes=n_nodes, **inputs)
-        return float(np.sum(ll) - np.sum(lnsel)), blob
+        total = np.sum(ll) - np.sum(lnsel)
+        if EIV_SELECTION_NUMERATOR == "true-x":
+            total = total + np.sum(eiv_selection_log_num(params, sel=sel, n_nodes=n_nodes, **inputs))
+        return float(total), blob
     return float(np.sum(ll)), blob
 
 
@@ -744,11 +755,10 @@ def selection_interp(sel, s, t):
     s = np.asarray(s, dtype=float)
     t = np.asarray(t, dtype=float)
     ns, nt = sel["ns"], sel["nt"]
-    ps = (s - sel["s0"]) / sel["ds"]
-    pt = (t - sel["t0"]) / sel["dt"]
-    if not sel.get("extrapolate", False):
-        ps = np.clip(ps, 0.0, ns - 1.0)
-        pt = np.clip(pt, 0.0, nt - 1.0)
+    ps_raw = (s - sel["s0"]) / sel["ds"]
+    pt_raw = (t - sel["t0"]) / sel["dt"]
+    ps = np.clip(ps_raw, 0.0, ns - 1.0)
+    pt = np.clip(pt_raw, 0.0, nt - 1.0)
     ks = np.clip(np.floor(ps), 0, ns - 2).astype(np.int64)
     kt = np.clip(np.floor(pt), 0, nt - 2).astype(np.int64)
     fs = ps - ks
@@ -760,7 +770,14 @@ def selection_interp(sel, s, t):
     v10 = lp[i, ks + 1, kt]
     v11 = lp[i, ks + 1, kt + 1]
     out = (1.0 - fs) * ((1.0 - ft) * v00 + ft * v01) + fs * ((1.0 - ft) * v10 + ft * v11)
-    return np.minimum(out, 0.0) if sel.get("extrapolate", False) else out
+    if not sel.get("extrapolate", False):
+        return out
+    # outside the grid: linear continuation along each axis from the edge point (edge gradients of the cell),
+    # no bilinear cross term (which would grow quadratically)
+    gs = (1.0 - ft) * (v10 - v00) + ft * (v11 - v01)
+    gt = (1.0 - fs) * (v01 - v00) + fs * (v11 - v10)
+    out = out + gs * (ps_raw - ps) + gt * (pt_raw - pt)
+    return np.minimum(out, 0.0)
 
 
 def eiv_intrinsic_x_cov(params):
@@ -771,7 +788,9 @@ def eiv_intrinsic_x_cov(params):
     return ratio * ratio * st2 + eta2, st2, -ratio * st2
 
 
-def _adaptive_gh_log(xp, f, ms, mt, c_ss, c_tt, c_st, g, lnw, hs, ht, n_iter=EIV_SELECTION_NEWTON):
+def _adaptive_gh_log(xp, f, ms, mt, c_ss, c_tt, c_st, g, lnw, hs, ht, n_iter=None, start=None, nd=None, multistart=None):
+    n_iter = EIV_SELECTION_NEWTON if n_iter is None else n_iter
+    multistart = EIV_SELECTION_MULTISTART if multistart is None else multistart
     """ln int exp(f(x)) N(x; m, C) dx by adaptive Gauss-Hermite (shared by numpy and JAX; xp = numpy or jax.numpy).
 
     The mode x* of f(x) + ln N(x; m, C) is found by Newton iterations from m with the Hessian of f from central
@@ -797,7 +816,37 @@ def _adaptive_gh_log(xp, f, ms, mt, c_ss, c_tt, c_st, g, lnw, hs, ht, n_iter=EIV
         hst = xp.clip((fpp - fpm - fmp + fmm) / (4.0 * hs * ht), -lim, lim)
         return gs, gt, hss, htt, hst
 
-    s, t = ms + zero, mt + zero
+    # start: the best of m and the n x n Gauss-Hermite nodes of N(m, C) (spread to about +-4.5 sd for n = 9) by
+    # F(x) = f(x) - (x - m) C^-1 (x - m) / 2; this finds the mode when f is flat around m (a plateau of ln P) and
+    # the bulk of P x N lies further out, where Newton steps from m alone would not move
+    l11 = xp.sqrt(c_ss)
+    l21 = c_st / l11
+    l22 = xp.sqrt(xp.maximum(c_tt - l21 * l21, 0.0))
+    ex = (Ellipsis, None, None)
+    # node-level arrays (n x n per object) optionally in a lower dtype nd (GPU float32); per-object algebra stays
+    cv = (lambda a: a) if nd is None else (lambda a: a.astype(nd))
+    gn, lnwn = cv(g), cv(lnw)
+    if multistart:
+        cs = cv(ms)[ex] + cv(l11)[ex] * gn[:, None] + 0.0 * gn[None, :]
+        ct = cv(mt)[ex] + cv(l21)[ex] * gn[:, None] + cv(l22)[ex] * gn[None, :]
+        cf = f(cs, ct) - 0.5 * (gn[:, None] ** 2 + gn[None, :] ** 2)
+        cf = cf.reshape(cf.shape[:-2] + (-1,))
+        k = xp.argmax(cf, axis=-1)[..., None]
+        best = xp.take_along_axis(cf, k, axis=-1)[..., 0]
+        s0 = xp.take_along_axis(cs.reshape(cf.shape), k, axis=-1)[..., 0]
+        t0 = xp.take_along_axis(ct.reshape(cf.shape), k, axis=-1)[..., 0]
+        f_m = f(ms + zero, mt + zero)
+        use = best > f_m
+        s, t = xp.where(use, s0, ms + zero), xp.where(use, t0, mt + zero)
+    else:
+        s, t = ms + zero, mt + zero
+    if start is not None:  # one more candidate, e.g. the object's own (s_obs, t_obs), which lies where P is not small
+        es, et = start[0] + zero, start[1] + zero
+        def F0(a, b):
+            da_, db_ = a - ms, b - mt
+            return f(a, b) - 0.5 * (p_ss * da_ * da_ + 2.0 * p_st * da_ * db_ + p_tt * db_ * db_)
+        use = F0(es, et) > F0(s, t)
+        s, t = xp.where(use, es, s), xp.where(use, et, t)
     for _ in range(int(n_iter)):
         gs, gt, hss, htt, hst = derivs(s, t)
         a_ss, a_tt, a_st = p_ss - hss, p_tt - htt, p_st - hst
@@ -813,7 +862,7 @@ def _adaptive_gh_log(xp, f, ms, mt, c_ss, c_tt, c_st, g, lnw, hs, ht, n_iter=EIV
             da_, db_ = a - ms, b - mt
             return f(a, b) - 0.5 * (p_ss * da_ * da_ + 2.0 * p_st * da_ * db_ + p_tt * db_ * db_)
         best_s, best_t, best_f = s, t, F(s, t)
-        for frac in (1.0, 0.5, 0.25, 0.125):
+        for frac in (1.0, 0.5, 0.25):
             cs, ct = s + frac * us, t + frac * ut
             cf = F(cs, ct)
             better = cf > best_f
@@ -829,15 +878,31 @@ def _adaptive_gh_log(xp, f, ms, mt, c_ss, c_tt, c_st, g, lnw, hs, ht, n_iter=EIV
     l21 = S_st / l11
     l22 = xp.sqrt(xp.maximum(S_tt - l21 * l21, 0.0))
     ex = (Ellipsis, None, None)
-    xs = s[ex] + l11[ex] * g[:, None]
-    xt = t[ex] + l21[ex] * g[:, None] + l22[ex] * g[None, :]
-    dxs, dxt = xs - ms[ex], xt - mt[ex]
-    ln_ratio = (-0.5 * (p_ss[ex] * dxs * dxs + 2.0 * p_st[ex] * dxs * dxt + p_tt[ex] * dxt * dxt)
-                - 0.5 * xp.log(det)[ex] + 0.5 * (g[:, None] ** 2 + g[None, :] ** 2) - 0.5 * xp.log(da)[ex])
+    xs = cv(s)[ex] + cv(l11)[ex] * gn[:, None]
+    xt = cv(t)[ex] + cv(l21)[ex] * gn[:, None] + cv(l22)[ex] * gn[None, :]
+    # (x - m)^T C^-1 (x - m) at x = x* + L_S g, expanded per object (float64) so that the node-level part is well
+    # conditioned in float32: q0 + 2 v.g + g^T M g, d0 = x* - m, v = L_S^T C^-1 d0, M = L_S^T C^-1 L_S
+    d0s, d0t = s - ms, t - mt
+    w_s = p_ss * d0s + p_st * d0t
+    w_t = p_st * d0s + p_tt * d0t
+    q0 = d0s * w_s + d0t * w_t
+    v1 = l11 * w_s + l21 * w_t
+    v2 = l22 * w_t
+    pl1_s, pl1_t = p_ss * l11 + p_st * l21, p_st * l11 + p_tt * l21  # C^-1 L_S[:, 0]
+    pl2_s, pl2_t = p_st * l22, p_tt * l22  # C^-1 L_S[:, 1]
+    M11 = l11 * pl1_s + l21 * pl1_t
+    M12 = l11 * pl2_s + l21 * pl2_t
+    M22 = l22 * pl2_t
+    const = -0.5 * q0 - 0.5 * xp.log(det) - 0.5 * xp.log(da)
+    ga, gb = gn[:, None], gn[None, :]
+    quad = (2.0 * (cv(v1)[ex] * ga + cv(v2)[ex] * gb) + cv(M11)[ex] * ga * ga + 2.0 * cv(M12)[ex] * ga * gb
+            + cv(M22)[ex] * gb * gb)
+    ln_ratio = cv(const)[ex] - 0.5 * quad + 0.5 * (ga ** 2 + gb ** 2)
+    g, lnw = gn, lnwn
     return f(xs, xt) + ln_ratio + lnw[:, None] + lnw[None, :]
 
 
-def _gh_2d_log(mean_s, mean_t, c_ss, c_tt, c_st, sel, n_gh, quad=None):
+def _gh_2d_log(mean_s, mean_t, c_ss, c_tt, c_st, sel, n_gh, quad=None, start=None):
     """ln int P_i(pass | x) N(x; mean, C) dx (numpy).  quad="adaptive" (default, see _adaptive_gh_log) or "plain":
     n_gh x n_gh Gauss-Hermite product rule on N(mean, C) in its Cholesky basis (s first).
     mean_*: shape (N, ...); c_*: scalars or broadcastable to mean_*."""
@@ -846,7 +911,7 @@ def _gh_2d_log(mean_s, mean_t, c_ss, c_tt, c_st, sel, n_gh, quad=None):
     if quad == "adaptive":
         f = lambda s, t: selection_interp(sel, s, t)  # noqa: E731
         a = _adaptive_gh_log(np, f, np.asarray(mean_s, float), np.asarray(mean_t, float), np.asarray(c_ss, float),
-                             np.asarray(c_tt, float), np.asarray(c_st, float), g, lnw, sel["ds"], sel["dt"])
+                             np.asarray(c_tt, float), np.asarray(c_st, float), g, lnw, sel["ds"], sel["dt"], start=start)
     elif quad == "plain":
         l11 = np.sqrt(c_ss)
         l21 = c_st / l11
@@ -878,6 +943,8 @@ def eiv_selection_log_prob(
     n_gh=EIV_SELECTION_GH,
     l_mode="nodes",
     quad=None,
+    s_obs=None,
+    t_obs=None,
     **_ignored,
 ):
     """Per-object ln P(sel | m, z) of the variability selection (numpy reference).
@@ -906,7 +973,8 @@ def eiv_selection_log_prob(
     if l_mode == "nodes":
         tbar = tau0 + tau_l * (L - EIV_TAU_LUM_PIVOT) + (tau_z * zeta)[:, None]
         sbar = (L - M0 - beta * tbar) / alpha
-        a = lnq + _gh_2d_log(sbar, tbar, c_ss, c_tt, c_st, sel, n_gh, quad)
+        st0 = None if s_obs is None else (s_obs[:, None], t_obs[:, None])
+        a = lnq + _gh_2d_log(sbar, tbar, c_ss, c_tt, c_st, sel, n_gh, quad, start=st0)
         return _logsumexp_rows(a)
     if l_mode == "moment":
         q = np.exp(lnq)
@@ -915,5 +983,95 @@ def eiv_selection_log_prob(
         tm = tau0 + tau_l * (el - EIV_TAU_LUM_PIVOT) + tau_z * zeta
         sm = (el - M0 - beta * tm) / alpha
         gs, gt = (1.0 - beta * tau_l) / alpha, tau_l
-        return _gh_2d_log(sm, tm, c_ss + gs * gs * vl, c_tt + gt * gt * vl, c_st + gs * gt * vl, sel, n_gh, quad)
+        st0 = None if s_obs is None else (s_obs, t_obs)
+        return _gh_2d_log(sm, tm, c_ss + gs * gs * vl, c_tt + gt * gt * vl, c_st + gs * gt * vl, sel, n_gh, quad, start=st0)
+    raise ValueError(f"l_mode must be 'nodes' or 'moment', got {l_mode!r}.")
+
+
+def _sel_posterior_affine(xp, sig, cm, xo_s, xo_t):
+    """S = (Sigma^-1 + C^-1)^-1, A = S Sigma^-1 and b = S C^-1 x_obs (2 x 2 algebra by hand; xp = numpy or jax.numpy).
+    sig = (S_ss, S_tt, S_st) of Sigma (scalars), cm = (C_ss, C_tt, C_st) per object."""
+    s_ss, s_tt, s_st = sig
+    c_ss, c_tt, c_st = cm
+    ds = s_ss * s_tt - s_st * s_st
+    i_ss, i_tt, i_st = s_tt / ds, s_ss / ds, -s_st / ds  # Sigma^-1
+    dc = c_ss * c_tt - c_st * c_st
+    j_ss, j_tt, j_st = c_tt / dc, c_ss / dc, -c_st / dc  # C^-1
+    p_ss, p_tt, p_st = i_ss + j_ss, i_tt + j_tt, i_st + j_st
+    dp = p_ss * p_tt - p_st * p_st
+    S_ss, S_tt, S_st = p_tt / dp, p_ss / dp, -p_st / dp
+    A11 = S_ss * i_ss + S_st * i_st
+    A12 = S_ss * i_st + S_st * i_tt
+    A21 = S_st * i_ss + S_tt * i_st
+    A22 = S_st * i_st + S_tt * i_tt
+    us, ut = j_ss * xo_s + j_st * xo_t, j_st * xo_s + j_tt * xo_t
+    return (S_ss, S_tt, S_st), (A11, A12, A21, A22), (S_ss * us + S_st * ut, S_st * us + S_tt * ut)
+
+
+def eiv_selection_log_num(
+    params,
+    *,
+    sel,
+    dm_obs,
+    m_att,
+    v_mag,
+    s_obs,
+    t_obs,
+    var_s,
+    var_t,
+    cov_st,
+    zeta,
+    lnpsi_table,
+    u0,
+    du,
+    lnpsi_rows=None,
+    n_nodes=EIV_DEFAULT_NODES,
+    n_gh=EIV_SELECTION_GH,
+    l_mode="nodes",
+    quad=None,
+    **_ignored,
+):
+    """Per-object ln of the numerator factor E[P_i(pass | x) | x_obs, m, z] for selection on the TRUE (s, t):
+
+    ln [int dL p(L | m, z, x_obs) int dx P_i(x) N(x; mu(L), S)], with p(L | m, z, x_obs) the latent-L posterior of
+    the data term (weights psi N(m) N(x_obs; xbar(L), Sigma + k^2 C)) and S, mu(L) of :func:`_sel_posterior_affine`.
+    ln L_i = ln p(x_obs | m, z) + this - ln P(sel | m, z).  l_mode as in :func:`eiv_selection_log_prob`.
+    """
+    M0 = float(params["M0_agn"])
+    alpha = float(params["alpha_agn"])
+    beta = float(params["beta_agn"])
+    tau0 = float(params[EIV_TAU0_PARAM])
+    tau_l = float(params[EIV_TAU_LUM_PARAM])
+    tau_z = _eiv_tau_z_value(params)
+    k2 = _eiv_k2(params)
+    sig = eiv_intrinsic_x_cov(params)
+    cm = (k2 * var_s, k2 * var_t, k2 * cov_st)
+    g, lnw = _gh_nodes(n_nodes)
+    offs = np.sqrt(v_mag)[:, None] * g[None, :]
+    lnprior = lnw[None, :] + _interp_rows(lnpsi_table, u0, du, m_att[:, None] + offs, rows=lnpsi_rows)
+    L = dm_obs[:, None] + offs
+    tbar = tau0 + tau_l * (L - EIV_TAU_LUM_PIVOT) + (tau_z * zeta)[:, None]
+    sbar = (L - M0 - beta * tbar) / alpha
+    t_ss, t_tt, t_st = sig[0] + cm[0], sig[1] + cm[1], sig[2] + cm[2]
+    det = t_ss * t_tt - t_st * t_st
+    rs, rt = s_obs[:, None] - sbar, t_obs[:, None] - tbar
+    lnx = -0.5 * (t_tt[:, None] * rs * rs - 2 * t_st[:, None] * rs * rt + t_ss[:, None] * rt * rt) / det[:, None]
+    lnx = lnx - 0.5 * np.log(det)[:, None]
+    a = lnprior + lnx
+    lnq = a - _logsumexp_rows(a)[:, None]
+    (S_ss, S_tt, S_st), (A11, A12, A21, A22), (bs, bt) = _sel_posterior_affine(np, sig, cm, s_obs, t_obs)
+    if l_mode == "nodes":
+        mus = A11[:, None] * sbar + A12[:, None] * tbar + bs[:, None]
+        mut = A21[:, None] * sbar + A22[:, None] * tbar + bt[:, None]
+        return _logsumexp_rows(lnq + _gh_2d_log(mus, mut, S_ss[:, None], S_tt[:, None], S_st[:, None], sel, n_gh, quad))
+    if l_mode == "moment":
+        q = np.exp(lnq)
+        el = np.sum(q * L, axis=1)
+        vl = np.clip(np.sum(q * (L - el[:, None]) ** 2, axis=1), 0.0, None)
+        tm = tau0 + tau_l * (el - EIV_TAU_LUM_PIVOT) + tau_z * zeta
+        sm = (el - M0 - beta * tm) / alpha
+        gs, gt = (1.0 - beta * tau_l) / alpha, tau_l
+        hs, ht = A11 * gs + A12 * gt, A21 * gs + A22 * gt
+        return _gh_2d_log(A11 * sm + A12 * tm + bs, A21 * sm + A22 * tm + bt, S_ss + hs * hs * vl, S_tt + ht * ht * vl,
+                          S_st + hs * ht * vl, sel, n_gh, quad)
     raise ValueError(f"l_mode must be 'nodes' or 'moment', got {l_mode!r}.")
