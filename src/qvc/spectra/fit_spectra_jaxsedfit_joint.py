@@ -2741,6 +2741,101 @@ def initialization_spectrum_figure_path(fig_dir, rec, stage):
     return Path(fig_dir) / f"{joint_saved_name(rec)}_init_{stage}_spectrum.pdf"
 
 
+DEFAULT_MAP_STARTS = 3
+MAP_START_SEED_STEP = 10
+
+
+def _positive_map_starts(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("--map-starts must be at least 1")
+    return number
+
+
+def resolve_map_seeds(args):
+    """MAP start seeds of a run, or None for the single-start MAP.
+
+    --map-starts N gives the seeds --seed + 10 * i (3, 13, 23 for the defaults).
+    N = 1 returns None, so the fitter's own fit_map runs unchanged.
+    """
+    n_starts = int(getattr(args, "map_starts", DEFAULT_MAP_STARTS))
+    if n_starts <= 1:
+        return None
+    seed = int(getattr(args, "seed", 3))
+    return [seed + MAP_START_SEED_STEP * i for i in range(n_starts)]
+
+
+def enable_map_starts(fitter, seeds):
+    """Make ``fitter.fit_map`` run once per seed and keep the start with the lowest final loss.
+
+    The loss is the negative log posterior of the MAP optimization. Everything after
+    the MAP (NUTS, prediction) uses the unchanged ``inference.seed``. The compiled
+    optimizer step of each MAP stage is reused between starts: the model and the
+    data are the same, only the starting values and the random key differ.
+    Per-start losses and scalar parameters are kept in ``fitter.qvc_map_starts``.
+    """
+    import jax
+    from numpyro.infer.svi import SVIRunResult
+
+    try:
+        import jaxsedfit.fitting.core as core
+    except ImportError:  # flat jaxsedfit package layout
+        import jaxsedfit.core as core
+
+    single_fit_map = fitter.fit_map
+
+    def fit_map(*args, **kwargs):
+        inference = fitter.config.inference
+        base_seed, original_steps, updates, starts = inference.seed, core._run_svi_steps, {}, []
+
+        def run_svi_steps(svi, rng_key, num_steps, *, progress_bar=False):
+            state = svi.init(rng_key)
+            update = updates.setdefault(svi.model.__name__, jax.jit(svi.update))
+            losses = []
+            for _ in range(int(num_steps)):
+                state, loss = update(state)
+                losses.append(loss)
+            return SVIRunResult(svi.get_params(state), state, jax.numpy.stack(losses))
+
+        core._run_svi_steps = run_svi_steps
+        try:
+            for seed in seeds:
+                inference.seed = seed
+                single_fit_map(*args, **kwargs)
+                starts.append((seed, fitter.map_result))
+        finally:
+            inference.seed, core._run_svi_steps = base_seed, original_steps
+        final = [float(r["losses"][-1]) for _, r in starts]
+        best = int(np.argmin(np.where(np.isfinite(final), final, np.inf)))
+        fitter.qvc_map_starts = {
+            "best_seed": starts[best][0],
+            "starts": [
+                {
+                    "seed": seed,
+                    "loss": loss,
+                    "parameters": {k: float(v) for k, v in r["median"].items() if np.ndim(v) == 0},
+                }
+                for (seed, r), loss in zip(starts, final)
+            ],
+        }
+        fitter._reset_fit_state()
+        fitter.map_result = starts[best][1]
+        fitter.samples = {k: np.asarray(v)[None, ...] for k, v in starts[best][1]["median"].items()}
+        fitter.predictive = None
+        return fitter._make_result(method="map")
+
+    fitter.fit_map = fit_map
+
+
+def map_starts_columns(fitter):
+    """Catalog columns of a several-start MAP: the kept seed and each start's final loss."""
+    starts = fitter.qvc_map_starts
+    return {
+        "map_best_seed": starts["best_seed"],
+        **{f"map_loss_seed{s['seed']}": s["loss"] for s in starts["starts"]},
+    }
+
+
 def fit_with_saved_initialization_plots(fitter, rec, args):
     """Run the fit with residual-free SED plots and saved MAP diagnostics."""
 
@@ -2931,7 +3026,12 @@ def run_one_fit(
         from jaxsedfit import JAXSEDFit
 
         fitter = JAXSEDFit(config)
+        map_seeds = resolve_map_seeds(args)
+        if map_seeds:
+            enable_map_starts(fitter, map_seeds)
         fit_result = fit_with_saved_initialization_plots(fitter, rec, args)
+        if map_seeds:
+            result.update(map_starts_columns(fitter))
         prediction = predict_catalog_posterior(
             fitter,
             kind="plot",
@@ -3634,6 +3734,17 @@ def parse_args(argv=None):
     parser.add_argument("--nuts-target-accept", type=float, default=0.9)
     parser.add_argument("--dense-mass", choices=("blocks", "true", "false"), default="blocks")
     parser.add_argument("--seed", type=int, default=3)
+    parser.add_argument(
+        "--map-starts",
+        type=_positive_map_starts,
+        default=DEFAULT_MAP_STARTS,
+        help=(
+            "Number of MAP starts, with seeds --seed, --seed+10, --seed+20, ...; the start "
+            "with the lowest final loss is kept and everything after the MAP (NUTS, "
+            "prediction) starts from it. 1 = the single-start MAP used before "
+            "(default: %(default)s, seeds 3, 13, 23 with the default --seed)."
+        ),
+    )
     parser.add_argument("--nproc", type=int, default=1)
     parser.add_argument("--no-deredden", action="store_true")
     parser.add_argument("--progress", action="store_true")

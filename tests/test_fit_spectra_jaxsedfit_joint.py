@@ -1511,6 +1511,7 @@ def _hybrid_args(tmp_path):
         save_fig=True,
         save_jaxsedfit_samples=True,
         seed=3,
+        map_starts=1,  # the dummy fitters here have no fit_map; several starts are tested on their own
         verbose=False,
     )
 
