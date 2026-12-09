@@ -1,6 +1,9 @@
 """Several MAP starts: on by default (--map-starts 3), single start with --map-starts 1."""
+import inspect
+import json
 from types import SimpleNamespace
 
+import h5py
 import numpy as np
 import pytest
 
@@ -34,33 +37,156 @@ def test_map_starts_below_one_are_refused(tmp_path, value):
         _cli(tmp_path, "--map-starts", value)
 
 
-def test_map_starts_keep_the_lowest_loss_and_restore_the_seed():
+def test_empty_columns_have_a_stable_index_based_schema():
+    assert joint.empty_map_starts_columns(1).keys() == {
+        "map_best_start", "map_best_seed", "map_all_starts_nonfinite", "map_loss_start0"
+    }
+    columns = joint.empty_map_starts_columns(3)
+    assert [k for k in columns if k.startswith("map_loss_start")] == [
+        "map_loss_start0", "map_loss_start1", "map_loss_start2"
+    ]
+    assert np.isnan(columns["map_best_seed"]) and columns["map_all_starts_nonfinite"] is False
+
+
+def _write_bundle(path, parsed_args):
+    with h5py.File(path, "w") as handle:
+        if parsed_args is not None:
+            handle.attrs["qvc_provenance_json"] = json.dumps({"module": {"parsed_args": parsed_args}})
+
+
+@pytest.mark.parametrize(
+    ("parsed_args", "extra", "expected"),
+    [
+        ({"seed": 3}, (), 1),  # run made before --map-starts: one start
+        (None, (), 1),  # no provenance: one start
+        ({"seed": 3, "map_starts": 3}, (), 3),  # the resumed run's value
+        ({"seed": 3}, ("--map-starts", "3"), 3),  # explicit value wins
+    ],
+)
+def test_resume_fallback_fits_keep_the_resumed_runs_map_starts(tmp_path, parsed_args, extra, expected):
+    resume = tmp_path / "old" / "all"
+    resume.mkdir(parents=True)
+    _write_bundle(resume / "z1.000_x_samples.h5", parsed_args)
+    args = _cli(tmp_path, "--resume", str(resume), *extra)
+    assert args.map_starts == expected
+
+
+class _Fitter:
+    """Stands in for JAXSEDFit: fit_map sets map_result from the seed's loss."""
+
+    def __init__(self, losses, plot_init=False):
+        self.config = SimpleNamespace(
+            inference=SimpleNamespace(seed=3, plot_init=plot_init), output=SimpleNamespace(plot_init=False)
+        )
+        self.losses = losses
+        self.calls = []
+
+    def fit_map(self, **kwargs):
+        seed = self.config.inference.seed
+        self.calls.append((seed, kwargs.get("plot_init")))
+        loss = self.losses[seed]
+        self.map_result = {
+            "median": {"a": np.array(float(seed)), "v": np.ones(2)},
+            "losses": np.array([] if loss is None else [9.0, loss]),
+        }
+        if kwargs.get("plot_init"):
+            self.init_map_samples = {"a": float(seed)}
+            return "plotted"
+
+    def _reset_fit_state(self):
+        self.map_result = None
+
+    def _make_result(self, method):
+        return method
+
+
+def _core():
     try:
         import jaxsedfit.fitting.core as core
     except ImportError:
         core = pytest.importorskip("jaxsedfit.core")
+    return core
+
+
+def test_map_starts_keep_the_lowest_loss_and_restore_the_seed():
+    core = _core()
     steps = core._run_svi_steps
-    loss = {3: 5.0, 13: 2.0, 23: np.nan}
-
-    class Fitter:
-        config = SimpleNamespace(inference=SimpleNamespace(seed=3))
-
-        def fit_map(self, **kwargs):
-            s = self.config.inference.seed
-            self.map_result = {"median": {"a": np.array(float(s)), "v": np.ones(2)}, "losses": np.array([9.0, loss[s]])}
-
-        def _reset_fit_state(self):
-            self.map_result = None
-
-        def _make_result(self, method):
-            return method
-
-    fitter = Fitter()
+    fitter = _Fitter({3: 5.0, 13: 2.0, 23: np.nan})
     joint.enable_map_starts(fitter, [3, 13, 23])
     assert fitter.fit_map(steps=1) == "map"
+    assert fitter.calls == [(3, False), (13, False), (23, False)]
     assert fitter.config.inference.seed == 3 and core._run_svi_steps is steps
     assert fitter.map_result["median"]["a"] == 13.0 and fitter.samples["a"].shape == (1,)
     assert [s["parameters"] for s in fitter.qvc_map_starts["starts"]] == [{"a": 3.0}, {"a": 13.0}, {"a": 23.0}]
-    columns = joint.map_starts_columns(fitter)
-    assert columns["map_best_seed"] == 13 and columns["map_loss_seed3"] == 5.0
-    assert np.isnan(columns["map_loss_seed23"])
+    columns = joint.map_starts_columns(fitter, 3)
+    assert columns["map_best_start"] == 1 and columns["map_best_seed"] == 13
+    assert columns["map_loss_start0"] == 5.0 and np.isnan(columns["map_loss_start2"])
+    assert columns["map_all_starts_nonfinite"] is False
+
+
+@pytest.mark.parametrize("losses", [{3: np.nan, 13: np.inf, 23: np.nan}, {3: None, 13: None, 23: None}])
+def test_all_nonfinite_or_zero_step_starts_keep_start_zero_and_are_flagged(losses):
+    _core()
+    fitter = _Fitter(losses)
+    joint.enable_map_starts(fitter, [3, 13, 23])
+    fitter.fit_map()
+    assert fitter.map_result["median"]["a"] == 3.0
+    columns = joint.map_starts_columns(fitter, 3)
+    assert columns["map_all_starts_nonfinite"] is True and columns["map_best_start"] == 0
+
+
+def test_plot_init_plots_once_for_the_kept_start():
+    _core()
+    fitter = _Fitter({3: 5.0, 13: 2.0, 23: 4.0}, plot_init=True)
+    joint.enable_map_starts(fitter, [3, 13, 23])
+    assert fitter.fit_map(steps=1) == "plotted"
+    assert fitter.calls == [(3, False), (13, False), (23, False), (13, True)]
+    assert fitter.init_map_samples == {"a": 13.0}
+    assert fitter.map_result["median"]["a"] == 13.0
+    assert fitter.config.inference.seed == 3
+
+
+def _tiny_svi():
+    import numpyro
+    import numpyro.distributions as dist
+    from numpyro.infer import SVI, Trace_ELBO
+    from numpyro.infer.autoguide import AutoDelta
+    import optax
+
+    data = np.array([0.3, -1.2, 2.5, 0.7])
+
+    def tiny_model():
+        mu = numpyro.sample("mu", dist.Normal(0.0, 10.0))
+        numpyro.sample("y", dist.Normal(mu, 1.0), obs=data)
+
+    return SVI(tiny_model, AutoDelta(tiny_model), optax.adam(0.05), Trace_ELBO())
+
+
+def test_reused_svi_step_is_identical_to_a_fresh_jit():
+    import jax
+
+    core = _core()
+    updates = {}
+    runner = joint.reusing_svi_steps(updates)
+    reference = core._run_svi_steps(_tiny_svi(), jax.random.PRNGKey(13), 30)
+    first = runner(_tiny_svi(), jax.random.PRNGKey(3), 30)
+    compiled = updates["tiny_model"]
+    second = runner(_tiny_svi(), jax.random.PRNGKey(13), 30, progress_bar=True)
+    assert updates["tiny_model"] is compiled  # the second start reused the compiled step
+    np.testing.assert_array_equal(np.asarray(second.losses), np.asarray(reference.losses))
+    for name, value in reference.params.items():
+        np.testing.assert_array_equal(np.asarray(second.params[name]), np.asarray(value))
+    assert not np.array_equal(np.asarray(first.losses), np.asarray(second.losses))
+    empty = runner(_tiny_svi(), jax.random.PRNGKey(3), 0)
+    assert np.asarray(empty.losses).shape == (0,)
+
+
+def test_jaxsedfit_paths_after_the_map_call_the_wrapped_fit_map():
+    """fit (optax+nuts) and fit_nuts look fit_map up on the instance, so they use the kept start."""
+    jaxsedfit = pytest.importorskip("jaxsedfit")
+    fit_cls = jaxsedfit.JAXSEDFit
+    for name in ("fit", "fit_nuts"):
+        assert "self.fit_map(" in inspect.getsource(getattr(fit_cls, name))
+    for name in ("_reset_fit_state", "_make_result"):
+        assert callable(getattr(fit_cls, name))
+    assert "plot_init" in inspect.signature(fit_cls.fit_map).parameters
