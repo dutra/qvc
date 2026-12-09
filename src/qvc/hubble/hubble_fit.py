@@ -92,11 +92,14 @@ from qvc.hubble.hubble_utils import (
     write_results_tex_variables,
     _wrap_text_in_purple,
 )
+from qvc.hubble import hubble_eiv_lf
 from qvc.hubble.hubble_eiv_lf import (
     EIV_DEFAULT_LF_MODEL,
     EIV_MODE_NONE,
     EIV_MODES,
+    EIV_TAU_Z_ENV,
     build_eiv_lf_table,
+    eiv_hyper_labels,
     eiv_is_active,
     normalize_eiv_mode,
     resolve_eiv_mode,
@@ -3706,6 +3709,9 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
             use_redshift_log_f_term=use_redshift_log_f_term,
         )[1]
     )
+    if eiv_active:
+        # latent-lf: no log_f; the relation and cosmology columns precede the hyperparameters
+        n_standard_params = len(model_labels) - len(eiv_hyper_labels(free_error_scale=eiv_free_error_scale))
     ndim = len(model_labels)
     print(f"Running sampling with {ndim} parameters for cosmological model: {cosmo_model}")
     if resume_replot_with_cuts and not resume:
@@ -3884,6 +3890,14 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
             "[EIV] latent-lf mode: parent-LF population prior from "
             f"{lf_model_for_eiv!r}; selection cancels in p(x_obs | m, z)."
         )
+        if hubble_eiv_lf.EIV_TAU_Z_FIXED is None:
+            print(f"[EIV] eiv_tau_z is a free parameter ({EIV_TAU_Z_ENV}=free).", flush=True)
+        else:
+            print(
+                f"[EIV] eiv_tau_z fixed at {hubble_eiv_lf.EIV_TAU_Z_FIXED:g} "
+                f"(the default is 0; {EIV_TAU_Z_ENV}=free samples it).",
+                flush=True,
+            )
         agn_data.update(build_eiv_lf_table(agn_data["z"], lf_model=lf_model_for_eiv))
 
     pantheon_fields = ['zHD', 'zHEL', 'm_b_corr', 'IS_CALIBRATOR', 'CEPH_DIST', 'MU_SH0ES_ERR_DIAG']
@@ -4034,6 +4048,14 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
             if stored_free != bool(eiv_free_error_scale):
                 raise RuntimeError(
                     f"Checkpoint '{checkpoint_file}' eiv_free_error_scale={stored_free} differs from this run."
+                )
+            # NaN = free tau_z; checkpoints without the key had no tau_z term (fixed at 0)
+            stored_tau_z = float(np.asarray(r.get("eiv_tau_z_fixed", 0.0), dtype=float).reshape(()).item())
+            run_tau_z = np.nan if hubble_eiv_lf.EIV_TAU_Z_FIXED is None else float(hubble_eiv_lf.EIV_TAU_Z_FIXED)
+            if not (stored_tau_z == run_tau_z or (np.isnan(stored_tau_z) and np.isnan(run_tau_z))):
+                raise RuntimeError(
+                    f"Checkpoint '{checkpoint_file}' eiv_tau_z_fixed={stored_tau_z:g} differs from this run "
+                    f"({run_tau_z:g}; NaN = free, set with {EIV_TAU_Z_ENV})."
                 )
             _LAST_EIV_POSTERIOR.update(
                 checkpoint_file=str(checkpoint_file),
@@ -4263,19 +4285,20 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
         print("  resampled samples shape:", flat_samples.shape)
         print("  resampled blobs shape:", flat_blobs.shape)
         
-        print("1 sigma scatter on HD (magnitudes)")
         median_params = dict(zip(model_labels, median_samples))
-        sigma_intrinsic = float(
-            np.exp(
-                evaluate_log_f(
-                    median_params,
-                    np.array([z_pivot_agn]),
-                    z_pivot=z_pivot_agn,
-                    use_redshift_log_f_term=use_redshift_log_f_term,
-                )[0]
+        if "log_f" in median_params:  # the latent-lf EIV likelihood has no magnitude scatter
+            print("1 sigma scatter on HD (magnitudes)")
+            sigma_intrinsic = float(
+                np.exp(
+                    evaluate_log_f(
+                        median_params,
+                        np.array([z_pivot_agn]),
+                        z_pivot=z_pivot_agn,
+                        use_redshift_log_f_term=use_redshift_log_f_term,
+                    )[0]
+                )
             )
-        )
-        print("  sigma_intrinsic(z_pivot):", sigma_intrinsic)
+            print("  sigma_intrinsic(z_pivot):", sigma_intrinsic)
 
         print("Debias correction summary:")
         print("  median |dmi_max_w|:", float(np.nanmedian(np.abs(dmi_max_w))))
@@ -4366,6 +4389,9 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
             checkpoint_payload.update(
                 eiv_mode=eiv_mode,
                 eiv_free_error_scale=bool(eiv_free_error_scale),
+                eiv_tau_z_fixed=(
+                    np.nan if hubble_eiv_lf.EIV_TAU_Z_FIXED is None else float(hubble_eiv_lf.EIV_TAU_Z_FIXED)
+                ),
                 eiv_hyper_labels=np.asarray(eiv_hyper_labels_run, dtype=str),
                 eiv_hyper_samples=np.asarray(eiv_hyper_samples, dtype=float),
                 eiv_full_prior_bounds_json=prior_bounds_json,
@@ -4555,7 +4581,7 @@ def _run_single_eiv_plots(
         print(f"[EIV]   {key}: {value}")
     plot_cosmo_corner(None, flat_samples, cosmo_model, z_pivot_sna, z_pivot_agn, show=False,
                       plot_path=plot_path, speed=speed, gauss_sigma=1.5, kde_bw_scale=1.5,
-                      include_alpha_beta=True, only_agn=only_agn)
+                      include_alpha_beta=True, only_agn=only_agn, model_labels=model_labels)
     debiased_residuals = products["resid"]
     return flat_samples, model_labels, dm_interp, logZ, logZerr, debiased_residuals, age, age_err
 
@@ -7226,9 +7252,12 @@ if __name__ == "__main__":
             "AGN likelihood. 'latent-lf' (default) is the errors-in-variables "
             "likelihood: latent true regressors and luminosities with the "
             "completeness-mock parent LF as population prior, intrinsic scatter "
-            "in log sigma at fixed L (eiv_log_eta) and in M at fixed regressors "
-            "(log_f), and the selection-free conditional likelihood "
-            "p(x_obs | m, z) (see qvc.hubble.hubble_eiv_lf). It requires --run "
+            "in log sigma at fixed L (eiv_log_eta; no magnitude scatter term), "
+            "and the selection-free conditional likelihood "
+            "p(x_obs | m, z) (see qvc.hubble.hubble_eiv_lf). The redshift term "
+            "tau_z of the mean log timescale is fixed at 0; set the environment "
+            "variable QVC_EIV_TAU_Z_FIXED=free to sample it (eiv_tau_z, uniform "
+            "in [-5, 5]) or to a number to fix it there. It requires --run "
             "single, the NumPy/Dynesty backend, covariance light-curve "
             "uncertainties, --selection-attenuation-mode fixed-offset, "
             "completeness enabled, no --agn_calibrators and none of the extra "

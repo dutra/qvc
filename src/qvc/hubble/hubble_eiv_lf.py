@@ -5,21 +5,24 @@ fit pivots; L is the true dereddened absolute magnitude):
 
     L                 ~ psi(L + mu(z) + Delta_att | z)         parent LF (the
                                                                completeness mock's LF)
-    t | L             ~ N(tau0 + tau_L (L - L_ref), s_t^2)
+    t | L, z          ~ N(tau0 + tau_L (L - L_ref) + tau_z zeta, s_t^2)
     s | L, t          ~ N((L - M0 - beta t) / alpha, eta^2)    scatter in x at fixed L
-    m - mu(z) | L     ~ N(L, sigma_M^2 + e_m^2 + sigma_lens^2 + sigma_muz^2)
-                                                               scatter in M at fixed x
+    m - mu(z) | L     ~ N(L, e_m^2 + sigma_lens^2 + sigma_muz^2)
     x_obs | x         ~ N(x, k^2 C_i)                          light-curve covariance
 
-with sigma_M = exp(log_f) and psi the parent luminosity function expressed
-in the selection (attenuated) magnitude
-u = L + mu(z) + Delta_att.  The selection depends on (m_att, z) only, so
+with zeta = log10((1 + z) / 2.5) and psi the parent luminosity function
+expressed in the selection (attenuated) magnitude
+u = L + mu(z) + Delta_att.  The intrinsic scatter of the relation is the
+scatter eta of the variability at fixed luminosity; the magnitude has no
+intrinsic scatter term (only its measurement, lensing and redshift-error
+variances).  The redshift term tau_z of the mean timescale is fixed at 0 by
+default (see EIV_TAU_Z_FIXED).  The selection depends on (m_att, z) only, so
 
     p(m_att, x_obs | z, selected) = p(m_att | z, selected) * p(x_obs | m_att, z).
 
 The first factor contains none of the relation parameters and, because psi is
 fixed in apparent magnitude at each z, none of the cosmological parameters
-either (only sigma_M through a negligible smoothing).  The likelihood used here
+either.  The likelihood used here
 is therefore the second factor, in which the completeness map cancels exactly:
 
     p(x_obs | m, z) = int dL p(L | m, z) N(x_obs; xbar(L), Sigma + k^2 C_i)
@@ -29,15 +32,14 @@ Both integrals over L are evaluated with K-node Gauss-Hermite quadrature on
 the Gaussian N(u; m_att, v_i); the dependence on x is analytic.  xbar(L) and
 Sigma follow from the two conditionals above:
 
-    tbar = tau0 + tau_L (L - L_ref),   sbar = (L - M0 - beta tbar) / alpha
+    tbar = tau0 + tau_L (L - L_ref) + tau_z zeta,   sbar = (L - M0 - beta tbar) / alpha
     Sigma = [[(beta/alpha)^2 s_t^2 + eta^2, -(beta/alpha) s_t^2],
              [-(beta/alpha) s_t^2,           s_t^2]]
-
-The limits eta -> 0 (scatter in M at fixed x only) and sigma_M -> 0 (scatter
-in x at fixed L only) are both contained.
 """
 
 from __future__ import annotations
+
+import os
 
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
@@ -52,6 +54,7 @@ EIV_TAU0_PARAM = "eiv_tau0"
 EIV_TAU_LUM_PARAM = "eiv_tau_lum"
 EIV_LOG_TAU_STD_PARAM = "eiv_log_tau_std"
 EIV_LOG_ERR_SCALE_PARAM = "eiv_log_err_scale"
+EIV_TAU_Z_PARAM = "eiv_tau_z"
 
 EIV_HYPER_PRIORS = (
     (EIV_LOG_ETA_PARAM, (float(np.log(0.003)), float(np.log(0.5)))),
@@ -60,17 +63,20 @@ EIV_HYPER_PRIORS = (
     (EIV_LOG_TAU_STD_PARAM, (float(np.log(0.01)), float(np.log(2.0)))),
 )
 EIV_ERR_SCALE_PRIOR = (EIV_LOG_ERR_SCALE_PARAM, (float(np.log(0.25)), float(np.log(4.0))))
-# In latent-lf mode log_f is the luminosity scatter at fixed x, which may vanish.
-EIV_LOG_F_PRIOR = (float(np.log(0.01)), float(np.log(1.5)))
+EIV_TAU_Z_PRIOR = (EIV_TAU_Z_PARAM, (-5.0, 5.0))
 EIV_LATEX_LABELS = {
     EIV_LOG_ETA_PARAM: r"$\ln\eta_\sigma$",
     EIV_TAU0_PARAM: r"$\tau_0$",
     EIV_TAU_LUM_PARAM: r"$\tau_L$",
     EIV_LOG_TAU_STD_PARAM: r"$\ln s_\tau$",
     EIV_LOG_ERR_SCALE_PARAM: r"$\ln k_{\rm err}$",
+    EIV_TAU_Z_PARAM: r"$\tau_z$",
 }
 
 EIV_TAU_LUM_PIVOT = -24.0  # L_ref (mag)
+EIV_Z_PIVOT = 1.5  # zeta = log10((1 + z) / (1 + EIV_Z_PIVOT)) of the redshift term tau_z
+EIV_TAU_Z_ENV = "QVC_EIV_TAU_Z_FIXED"
+EIV_TAU_Z_FREE = "free"
 EIV_DEFAULT_NODES = 24
 EIV_DEFAULT_LF_MODEL = "wang2026_type1_lade_a"
 EIV_ALPHA_NU_MEAN = -0.5  # parent continuum slope of the completeness mock
@@ -109,9 +115,75 @@ def resolve_eiv_mode(mode, *, only_sna=False):
     return normalize_eiv_mode(mode)
 
 
+def _eiv_tau_z_fixed_from_env():
+    """Value of the redshift term tau_z of the mean timescale from QVC_EIV_TAU_Z_FIXED.
+
+    Unset or empty (the default): tau_z is fixed at 0 and is not a parameter.
+    A number inside the tau_z prior bounds: tau_z is fixed at that value.
+    ``free``: tau_z is a sampled hyperparameter (``eiv_tau_z``, uniform prior
+    in EIV_TAU_Z_PRIOR), returned as None.
+    """
+    raw = os.environ.get(EIV_TAU_Z_ENV, "").strip()
+    if not raw:
+        return 0.0
+    if raw.lower() == EIV_TAU_Z_FREE:
+        return None
+    low, high = EIV_TAU_Z_PRIOR[1]
+    try:
+        value = float(raw)
+    except ValueError:
+        value = np.nan
+    if not (np.isfinite(value) and low <= value <= high):
+        raise ValueError(
+            f"{EIV_TAU_Z_ENV} must be empty, {EIV_TAU_Z_FREE!r} or a number in [{low:g}, {high:g}]; got {raw!r}."
+        )
+    return value
+
+
+# None: tau_z is sampled; a number: tau_z is fixed at that value (0 by default).
+EIV_TAU_Z_FIXED = _eiv_tau_z_fixed_from_env()
+
+
+def eiv_tau_z_value(params):
+    """tau_z of a parameter point: the fixed value, or the sampled ``eiv_tau_z`` when it is free."""
+    if EIV_TAU_Z_FIXED is None:
+        return float(params[EIV_TAU_Z_PARAM])
+    if EIV_TAU_Z_PARAM in params and float(params[EIV_TAU_Z_PARAM]) != EIV_TAU_Z_FIXED:
+        raise ValueError(
+            f"eiv_tau_z is fixed at {EIV_TAU_Z_FIXED:g} ({EIV_TAU_Z_ENV}) but the parameter point "
+            f"has {float(params[EIV_TAU_Z_PARAM]):g}."
+        )
+    return float(EIV_TAU_Z_FIXED)
+
+
+def eiv_zeta(z):
+    """Redshift variable of the tau_z term, zeta = log10((1 + z) / (1 + EIV_Z_PIVOT))."""
+    return np.log10((1.0 + np.asarray(z, dtype=float)) / (1.0 + EIV_Z_PIVOT))
+
+
+def eiv_params_at_redshift(params, z):
+    """``params`` with the tau_z term folded into a per-object tau0 (tau0 + tau_z zeta).
+
+    For the functions built on :func:`_x_mean_and_cov`, which accept a
+    per-object tau0.  With tau_z = 0 (the default) ``params`` is returned
+    unchanged.
+    """
+    tau_z = eiv_tau_z_value(params)
+    if tau_z == 0.0:
+        return params
+    out = {k: v for k, v in params.items() if k != EIV_TAU_Z_PARAM}
+    out[EIV_TAU0_PARAM] = np.asarray(params[EIV_TAU0_PARAM], dtype=float) + tau_z * eiv_zeta(z)
+    return out
+
+
 def eiv_hyper_priors(*, free_error_scale=False):
-    """Ordered (label, bounds) of the extra latent-lf hyperparameters."""
+    """Ordered (label, bounds) of the extra latent-lf hyperparameters.
+
+    ``eiv_tau_z`` is included only when it is free (QVC_EIV_TAU_Z_FIXED=free).
+    """
     priors = list(EIV_HYPER_PRIORS)
+    if EIV_TAU_Z_FIXED is None:
+        priors.append(EIV_TAU_Z_PRIOR)
     if free_error_scale:
         priors.append(EIV_ERR_SCALE_PRIOR)
     return priors
@@ -340,13 +412,15 @@ def eiv_lf_conditional(
     n_nodes=EIV_DEFAULT_NODES,
     return_details=False,
     lnpsi_rows=None,
+    zeta=None,
 ):
     """Per-object ln p(x_obs | m, z) of the latent-lf model.
 
     dm_obs = m_dered - mu(z) (observed absolute magnitude), m_att is the
-    selection magnitude, v_mag the total variance between m - mu and L
-    (sigma_M^2 included), (s_obs, t_obs) the regressors minus the pivots and
-    (var_s, var_t, cov_st) their (unscaled) measurement covariance.
+    selection magnitude, v_mag the total variance between m - mu and L,
+    (s_obs, t_obs) the regressors minus the pivots and
+    (var_s, var_t, cov_st) their (unscaled) measurement covariance.  ``zeta``
+    (:func:`eiv_zeta` of the redshifts) is needed only when tau_z is not 0.
     ``lnpsi_table`` is a per-object table (one row per object) or, with
     ``lnpsi_rows=(j, f)`` from :func:`eiv_lf_row_weights`, the compact (z, u)
     table.
@@ -359,6 +433,7 @@ def eiv_lf_conditional(
     k2 = np.exp(2.0 * float(params.get(EIV_LOG_ERR_SCALE_PARAM, 0.0)))
     tau0 = float(params[EIV_TAU0_PARAM])
     tau_l = float(params[EIV_TAU_LUM_PARAM])
+    tau_z = eiv_tau_z_value(params)
 
     g, lnw = _gh_nodes(n_nodes)
     sd = np.sqrt(v_mag)
@@ -366,6 +441,10 @@ def eiv_lf_conditional(
     lnprior = lnw[None, :] + _interp_rows(lnpsi_table, u0, du, m_att[:, None] + offs, rows=lnpsi_rows)
     L = dm_obs[:, None] + offs
     tbar = tau0 + tau_l * (L - EIV_TAU_LUM_PIVOT)
+    if tau_z != 0.0:
+        if zeta is None:
+            raise ValueError("eiv_lf_conditional needs zeta when tau_z is not 0.")
+        tbar = tbar + (tau_z * np.asarray(zeta, dtype=float))[:, None]
     sbar = (L - M0 - beta * tbar) / alpha
     ratio = beta / alpha
     s_ss = ratio * ratio * st2 + eta2 + k2 * var_s
@@ -398,7 +477,7 @@ def eiv_lf_conditional(
     )
 
 
-def _eiv_inputs(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, pivots, include_sigma_m=True):
+def _eiv_inputs(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, pivots):
     """Arrays fed to :func:`eiv_lf_conditional` for one parameter point."""
     from qvc.hubble.hubble_completeness_refactored import COMPLETENESS_MAG_COL
 
@@ -417,8 +496,7 @@ def _eiv_inputs(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, pivots, i
     m_err = np.asarray(agn_data["apparent_mag_2500_err"], dtype=float)
     m_att = np.asarray(agn_data[COMPLETENESS_MAG_COL], dtype=float)
     z = np.asarray(agn_data["z"], dtype=float)
-    sigma_m2 = np.exp(2.0 * float(params["log_f"])) if include_sigma_m else 0.0
-    v_mag = sigma_m2 + m_err**2 + np.asarray(sigma_lens) ** 2 + np.asarray(sigma_mu_z) ** 2
+    v_mag = m_err**2 + np.asarray(sigma_lens) ** 2 + np.asarray(sigma_mu_z) ** 2
     es = np.asarray(agn_data["log_sigma_uv_std_psd"], dtype=float)
     et = np.asarray(agn_data["log_tau_uv_rf_std_psd"], dtype=float)
     return dict(
@@ -434,6 +512,7 @@ def _eiv_inputs(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, pivots, i
         lnpsi_rows=eiv_lf_row_weights(agn_data, z),
         u0=float(agn_data[EIV_U0_COL]),
         du=float(agn_data[EIV_DU_COL]),
+        zeta=eiv_zeta(z),
     )
 
 
@@ -762,7 +841,7 @@ def eiv_object_distance(params, agn_data, *, mu_cosmo, sigma_lens, sigma_mu_z, p
     lnprior = lnprior - _logsumexp_rows(lnprior)[:, None]
     lnprior[~finite] = np.nan  # no estimate for objects without a finite magnitude
     return eiv_distance_from_variability(
-        params,
+        eiv_params_at_redshift(params, agn_data["z"]),
         L_nodes=inputs["dm_obs"][:, None] + offs,
         ln_w=lnprior,
         mu_ref=np.asarray(mu_cosmo, dtype=float),

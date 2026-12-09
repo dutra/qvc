@@ -43,6 +43,7 @@ from qvc.hubble.hubble_eiv_lf import (
     eiv_lf_conditional,
     eiv_luminosity_from_variability,
     eiv_object_distance,
+    eiv_params_at_redshift,
     _eiv_inputs,
 )
 from qvc.hubble.hubble_utils import convert_M2500_to_logL2500
@@ -61,8 +62,7 @@ EIV_RESIDUAL_COLUMN_DOCS = {
     "resid": "mu_obj - mu_model_median",
     "resid_vs_sn": "mu_obj - mu_SN(z), mu_SN from the published Pantheon+ flat LCDM (Brout et al. 2022: H0=73.6, Om0=0.334; no offset removed)",
     "L_hat_median": "posterior median of E[L | m, z, theta] (luminosity from the magnitude; x axis of the INVERSION figures, y axis of the PREDICTOR figures)",
-    "sd_L_given_m": "sd(L | m, z) with the full magnitude variance (sigma_M, e_m, lensing, redshift error)",
-    "sd_L_given_m_meas": "sd(L | m, z) with sigma_M = 0 (e_m, lensing, redshift error only)",
+    "sd_L_given_m": "sd(L | m, z) with the magnitude variance of the likelihood (e_m, lensing, redshift error)",
     "L_from_variability": "mean of p(L | x_obs, z, in sample): absolute magnitude predicted from the variability alone (posterior-median parameters; luminosity prior = the fit sample's p(L | m_j, z_j) near z, own object left out); x axis of the PREDICTOR figures",
     "sd_L_from_variability": "standard deviation of p(L | x_obs, z, in sample)",
     "M_relation": "M0 + alpha s_obs + beta t_obs at the posterior-median parameters: the fitted relation evaluated at the measured variability; unbiased against the true magnitude (E[M_relation | true M] = true M), not a per-object luminosity estimate; y axis of the INVERSION figures",
@@ -143,23 +143,17 @@ def eiv_posterior_hubble_products(
             for k, v in data.items()}
     z = np.asarray(data["z"], dtype=float)
     z_err = np.asarray(data["z_err"], dtype=float)
-    keys = ("mu", "L_hat", "var_L_given_m", "var_L_given_m_meas")
+    keys = ("mu", "L_hat", "var_L_given_m")
     draws = {k: [] for k in keys}
     rows = _evenly_spaced(len(samples), max_draws)
     for row in rows:
         params = dict(zip(labels, samples[row]))
         mu, sl, sz = eiv_distance_terms(z, z_err, _cosmology(cosmo_model, params))
-        terms = {}
-        for key, include in (("", True), ("_meas", False)):
-            inputs = _eiv_inputs(params, data, mu_cosmo=mu, sigma_lens=sl, sigma_mu_z=sz, pivots=pivots,
-                                 include_sigma_m=include)
-            _, det = eiv_lf_conditional(params, return_details=True, **inputs)
-            terms["var_L_given_m" + key] = det["var_L_given_m"]
-            if include:
-                terms["L_hat"] = det["E_L_given_m"]
+        inputs = _eiv_inputs(params, data, mu_cosmo=mu, sigma_lens=sl, sigma_mu_z=sz, pivots=pivots)
+        _, det = eiv_lf_conditional(params, return_details=True, **inputs)
         draws["mu"].append(mu)
-        for k in keys[1:]:
-            draws[k].append(terms[k])
+        draws["L_hat"].append(det["E_L_given_m"])
+        draws["var_L_given_m"].append(det["var_L_given_m"])
     med = {k: np.median(np.asarray(v), axis=0) for k, v in draws.items()}
     med_params = dict(zip(labels, np.median(samples, axis=0)))
     out = dict(
@@ -168,7 +162,6 @@ def eiv_posterior_hubble_products(
         mu_model_median=med["mu"],
         L_hat_median=med["L_hat"],
         sd_L_given_m=np.sqrt(med["var_L_given_m"]),
-        sd_L_given_m_meas=np.sqrt(med["var_L_given_m_meas"]),
     )
     # per-object distance modulus at the posterior-median parameters (the grid is placed with the
     # posterior-median cosmology; the estimate does not depend on it)
@@ -182,7 +175,7 @@ def eiv_posterior_hubble_products(
     out["mu_sn"] = sn
     out["resid_vs_sn"] = dist["mu"] - sn
     pred = eiv_luminosity_from_variability(
-        med_params,
+        eiv_params_at_redshift(med_params, z),
         s_obs=np.asarray(data["log_sigma_uv"], dtype=float) - float(pivots[0]),
         t_obs=np.asarray(data["log_tau_uv_rf"], dtype=float) - float(pivots[1]),
         var_s=np.asarray(data["log_sigma_uv_std_psd"], dtype=float) ** 2,
@@ -525,7 +518,7 @@ def _relation_label(params, pivots):
 
 def _figure_mask(products, fit_mask):
     mask = np.asarray(fit_mask, dtype=bool).copy()
-    for col in ("L_hat_median", "sd_L_given_m_meas", "L_from_variability", "sd_L_from_variability", "M_relation",
+    for col in ("L_hat_median", "sd_L_given_m", "L_from_variability", "sd_L_from_variability", "M_relation",
                 "M_relation_err_lc"):
         mask &= np.isfinite(np.asarray(products[col], dtype=float))
     return mask
@@ -555,7 +548,7 @@ def write_eiv_l2500_figures(products, fit_mask, plot_path, *, title):
 
     mask = _figure_mask(products, fit_mask)
     params = products["median_params"]
-    actual, actual_err = products["L_hat_median"][mask], products["sd_L_given_m_meas"][mask]
+    actual, actual_err = products["L_hat_median"][mask], products["sd_L_given_m"][mask]
     rel = suberlak21_relation_slope(params["alpha_agn"], params["beta_agn"])
     panels = {
         "inversion": dict(M_x=actual, err_x=actual_err, M_y=products["M_relation"][mask], err_y=products["M_relation_err_lc"][mask],
@@ -614,9 +607,8 @@ def write_eiv_m2500_binned_figures(products, fit_mask, plot_path, *, title, z_wi
     a = float(params["alpha_agn"])
     eta = float(np.exp(params[EIV_LOG_ETA_PARAM]))
     z = np.asarray(products["z"], dtype=float)[mask]
-    y, ey = products["L_hat_median"][mask], products["sd_L_given_m_meas"][mask]
-    # chi2: E[M | m, z] differs from the true M by sd(L | m, z) including sigma_M; the drawn error bar stays the measurement part
-    ey_chi = products["sd_L_given_m"][mask] if "sd_L_given_m" in products else ey
+    y, ey = products["L_hat_median"][mask], products["sd_L_given_m"][mask]
+    ey_chi = ey  # chi2: E[M | m, z] differs from the true M by sd(L | m, z)
     n_all = int(mask.sum())
     pred = {"inversion": (products["M_relation"][mask], np.sqrt(products["M_relation_err_lc"][mask] ** 2 + (a * eta) ** 2)),
             "predictor": (products["L_from_variability"][mask], products["sd_L_from_variability"][mask])}

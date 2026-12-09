@@ -16,7 +16,6 @@ TRUTH = {
     "M0_agn": -22.0,
     "alpha_agn": 7.5,
     "beta_agn": -2.7,
-    "log_f": np.log(0.3),
     E.EIV_LOG_ETA_PARAM: np.log(0.08),
     E.EIV_TAU0_PARAM: 0.05,
     E.EIV_TAU_LUM_PARAM: -0.1,
@@ -40,7 +39,7 @@ def _quadratic_table(n, u0=10.0, u1=32.0, du=0.05, slope=1.5, curv=-0.08, centre
     return np.tile(row, (n, 1)), u0, du, (slope, curv, centre)
 
 
-def _mock(n=3000, seed=3, sigma_m=0.3, eta=0.08, slope=1.5, curv=-0.08, centre=21.0, cosmo=None):
+def _mock(n=3000, seed=3, sigma_m=0.0, eta=0.08, slope=1.5, curv=-0.08, centre=21.0, cosmo=None):
     """Draw from the latent-lf generative model with a quadratic ln psi(u) and a flux limit."""
     rng = np.random.default_rng(seed)
     cosmo = FlatLambdaCDM(H0=70.0, Om0=0.3) if cosmo is None else cosmo
@@ -90,6 +89,13 @@ def _mock(n=3000, seed=3, sigma_m=0.3, eta=0.08, slope=1.5, curv=-0.08, centre=2
     return data
 
 
+def _standard_labels(cosmo_model="FlatLambdaCDM"):
+    """Relation and cosmology columns of a latent-lf run (its labels without the hyperparameters)."""
+    _, labels, _ = get_model_params(cosmo_model, only_agn=True, eiv_mode="latent-lf", prior_profile="centered_lcdm_om01")
+    hyper = E.eiv_hyper_labels()
+    return [label for label in labels if label not in hyper]
+
+
 def _theta(params, cosmo_values, labels):
     full = dict(params)
     full.update(cosmo_values)
@@ -102,12 +108,13 @@ def test_default_model_params_unchanged_and_eiv_labels_appended():
         "FlatLambdaCDM", only_agn=True, prior_profile="centered_lcdm_om01", eiv_mode="latent-lf"
     )
     assert base[1] == ["M0_agn", "alpha_agn", "beta_agn", "log_f", "H0", "Om0"]
-    assert eiv[1][: len(base[1])] == base[1]
-    assert eiv[1][len(base[1]):] == E.eiv_hyper_labels()
-    assert eiv[0]["log_f"] == E.EIV_LOG_F_PRIOR
-    assert base[0]["log_f"] != E.EIV_LOG_F_PRIOR
+    # latent-lf: no magnitude scatter parameter (log_f), the hyperparameters follow the other columns
+    assert eiv[1] == ["M0_agn", "alpha_agn", "beta_agn", "H0", "Om0"] + E.eiv_hyper_labels()
+    assert "log_f" not in eiv[0] and not hasattr(E, "EIV_LOG_F_PRIOR")
     free = get_model_params("FlatLambdaCDM", only_agn=True, eiv_mode="latent-lf", eiv_free_error_scale=True)
     assert free[1][-1] == E.EIV_LOG_ERR_SCALE_PARAM
+    with pytest.raises(ValueError):
+        get_model_params("FlatLambdaCDM", only_agn=True, eiv_mode="latent-lf", use_redshift_log_f_term=True)
     with pytest.raises(ValueError):
         E.normalize_eiv_mode("hierarchical")
 
@@ -195,7 +202,6 @@ def test_flat_lf_limit_is_gaussian_inverse_regression():
     s_obs = rng.normal(0, 0.2, n)
     t_obs = rng.normal(0, 0.3, n)
     p = dict(TRUTH)
-    p["log_f"] = np.log(1e-4)
     v = np.full(n, 1e-8)
     ll = E.eiv_lf_conditional(
         p, dm_obs=dm, m_att=np.full(n, 20.0), v_mag=v, s_obs=s_obs, t_obs=t_obs,
@@ -239,14 +245,36 @@ def _conditional_with_tau_z(params, tau_z, zeta, *, dm_obs, m_att, v_mag, s_obs,
 
 
 def test_model_without_redshift_term_equals_earlier_model_at_tau_z_zero():
-    """The mean log timescale has no redshift term: the likelihood is the earlier one at tau_z = 0."""
+    """By default tau_z is fixed at 0: no eiv_tau_z parameter, and the likelihood is the earlier one at tau_z = 0."""
+    assert E.EIV_TAU_Z_FIXED == 0.0
     assert E.eiv_hyper_labels() == [E.EIV_LOG_ETA_PARAM, E.EIV_TAU0_PARAM, E.EIV_TAU_LUM_PARAM, E.EIV_LOG_TAU_STD_PARAM]
     data = _mock(n=500)
     inputs = E._eiv_inputs(TRUTH, data, **_kw(data))
     zeta = np.log10((1.0 + data["z"]) / 2.5)  # earlier redshift variable, pivot z = 1.5
+    np.testing.assert_array_equal(inputs.pop("zeta"), zeta)
     ll = E.eiv_lf_conditional(TRUTH, **inputs)
     np.testing.assert_allclose(ll, _conditional_with_tau_z(TRUTH, 0.0, zeta, **inputs), rtol=0, atol=1e-12)
     assert np.max(np.abs(ll - _conditional_with_tau_z(TRUTH, -0.6, zeta, **inputs))) > 1e-3
+
+
+def test_free_tau_z_is_the_earlier_model(monkeypatch):
+    """QVC_EIV_TAU_Z_FIXED=free samples eiv_tau_z; the likelihood is then the earlier model at that tau_z."""
+    monkeypatch.setattr(E, "EIV_TAU_Z_FIXED", None)
+    assert E.eiv_hyper_labels() == [E.EIV_LOG_ETA_PARAM, E.EIV_TAU0_PARAM, E.EIV_TAU_LUM_PARAM, E.EIV_LOG_TAU_STD_PARAM,
+                                    E.EIV_TAU_Z_PARAM]
+    assert E.eiv_hyper_labels(free_error_scale=True)[-1] == E.EIV_LOG_ERR_SCALE_PARAM
+    data = _mock(n=500)
+    p = dict(TRUTH, **{E.EIV_TAU_Z_PARAM: -0.6})
+    inputs = E._eiv_inputs(p, data, **_kw(data))
+    zeta = inputs.pop("zeta")
+    ll = E.eiv_lf_conditional(dict(p), zeta=zeta, **inputs)
+    np.testing.assert_allclose(ll, _conditional_with_tau_z(p, -0.6, zeta, **inputs), rtol=0, atol=1e-12)
+    with pytest.raises(KeyError):
+        E.eiv_lf_conditional(dict(TRUTH), zeta=zeta, **inputs)  # free tau_z must be in the parameter point
+    # the functions built on a per-object tau0 see tau0 + tau_z zeta
+    folded = E.eiv_params_at_redshift(p, data["z"])
+    assert E.EIV_TAU_Z_PARAM not in folded
+    np.testing.assert_allclose(folded[E.EIV_TAU0_PARAM], TRUTH[E.EIV_TAU0_PARAM] - 0.6 * zeta)
 
 def test_luminosity_pivot_is_a_reparametrization_of_tau0(monkeypatch):
     """Moving L_ref by d equals shifting tau0 by tau_L * d; the pivot is -24 mag."""
@@ -368,11 +396,11 @@ def test_eiv_posterior_products_and_binned_errors(tmp_path):
 
     data = _mock(n=1500)
     rng = np.random.default_rng(9)
-    _, labels, _ = get_model_params("FlatLambdaCDM", only_agn=True, prior_profile="centered_lcdm_om01")
+    labels = _standard_labels()
     hyper_labels = E.eiv_hyper_labels()
     n = 40
     std = np.array([[TRUTH["M0_agn"] + rng.normal(0, 0.05), TRUTH["alpha_agn"] + rng.normal(0, 0.1),
-                     TRUTH["beta_agn"], TRUTH["log_f"] + rng.normal(0, 0.2), 70.0, 0.3 + rng.normal(0, 0.02)] for _ in range(n)])
+                     TRUTH["beta_agn"], 70.0, 0.3 + rng.normal(0, 0.02)] for _ in range(n)])
     hyp = np.array([[TRUTH[k] for k in hyper_labels] for _ in range(n)])
     prod = eiv_posterior_hubble_products(std, labels, hyp, hyper_labels, data, cosmo_model="FlatLambdaCDM", pivots=PIVOTS)
     assert prod["n_draws"] == n
@@ -499,7 +527,7 @@ def _figure_products(d, actual_err=0.05, seed=0):
         TRUTH, s_obs=d["s_obs"], t_obs=d["t_obs"], var_s=d["var_s"], var_t=d["var_t"], cov_st=d["cov_st"], z=d["z"],
         pop_z=d["z"], pop_L_mean=actual, pop_L_sd=np.full(n, actual_err), self_index=np.arange(n), z_kernel=0.1)
     a, b = TRUTH["alpha_agn"], TRUTH["beta_agn"]
-    return dict(z=d["z"], L_hat_median=actual, sd_L_given_m_meas=np.full(n, actual_err), L_from_variability=pred["mean"],
+    return dict(z=d["z"], L_hat_median=actual, sd_L_given_m=np.full(n, actual_err), L_from_variability=pred["mean"],
                 sd_L_from_variability=pred["sd"], M_relation=TRUTH["M0_agn"] + a * d["s_obs"] + b * d["t_obs"],
                 M_relation_err_lc=np.sqrt(a * a * d["var_s"] + b * b * d["var_t"] + 2 * a * b * d["cov_st"]),
                 median_params=dict(TRUTH), pivots=PIVOTS)
@@ -588,12 +616,11 @@ def test_object_distance_without_measurement_errors_is_the_direct_inversion():
 
 
 def test_object_distance_is_unbiased_and_calibrated_on_the_latent_lf_mock():
-    data = _mock(n=3000, seed=21, sigma_m=0.05)
+    data = _mock(n=3000, seed=21)
     cosmo = FlatLambdaCDM(H0=70.0, Om0=0.3)
     mu_true = cosmo.distmod(data["z"]).value
     kw = _kw(data)
     params = dict(TRUTH)
-    params["log_f"] = np.log(0.05)
     r = E.eiv_object_distance(params, data, **kw)
     res = r["mu"] - mu_true
     pull = res / r["sd"]
@@ -651,9 +678,9 @@ def test_products_and_summary_skip_objects_without_inputs(tmp_path):
     data = _mock(n=600)
     data["log_sigma_uv"] = data["log_sigma_uv"].copy()
     data["log_sigma_uv"][4] = np.nan
-    _, labels, _ = get_model_params("FlatLambdaCDM", only_agn=True, prior_profile="centered_lcdm_om01")
+    labels = _standard_labels()
     hyper_labels = E.eiv_hyper_labels()
-    std = np.array([[TRUTH["M0_agn"], TRUTH["alpha_agn"], TRUTH["beta_agn"], TRUTH["log_f"], 70.0, 0.3]] * 5)
+    std = np.array([[TRUTH["M0_agn"], TRUTH["alpha_agn"], TRUTH["beta_agn"], 70.0, 0.3]] * 5)
     hyp = np.array([[TRUTH[k] for k in hyper_labels]] * 5)
     prod = eiv_posterior_hubble_products(std, labels, hyp, hyper_labels, data, cosmo_model="FlatLambdaCDM", pivots=PIVOTS)
     assert np.isnan(prod["mu_obj"][4]) and np.isnan(prod["L_from_variability"][4]) and prod["n_without_inputs"] == 1
@@ -664,3 +691,17 @@ def test_products_and_summary_skip_objects_without_inputs(tmp_path):
     for key in ("agn_wmean_offset_vs_model", "agn_wmean_offset_vs_sn_reference", "sd_resid", "chi2_red_resid"):
         assert np.isfinite(summary[key])
     assert np.all(np.isfinite(summary["step_vs_model"]))
+
+
+def test_cosmo_corner_takes_the_latent_lf_columns(tmp_path):
+    """The EIV run's corner plot gets its column names (no log_f) instead of inferring them from the shape."""
+    from qvc.hubble.hubble_plotting import plot_cosmo_corner
+
+    labels = _standard_labels()
+    rng = np.random.default_rng(2)
+    n = 400
+    samples = np.column_stack([rng.normal(-22, 0.05, n), rng.normal(7.5, 0.1, n), rng.normal(-2.7, 0.1, n),
+                               rng.normal(70, 0.5, n), rng.normal(0.3, 0.02, n)])
+    plot_cosmo_corner(None, samples, "FlatLambdaCDM", None, None, show=False, plot_path=str(tmp_path),
+                      include_alpha_beta=True, only_agn=True, model_labels=labels)
+    assert any(tmp_path.iterdir())
