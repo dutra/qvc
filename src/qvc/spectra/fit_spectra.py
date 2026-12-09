@@ -47,7 +47,28 @@ except ValueError:
     print(f"Invalid NUM_CORES value '{num_cores}', falling back to os.cpu_count().")
     num_cores = os.cpu_count() or 1
 
-os.environ["XLA_FLAGS"] = f"--xla_force_host_platform_device_count={num_cores}"
+# Opt-in memory-saving XLA setting: QVC_XLA_MEMORY_SAVING=1 must be set before Python
+# starts (the JAX backend is initialized during these imports, so a later change of
+# XLA_FLAGS does not reach XLA). Unset (the default), XLA_FLAGS is set exactly as before.
+XLA_MEMORY_SAVING_ENV = "QVC_XLA_MEMORY_SAVING"
+XLA_MEMORY_SAVING_FLAG = "--xla_disable_hlo_passes=simplify-while-loops"
+
+
+def xla_flags_for(num_cores, environ):
+    """XLA_FLAGS this module sets at import."""
+    device_flag = f"--xla_force_host_platform_device_count={num_cores}"
+    if environ.get(XLA_MEMORY_SAVING_ENV, "") != "1":
+        return device_flag
+    # Keep the caller's other flags; replace any device-count flag; add the memory flag once.
+    kept = [
+        flag
+        for flag in environ.get("XLA_FLAGS", "").split()
+        if not flag.startswith("--xla_force_host_platform_device_count=") and flag != XLA_MEMORY_SAVING_FLAG
+    ]
+    return " ".join([*kept, device_flag, XLA_MEMORY_SAVING_FLAG])
+
+
+os.environ["XLA_FLAGS"] = xla_flags_for(num_cores, os.environ)
 os.environ["JAX_PLATFORM_NAME"] = "cpu"
 
 from qvc.hubble.hubble_utils import match_radec, resolve_qvc_data_path
@@ -76,33 +97,62 @@ try:
         build_tied_line_meta_from_linelist,
         reconstruct_posterior_components,
     )
-except ModuleNotFoundError as exc:
-    if exc.name != "jaxqsofit":
-        raise
+except ImportError as exc:
+    # jaxqsofit not installed, or an installed jaxqsofit that needs the flat jaxsedfit layout, which
+    # jaxsedfit removed in its package layout (upstream #182): use jaxsedfit's own spectral modules.
+    import importlib.util as _importlib_util
 
-    from jaxsedfit.spectral_config import (
-        BALConfig,
-        ContinuumConfig,
-        FitConfig,
-        HostConfig,
-        InferenceConfig,
-        LineConfig,
-        Observation,
-        OutputConfig,
-        PreprocessingConfig,
-        PSFPhotometryData,
-        PriorConfig,
-        SpectroscopyData,
-    )
-    from jaxsedfit.spectral_custom_components import normalize_custom_line_components
-    from jaxsedfit.spectral_model import (
-        _broad_line_mask,
-        _evaluate_custom_line_component_jax,
-        _extract_line_table_from_prior_config,
-        _many_gauss_lnlam,
-        build_tied_line_meta_from_linelist,
-        reconstruct_posterior_components,
-    )
+    _jaxsedfit_package_layout = _importlib_util.find_spec("jaxsedfit.spectral_config") is None
+    if exc.name != "jaxqsofit" and not _jaxsedfit_package_layout:
+        raise
+    if not _jaxsedfit_package_layout:
+        from jaxsedfit.spectral_config import (
+            BALConfig,
+            ContinuumConfig,
+            FitConfig,
+            HostConfig,
+            InferenceConfig,
+            LineConfig,
+            Observation,
+            OutputConfig,
+            PreprocessingConfig,
+            PSFPhotometryData,
+            PriorConfig,
+            SpectroscopyData,
+        )
+        from jaxsedfit.spectral_custom_components import normalize_custom_line_components
+        from jaxsedfit.spectral_model import (
+            _broad_line_mask,
+            _evaluate_custom_line_component_jax,
+            _extract_line_table_from_prior_config,
+            _many_gauss_lnlam,
+            build_tied_line_meta_from_linelist,
+            reconstruct_posterior_components,
+        )
+    else:
+        from jaxsedfit.spectral.config import (
+            BALConfig,
+            ContinuumConfig,
+            FitConfig,
+            HostConfig,
+            InferenceConfig,
+            LineConfig,
+            Observation,
+            OutputConfig,
+            PreprocessingConfig,
+            PSFPhotometryData,
+            PriorConfig,
+            SpectroscopyData,
+        )
+        from jaxsedfit.spectral.custom_components import normalize_custom_line_components
+        from jaxsedfit.spectral.model import (
+            _broad_line_mask,
+            _evaluate_custom_line_component_jax,
+            _extract_line_table_from_prior_config,
+            _many_gauss_lnlam,
+            build_tied_line_meta_from_linelist,
+            reconstruct_posterior_components,
+        )
 
     class JAXQSOFit:
         """Fail clearly if the retired standalone spectral workflow is invoked."""

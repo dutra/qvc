@@ -40,6 +40,9 @@ from qvc.hubble.cuts import (
     resolve_chi2_cut_columns,
     summarize_chi2_cut_choices,
     ALLOW_MISSING_SCALAR_CUT_COLUMNS,
+    FIT_METHOD_COLUMN,
+    NO_CHAIN_EXEMPT_RHAT_COLUMNS,
+    NO_CHAIN_FIT_METHODS,
     COMPLETENESS_MAP_MAG_EDGE_MAX,
     COMPLETENESS_MAP_MAG_EDGE_MIN,
     COMPLETENESS_MAP_Z_EDGE_MAX,
@@ -149,6 +152,10 @@ def _scalar_parameter_cut_mask(frame, column, lower, upper):
             mask &= values <= upper
     if column in ALLOW_MISSING_SCALAR_CUT_COLUMNS:
         mask |= np.isnan(values)
+    if column in NO_CHAIN_EXEMPT_RHAT_COLUMNS and FIT_METHOD_COLUMN in frame.columns:
+        # Laplace rows have no chains, hence no R-hat: NaN passes for them only.
+        method = frame[FIT_METHOD_COLUMN].astype(str).str.strip().str.lower().to_numpy()
+        mask |= np.isnan(values) & np.isin(method, sorted(NO_CHAIN_FIT_METHODS))
     return mask
 
 
