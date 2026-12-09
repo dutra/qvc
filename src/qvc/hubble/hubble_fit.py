@@ -43,6 +43,7 @@ plt.style.use(Path(__file__).with_name("style.mplstyle"))
 z_pivot_sna = 0.0
 z_pivot_agn = 1.5
 DEFAULT_COMPLETENESS_SIM_FILE = None
+DEFAULT_COMPLETENESS_LF_MODEL = "wang2026_type1_lade_a"  # = hubble_eiv_lf.EIV_DEFAULT_LF_MODEL
 DEFAULT_COMPLETENESS_FOOTPRINT_AREA_DEG2 = 5.0
 Z_RANGE_SEMANTICS = "fit_only_v1"
 
@@ -6737,6 +6738,29 @@ def save_single_cosmo_results(prefix, mode_tag, models_dict):
     return output_path
 
 
+def resolve_completeness_lf_model(args):
+    """Default of --completeness_lf_model (None = not given), after the completeness magnitude is known.
+
+    Wang et al. (2026) LADE-A (:data:`DEFAULT_COMPLETENESS_LF_MODEL`, also the EIV parent LF) when the
+    completeness magnitude is 'attenuated' and the run is the NumPy/Dynesty single or full pipeline (the
+    default latent-lf fit); otherwise 'shen', the only LF those configurations support.
+    """
+    if args.completeness_lf_model is not None:
+        return args.completeness_lf_model
+    if (
+        not args.only_sna
+        and args.completeness_magnitude == "attenuated"
+        and args.run in {"single", "full"}
+        and not args.use_jax
+    ):
+        args.completeness_lf_model = DEFAULT_COMPLETENESS_LF_MODEL
+    else:
+        args.completeness_lf_model = "shen"
+    if not args.only_sna:
+        print(f"[EIV] --completeness_lf_model not given: using {args.completeness_lf_model!r}.")
+    return args.completeness_lf_model
+
+
 def configure_completeness_run_args(args):
     """Validate AGN selection modes, or ignore them for direct SNe-only fits."""
     if args.only_sna:
@@ -6808,7 +6832,7 @@ def configure_completeness_run_args(args):
             "joint-posterior selection attenuation currently supports only "
             "the default non-JAX single or full Hubble runs."
         )
-    if args.completeness_lf_model != "shen" and (
+    if args.completeness_lf_model not in (None, "shen") and (
         args.run not in {"single", "full"} or args.use_jax
     ):
         raise NotImplementedError(
@@ -7209,10 +7233,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--completeness_lf_model",
         choices=list(COMPLETENESS_LF_MODELS),
-        default="shen",
+        default=None,
         help=(
-            "Luminosity function used when a fresh completeness mock is "
-            "generated. Empirical Type-1 models require "
+            "Luminosity function of the completeness mock and, with "
+            "--eiv-mode latent-lf, the parent LF of the EIV likelihood. "
+            f"Default: {DEFAULT_COMPLETENESS_LF_MODEL} (Wang et al. 2026) when the "
+            "completeness magnitude is 'attenuated' in the NumPy/Dynesty "
+            "--run single or full pipelines (the default latent-lf fit); "
+            "'shen' otherwise. Empirical Type-1 models require "
             "--completeness_magnitude attenuated."
         ),
     )
@@ -7480,6 +7508,7 @@ if __name__ == "__main__":
             "then selects on the dereddened magnitude, not on the observed (attenuated) magnitude the "
             "survey selects on."
         )
+    resolve_completeness_lf_model(args)
     if eiv_is_active(args.eiv_mode) and (
         args.use_jax
         or args.run != "single"
