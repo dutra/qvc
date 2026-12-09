@@ -6,7 +6,6 @@ from dataclasses import dataclass
 
 from qvc.hubble.hubble_eiv_lf import (
     EIV_LATEX_LABELS,
-    EIV_LOG_F_PRIOR,
     eiv_hyper_priors,
     eiv_is_active,
 )
@@ -1371,6 +1370,8 @@ def get_model_params(
     eiv_active = eiv_is_active(eiv_mode)
     if eiv_active and only_sna:
         raise ValueError("The latent-lf errors-in-variables mode requires AGN data.")
+    if eiv_active and use_redshift_log_f_term:
+        raise ValueError("The latent-lf errors-in-variables mode has no log_f and no gamma_log_f_z term.")
     if only_sna and only_agn:
         raise ValueError("only_sna and only_agn cannot both be True.")
     if fixed_h0 is not None:
@@ -1491,11 +1492,13 @@ def get_model_params(
         raise ValueError("cosmo_model must be 'FlatwCDM' or 'Flatw0waCDM'")
 
     if eiv_active:
-        # log_f becomes the luminosity scatter at fixed regressors (may vanish);
-        # the population/scatter hyperparameters are appended after all
-        # standard parameters so that dropping the trailing columns recovers
-        # the standard parameter vector.
-        priors["log_f"] = EIV_LOG_F_PRIOR
+        # The latent-lf likelihood has no magnitude scatter term (its
+        # intrinsic scatter is eiv_log_eta, the scatter of the variability at
+        # fixed luminosity), so log_f is not a parameter.  The
+        # population/scatter hyperparameters are appended after all other
+        # parameters so that dropping the trailing columns recovers the
+        # relation and cosmology columns.
+        priors.pop("log_f")
         priors |= OrderedDict(eiv_hyper_priors(free_error_scale=eiv_free_error_scale))
 
     model_labels = list(priors.keys())

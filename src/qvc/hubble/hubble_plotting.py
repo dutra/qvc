@@ -5732,7 +5732,13 @@ def plot_cosmo_corner(
     use_f_agn_psf_2500_sigmoid_term=None,
     use_f_agn_psf_2500_flux_fraction_term=None,
     use_redshift_log_f_term=None,
+    model_labels=None,
 ):
+    """Cosmology corner plot.
+
+    ``model_labels`` names the sample columns; when omitted they are inferred
+    from the number of columns (the forward-likelihood parameterization).
+    """
     import os
     import numpy as np
     import matplotlib.pyplot as plt
@@ -5740,9 +5746,14 @@ def plot_cosmo_corner(
     from matplotlib.lines import Line2D
     from scipy.stats import gaussian_kde
     from scipy.ndimage import gaussian_filter
+    if model_labels is not None:
+        _, base_labels, base_latex = get_model_params(cosmo_model, only_agn=only_agn)
+        base_latex = dict(zip(base_labels, base_latex))
+        idx = {k: i for i, k in enumerate(model_labels)}
+        latex = {k: base_latex.get(k, k) for k in model_labels}
     # --- pull model labels from your config ---
     ref_samples = flat_samples_agn if flat_samples_agn is not None else flat_samples_sn
-    option_flags = resolve_model_option_flags(
+    option_flags = None if model_labels is not None else resolve_model_option_flags(
         cosmo_model,
         np.asarray(ref_samples).shape[1],
         only_sna=flat_samples_agn is None,
@@ -5754,18 +5765,19 @@ def plot_cosmo_corner(
         use_f_agn_psf_2500_flux_fraction_term=use_f_agn_psf_2500_flux_fraction_term,
         use_redshift_log_f_term=use_redshift_log_f_term,
     )
-    _, model_labels, model_labels_latex = get_model_params(
-        cosmo_model,
-        only_agn=option_flags["only_agn"],
-        use_alpha_lambda_term=option_flags["use_alpha_lambda_term"],
-        use_eta_sigma_term=option_flags["use_eta_sigma_term"],
-        use_redshift_mean_term=option_flags["use_redshift_mean_term"],
-        use_f_agn_psf_2500_sigmoid_term=option_flags["use_f_agn_psf_2500_sigmoid_term"],
-        use_f_agn_psf_2500_flux_fraction_term=option_flags["use_f_agn_psf_2500_flux_fraction_term"],
-        use_redshift_log_f_term=option_flags["use_redshift_log_f_term"],
-    )
-    idx = {k: i for i, k in enumerate(model_labels)}
-    latex = dict(zip(model_labels, model_labels_latex))
+    if option_flags is not None:
+        _, model_labels, model_labels_latex = get_model_params(
+            cosmo_model,
+            only_agn=option_flags["only_agn"],
+            use_alpha_lambda_term=option_flags["use_alpha_lambda_term"],
+            use_eta_sigma_term=option_flags["use_eta_sigma_term"],
+            use_redshift_mean_term=option_flags["use_redshift_mean_term"],
+            use_f_agn_psf_2500_sigmoid_term=option_flags["use_f_agn_psf_2500_sigmoid_term"],
+            use_f_agn_psf_2500_flux_fraction_term=option_flags["use_f_agn_psf_2500_flux_fraction_term"],
+            use_redshift_log_f_term=option_flags["use_redshift_log_f_term"],
+        )
+        idx = {k: i for i, k in enumerate(model_labels)}
+        latex = dict(zip(model_labels, model_labels_latex))
 
     # ---------- helpers ----------
     def _subset(samples, z_pivot, include_alpha_beta=False, include_m0_agn=False):
