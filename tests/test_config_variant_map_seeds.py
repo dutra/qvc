@@ -1,4 +1,5 @@
-"""The "map_seeds" key of --config-variant: several MAP starts, off when absent."""
+"""Several MAP starts: on by default (--map-starts 3), single start with --map-starts 1,
+explicit seeds through the "map_seeds" key of --config-variant."""
 import json
 from types import SimpleNamespace
 
@@ -17,7 +18,10 @@ def test_bad_map_seeds_are_refused(tmp_path, seeds):
 
 
 def test_map_starts_keep_the_lowest_loss_and_restore_the_seed(tmp_path):
-    core = pytest.importorskip("jaxsedfit.fitting.core")
+    try:
+        import jaxsedfit.fitting.core as core
+    except ImportError:
+        core = pytest.importorskip("jaxsedfit.core")
     steps = core._run_svi_steps
     loss = {3: 5.0, 13: 2.0, 23: np.nan}
 
@@ -48,3 +52,43 @@ def test_map_starts_keep_the_lowest_loss_and_restore_the_seed(tmp_path):
     other.mkdir()
     assert joint.map_starts_columns(fitter, other, rec, write_file=False) == columns
     assert not list(other.iterdir())
+
+
+def _cli(tmp_path, *extra):
+    return joint.parse_args(
+        ["--mode", "fit", str(tmp_path / "out.h5"), "--sed-photometry-path", str(tmp_path / "phot.csv"),
+         "--filter_object_id", "1", *extra]
+    )
+
+
+def test_three_starts_are_the_default(tmp_path):
+    args = _cli(tmp_path)
+    assert args.map_starts == 3
+    assert joint.resolve_map_seeds(args) == [3, 13, 23]
+    assert joint.map_starts_file_requested(args) is False
+
+
+def test_map_starts_follow_the_seed(tmp_path):
+    assert joint.resolve_map_seeds(_cli(tmp_path, "--seed", "5", "--map-starts", "2")) == [5, 15]
+
+
+def test_map_starts_one_is_the_single_start_map(tmp_path):
+    assert joint.resolve_map_seeds(_cli(tmp_path, "--map-starts", "1")) is None
+
+
+@pytest.mark.parametrize("value", ["0", "-2"])
+def test_map_starts_below_one_are_refused(tmp_path, value):
+    with pytest.raises(SystemExit):
+        _cli(tmp_path, "--map-starts", value)
+
+
+def test_variant_map_seeds_override_map_starts(tmp_path):
+    path = tmp_path / "v.json"
+    path.write_text(json.dumps({"map_seeds": [7, 8], "map_starts_file": True}))
+    args = SimpleNamespace(config_variant=str(path), map_starts=1, seed=3)
+    assert joint.resolve_map_seeds(args) == [7, 8]
+    assert joint.map_starts_file_requested(args) is True
+    path.write_text(json.dumps({"comment": "no map keys"}))
+    args = SimpleNamespace(config_variant=str(path), map_starts=3, seed=3)
+    assert joint.resolve_map_seeds(args) == [3, 13, 23]
+    assert joint.map_starts_file_requested(args) is False

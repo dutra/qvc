@@ -1911,8 +1911,8 @@ def empty_joint_chi2_summary():
 #   "agn_priors": {"uv_slope": {"dist": "Normal", "loc": 0, "scale": 0.3}}  prior_config.agn fields
 #   "spectral_feature_priors": {...}   AGNConfig.spectral_feature_priors (replaced as a whole)
 #   "mask_rest": [[lo, hi], ...]       rest-frame Angstrom ranges whose spectral pixels are dropped
-#   "map_seeds": [3, 13, 23]           several MAP starts; the lowest final loss is kept (enable_map_starts)
-#   "map_starts_file": false           do not write <name>_map_starts.json (the losses stay in the catalog)
+#   "map_seeds": [3, 13, 23]           explicit MAP start seeds (overrides --map-starts); lowest final loss kept
+#   "map_starts_file": true            also write <name>_map_starts.json (default false: losses stay in the catalog)
 #   "comment": free text
 CONFIG_VARIANT_KEYS = frozenset(
     {"set", "agn_priors", "spectral_feature_priors", "mask_rest", "map_seeds", "map_starts_file", "comment"}
@@ -2079,6 +2079,42 @@ def apply_config_variant(config, variant):
     return config
 
 
+DEFAULT_MAP_STARTS = 3
+MAP_START_SEED_STEP = 10
+
+
+def _positive_map_starts(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("--map-starts must be at least 1")
+    return number
+
+
+def resolve_map_seeds(args):
+    """MAP start seeds of a run, or None for the single-start MAP.
+
+    A --config-variant "map_seeds" list wins; otherwise --map-starts N gives the seeds
+    --seed + 10 * i (3, 13, 23 for the defaults). N = 1 returns None, so the fitter's own
+    fit_map runs unchanged (the behavior before several starts became the default).
+    """
+    variant_path = getattr(args, "config_variant", None)
+    if variant_path:
+        seeds = load_config_variant(variant_path).get("map_seeds")
+        if seeds:
+            return list(seeds)
+    n_starts = int(getattr(args, "map_starts", DEFAULT_MAP_STARTS))
+    if n_starts <= 1:
+        return None
+    seed = int(getattr(args, "seed", 3))
+    return [seed + MAP_START_SEED_STEP * i for i in range(n_starts)]
+
+
+def map_starts_file_requested(args):
+    """True when the --config-variant asks for the per-start JSON file (off by default)."""
+    variant_path = getattr(args, "config_variant", None)
+    return bool(variant_path) and bool(load_config_variant(variant_path).get("map_starts_file", False))
+
+
 def enable_map_starts(fitter, seeds):
     """Make ``fitter.fit_map`` run once per seed and keep the start with the lowest final loss.
 
@@ -2089,8 +2125,12 @@ def enable_map_starts(fitter, seeds):
     Per-start losses and scalar parameters are kept in ``fitter.qvc_map_starts``.
     """
     import jax
-    import jaxsedfit.fitting.core as core
     from numpyro.infer.svi import SVIRunResult
+
+    try:
+        import jaxsedfit.fitting.core as core
+    except ImportError:  # flat jaxsedfit package layout
+        import jaxsedfit.core as core
 
     single_fit_map = fitter.fit_map
 
@@ -3848,18 +3888,15 @@ def run_one_fit(
         from jaxsedfit import JAXSEDFit
 
         fitter = JAXSEDFit(config)
-        map_seeds = (
-            load_config_variant(args.config_variant).get("map_seeds")
-            if getattr(args, "config_variant", None)
-            else None
-        )
+        map_seeds = resolve_map_seeds(args)
         if map_seeds:
             enable_map_starts(fitter, map_seeds)
         fit_result = fit_with_saved_initialization_plots(fitter, rec, args)
         result.update(laplace_fit_columns(args, fitter))
         if map_seeds:
-            write_file = load_config_variant(args.config_variant).get("map_starts_file", True)
-            result.update(map_starts_columns(fitter, args.output_dir, rec, write_file=write_file))
+            result.update(
+                map_starts_columns(fitter, args.output_dir, rec, write_file=map_starts_file_requested(args))
+            )
         prediction = predict_catalog_posterior(
             fitter,
             kind="plot",
@@ -4754,6 +4791,18 @@ def parse_args(argv=None):
     parser.add_argument("--nuts-target-accept", type=float, default=0.9)
     parser.add_argument("--dense-mass", choices=("blocks", "true", "false"), default="blocks")
     parser.add_argument("--seed", type=int, default=3)
+    parser.add_argument(
+        "--map-starts",
+        type=_positive_map_starts,
+        default=DEFAULT_MAP_STARTS,
+        help=(
+            "Number of MAP starts, with seeds --seed, --seed+10, --seed+20, ...; the start "
+            "with the lowest final loss is kept and everything after the MAP (Laplace, "
+            "NUTS, prediction) starts from it. 1 = the old single-start MAP "
+            "(default: %(default)s, seeds 3, 13, 23 with the default --seed). A "
+            "--config-variant map_seeds list overrides this."
+        ),
+    )
     parser.add_argument("--nproc", type=int, default=1)
     parser.add_argument("--no-deredden", action="store_true")
     parser.add_argument("--progress", action="store_true")
