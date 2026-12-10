@@ -57,7 +57,11 @@ def test_likelihood_is_the_earlier_one_at_sigma_m_zero_and_tau_z_zero(monkeypatc
     assert "log_f" not in labels and E.EIV_TAU_Z_PARAM not in labels
     common = _common()
     for (p, c), expected in zip(_points(), REFERENCE_SIGMA_M_ZERO):
-        assert log_likelihood(T._theta(p, c, labels), **common)[0] == expected  # bit for bit
+        # Equal to round-off: the stored values come from one machine, and the
+        # last digits change with the BLAS and CPU the test runs on.
+        assert log_likelihood(T._theta(p, c, labels), **common)[0] == pytest.approx(
+            expected, rel=1e-12, abs=1e-12
+        )
 
 
 def test_env_parsing(monkeypatch):
