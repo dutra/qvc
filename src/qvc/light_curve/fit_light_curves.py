@@ -5404,6 +5404,47 @@ LAPLACE_POLISH_MAXITER = 5000
 LAPLACE_EXTRA_FLOORS = (0.1, 0.01)
 
 
+def finite_difference_hessian(potential, u, *, rel_step=1e-5):
+    """Central differences of the gradient, one Hessian row per gradient pair (``lax.map``).
+
+    Row i is (grad(u + h_i e_i) - grad(u - h_i e_i)) / (2 h_i), h_i = rel_step * max(1, |u_i|).
+    Used for the model variants whose likelihood has no finite exact second
+    derivatives (see ``laplace_hessian_method``). Raises ``FloatingPointError`` if
+    any entry is non-finite.
+    """
+    grad_fn = jax.grad(potential)
+    step = rel_step * jnp.maximum(1.0, jnp.abs(u))
+    shifts = jnp.eye(u.size, dtype=u.dtype) * step[:, None]
+
+    @jax.jit
+    def rows(shifts):
+        plus = lax.map(lambda e: grad_fn(u + e), shifts)
+        minus = lax.map(lambda e: grad_fn(u - e), shifts)
+        return (plus - minus) / (2.0 * step[:, None])
+
+    hess = rows(shifts)
+    if not bool(np.all(np.isfinite(np.asarray(device_get(hess))))):
+        raise FloatingPointError(
+            "Laplace: the finite-difference Hessian at the MAP has non-finite entries; "
+            "the Laplace approximation is undefined there."
+        )
+    return hess
+
+
+LAPLACE_EXACT_HESSIAN_VARIANTS = frozenset({SHARED_LATENT_BLR_VARIANT})
+
+
+def laplace_hessian_method(model_variant):
+    """Hessian used by ``--fit_method laplace`` for a model variant, chosen up front.
+
+    ``shared_latent_blr`` (block-structured likelihood) has finite exact second
+    derivatives: exact, column by column. The other flux-linearized variants'
+    likelihoods do not (their exact Hessian is non-finite), so they use central
+    differences of the gradient.
+    """
+    return "exact" if model_variant in LAPLACE_EXACT_HESSIAN_VARIANTS else "finite_difference"
+
+
 def laplace_hessian(potential, u):
     """Exact Hessian of ``potential`` at ``u``, one column at a time.
 
@@ -5438,6 +5479,7 @@ def _run_laplace_inference(
     learning_rate,
     min_eigenvalue=LAPLACE_MIN_EIGENVALUE,
     extra_floors=LAPLACE_EXTRA_FLOORS,
+    hessian="exact",
 ):
     """Laplace approximation of the final refined likelihood (``--fit_method laplace``).
 
@@ -5446,7 +5488,8 @@ def _run_laplace_inference(
     and jaxsedfit.approximate.laplace_draws): Adam for ``num_steps`` steps at
     ``learning_rate`` from the AutoNormal median ``init_values``, then an
     L-BFGS-B polish (scipy, on the jitted value and gradient). The Hessian is
-    exact, computed column by column (``laplace_hessian``).
+    ``hessian``: "exact" (column by column, ``laplace_hessian``) or
+    "finite_difference" (``finite_difference_hessian``); see ``laplace_hessian_method``.
     Draws at the extra floors ``extra_floors`` use the same random numbers and are
     summarized (median, half 16-84% width) for the Hubble sites. The covariance is the inverse of the exact Hessian of U at the MAP;
     Hessian eigenvalues below ``min_eigenvalue`` (flat or non-convex directions)
@@ -5518,8 +5561,13 @@ def _run_laplace_inference(
     if not np.isfinite(u_map_value) or u_map_value > u_adam_value:
         u_map, u_map_value = u_adam, u_adam_value
     grad_norm = float(device_get(jnp.linalg.norm(value_and_grad(u_map)[1])))
-    hess = laplace_hessian(potential, u_map)
-    hessian_method = "exact"
+    if hessian == "exact":
+        hess = laplace_hessian(potential, u_map)
+    elif hessian == "finite_difference":
+        hess = finite_difference_hessian(potential, u_map)
+    else:
+        raise ValueError(f"hessian must be 'exact' or 'finite_difference', got {hessian!r}")
+    hessian_method = hessian
     hess = 0.5 * (hess + hess.T)
     eigval, eigvec = jnp.linalg.eigh(hess)
     eigval_np = np.asarray(device_get(eigval))
@@ -5825,6 +5873,7 @@ def run_iterated_mag_flux_linearized_inference(
                     num_samples=num_samples,
                     num_steps=svi_steps,
                     learning_rate=svi_lr,
+                    hessian=laplace_hessian_method(model_variant),
                 )
                 extra_draws = iter_diag.pop("laplace_extra_draws", {})
                 for name in [k for k in iter_diag if k.startswith("laplace_")]:
@@ -6497,6 +6546,7 @@ def main():
         print(f"Using fixed alpha_sigma={alpha_sigma:.3f}, beta_tau={beta_tau:.3f}")
 
     results = []
+    failed_objects = []
     chain_method = "parallel" if args.nchains and args.nchains > 1 else "sequential"
     if (
         args.flux_linearized_refinement_strategy != "nuts_each"
@@ -7175,7 +7225,18 @@ def main():
         except Exception as e:
             logging.error(f"[{oid}] Error during fit: {e}")
             logging.error(traceback.format_exc())
+            failed_objects.append((oid, f"{type(e).__name__}: {e}"))
             continue
+
+    if failed_objects:
+        logging.error("=" * 72)
+        logging.error(
+            "%d of %d objects FAILED and are not in the saved results:",
+            len(failed_objects), len(failed_objects) + len(results),
+        )
+        for failed_oid, reason in failed_objects:
+            logging.error("  %s: %s", failed_oid, reason)
+        logging.error("=" * 72)
 
     provenance_inputs = {
         "filter_file": args.filter_file,

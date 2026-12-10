@@ -513,6 +513,7 @@ def concat_light_curves(
     filters) instead of the whole Stripe 82 sample. The rows kept and their order
     are the same as for a full read, so the light curves are identical.
     """
+    filter_object_ids = None if filter_object_ids is None else list(filter_object_ids)
     if sdss_source not in SDSS_SOURCES:
         raise ValueError(f"sdss_source must be one of {SDSS_SOURCES}, got {sdss_source!r}")
     if (
