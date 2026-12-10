@@ -3311,7 +3311,9 @@ def test_reference_chi2_schema_and_provenance():
     }
 
 
-def test_summarize_joint_chi2_requires_reference_sites():
+def test_summarize_joint_chi2_requires_reference_sites(monkeypatch):
+    # The guard of --no-allow-missing-reference-chi2.
+    monkeypatch.setattr(joint, "_ALLOW_MISSING_REFERENCE_CHI2", False)
     prediction = {name: np.ones(3) for name in joint.JOINT_CHI2_SITES}
     with pytest.raises(ValueError, match="reference"):
         summarize_joint_chi2(prediction)
@@ -3324,6 +3326,9 @@ def test_summarize_joint_chi2_requires_reference_sites():
 
 def test_require_reference_chi2_support_fails_early_on_old_jaxsedfit(monkeypatch):
     import dataclasses
+
+    # The guard of --no-allow-missing-reference-chi2.
+    monkeypatch.setattr(joint, "_ALLOW_MISSING_REFERENCE_CHI2", False)
 
     @dataclasses.dataclass
     class OldLikelihoodConfig:

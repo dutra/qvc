@@ -62,7 +62,7 @@ def test_parse_args_without_the_options_adds_no_attributes(tmp_path):
     args = joint.parse_args(_common(tmp_path))
     for name in ("config_variant", "xla_memory_saving"):
         assert not hasattr(args, name)
-    assert args.allow_missing_reference_chi2 is False  # pre-existing option, unchanged
+    assert args.allow_missing_reference_chi2 is True  # on by default: the production jaxsedfit lacks it
 
 
 def _import_flags(env_extra, code):

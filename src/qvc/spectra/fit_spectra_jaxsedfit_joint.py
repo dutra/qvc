@@ -548,8 +548,9 @@ REFERENCE_CHI2_FLOOR_FIELDS = (
 DEFAULT_REFERENCE_SPECTRUM_FLOOR = 0.08
 # Set by run_fit from --allow-missing-reference-chi2: with a jaxsedfit that lacks
 # the reference chi-square (for example upstream main), fit without it and leave
-# the *_chi2_ref columns and floors NaN. Off by default (the guard then refuses).
-_ALLOW_MISSING_REFERENCE_CHI2 = False
+# the *_chi2_ref columns and floors NaN. On by default (the production jaxsedfit
+# lacks it); --no-allow-missing-reference-chi2 makes the guard refuse.
+_ALLOW_MISSING_REFERENCE_CHI2 = True
 # Scalar deterministic sites that the legacy CSV writer received in-memory
 # from JAXSEDFit, but compact v2 posterior bundles intentionally do not retain.
 # Requesting them during prediction lets resume jobs reproduce the same flat
@@ -4665,7 +4666,7 @@ def require_supported_agn_options(args):
 
 def run_fit(args):
     global _ALLOW_MISSING_REFERENCE_CHI2
-    _ALLOW_MISSING_REFERENCE_CHI2 = bool(getattr(args, "allow_missing_reference_chi2", False))
+    _ALLOW_MISSING_REFERENCE_CHI2 = bool(getattr(args, "allow_missing_reference_chi2", True))
     require_supported_agn_options(args)
     require_reference_chi2_support()
     require_photometry_exclusion_support(args)
@@ -4861,11 +4862,13 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--allow-missing-reference-chi2",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help=(
             "Fit with a jaxsedfit that lacks the fixed-definition reference chi-square "
-            "(for example upstream main): the *_chi2_ref columns and floors are NaN, so "
-            "the rows cannot be used by the Hubble quality cuts. Off by default."
+            "(the production jaxsedfit lacks it): the *_chi2_ref columns and floors are "
+            "NaN. On by default; --no-allow-missing-reference-chi2 refuses to fit "
+            "without it."
         ),
     )
     parser.add_argument(
