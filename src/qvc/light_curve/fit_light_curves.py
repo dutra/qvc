@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Single-object multiband light-curve fitter using the DHO+BC+BLR model."""
 
+import json
 import os
 import sys
 import argparse
@@ -59,8 +60,9 @@ numpyro.enable_x64()
 numpyro.enable_validation(False)
 import numpyro.distributions as dist
 from numpyro.handlers import seed, substitute, trace
-from numpyro.infer import MCMC, NUTS, SVI, Trace_ELBO
+from numpyro.infer import MCMC, NUTS, SVI, Predictive, Trace_ELBO
 from numpyro.infer.autoguide import AutoNormal
+from jax.scipy.special import ndtr, ndtri
 from numpyro.infer.initialization import init_to_value
 from numpyro.optim import Adam
 
@@ -120,6 +122,7 @@ from qvc.light_curve.psf_constant_flux_correction import (
     PSF_FRACTION_PREFIXES,
     apply_constant_flux_correction_to_objects,
     attach_spectra_psf_fractions_to_objects,
+    attach_spectra_rows_to_objects,
     print_constant_flux_correction_summary,
 )
 from qvc.light_curve.variability_metrics import compute_variability_metrics_for_cleaned_lc
@@ -2942,7 +2945,7 @@ def summarize_final_hubble_nuts_posterior(
 
     if (
         resumed
-        or fit_method not in ("nuts", "svi+nuts")
+        or fit_method not in ("nuts", "svi+nuts", "laplace")
         or samples_per_chain is None
     ):
         print_numpyro_summary_dict({}, heading=heading)
@@ -3210,6 +3213,242 @@ def log_lag_ratio_bc_to_blr_prior():
     )
 
 
+COMPONENT_ECHO_NAMES = ("line", "feii", "bc")
+COMPONENT_ECHO_NORMALIZATIONS = ("total", "agn", "continuum")
+# Per-band natural-log scatter of the line echo around the spectral prediction.
+# It absorbs errors in the spectral fractions and the different epoch and
+# aperture of the spectrum.
+COMPONENT_LINE_BAND_SCATTER = 0.3
+COMPONENT_ECHO_MIN_WEIGHT = 1e-6
+# Responsivity priors (median, natural-log width). The medians follow the
+# band-amplitude dilution fit (scripts/plot_band_amplitude_dilution.py).
+COMPONENT_RESPONSIVITY_PRIORS = {
+    "line": (0.5, 0.5),
+    "feii": (0.2, 0.7),
+    "bc": (0.6, 0.5),
+}
+LOG_RESPONSIVITY_LOW = np.log(1e-3)
+LOG_RESPONSIVITY_HIGH = np.log(2.0)
+# Fe II reverberates on a lag similar to or longer than H-beta (Barth et al.
+# 2013; Hu et al. 2015). The Balmer (diffuse) continuum comes from denser gas
+# at smaller radii (Korista & Goad 2001, 2019). Its ratio prior reaches the
+# line lag, wider than the legacy 0.1-0.3 cap.
+LOG_LAG_RATIO_FEII_TO_LINE_BOUNDS = (np.log(1.0), np.log(2.0))
+LOG_LAG_RATIO_BC_TO_LINE_BOUNDS = (np.log(0.1), np.log(1.0))
+
+
+def log_responsivity_prior(component):
+    median, width = COMPONENT_RESPONSIVITY_PRIORS[component]
+    return dist.TruncatedNormal(
+        loc=np.log(median),
+        scale=width,
+        low=LOG_RESPONSIVITY_LOW,
+        high=LOG_RESPONSIVITY_HIGH,
+    )
+
+
+def log_lag_ratio_feii_to_line_prior():
+    low, high = LOG_LAG_RATIO_FEII_TO_LINE_BOUNDS
+    return dist.TruncatedNormal(loc=np.log(1.4), scale=0.25, low=low, high=high)
+
+
+def log_lag_ratio_bc_to_line_prior():
+    low, high = LOG_LAG_RATIO_BC_TO_LINE_BOUNDS
+    return dist.TruncatedNormal(loc=np.log(0.4), scale=0.5, low=low, high=high)
+
+
+def component_echo_weights(source, bands, *, normalization="total"):
+    """Return each echo component's band flux relative to the light-curve mean.
+
+    ``source`` holds the spectral PSF fractions ``f_<component>_psf_<band>``
+    (fractions of the total PSF flux) from the joint spectral fit. The light
+    curve is normalized by its own mean flux, which is the total flux, the
+    variable-AGN flux (``--psf-fraction agn`` subtraction) or the continuum
+    flux (``--psf-fraction continuum`` subtraction). The weight of component c
+    in band b is ``f_c,b / f_norm,b``.
+    """
+
+    if normalization not in COMPONENT_ECHO_NORMALIZATIONS:
+        raise ValueError(
+            f"normalization must be one of {COMPONENT_ECHO_NORMALIZATIONS}, got {normalization!r}."
+        )
+    denominator_prefix = {"total": None, "agn": "f_AGN_psf_", "continuum": "f_cont_psf_"}[
+        normalization
+    ]
+    weights = {name: np.zeros(len(bands), dtype=float) for name in COMPONENT_ECHO_NAMES}
+    missing = []
+    for index, band in enumerate(bands):
+        denominator = 1.0
+        if denominator_prefix is not None:
+            denominator = float(source.get(f"{denominator_prefix}{band}", np.nan))
+            if not (np.isfinite(denominator) and denominator > 0.0):
+                missing.append(f"{denominator_prefix}{band}")
+                continue
+        for name in COMPONENT_ECHO_NAMES:
+            key = f"f_{name}_psf_{band}"
+            value = float(source.get(key, np.nan))
+            if not np.isfinite(value):
+                missing.append(key)
+                continue
+            weights[name][index] = max(value, 0.0) / denominator
+    if missing:
+        raise ValueError(
+            "Component echoes need finite spectral PSF fractions; missing or invalid: "
+            + ", ".join(missing)
+        )
+    return weights
+
+
+# Separate responsivities per line group (--component-echo-split-lines). The
+# group shares come from f_<group>_psf_<band> columns that sum to f_line_psf_<band>.
+COMPONENT_LINE_GROUPS = ("mgii", "civ", "ciii", "lineother")
+# Literature line responsivities (center, width) in linear R, truncated to 0-1:
+# docs/notes/line_responsivity_literature.md, as tabulated in resp_nested_priors.csv.
+LITERATURE_LINE_RESPONSIVITY_PRIORS = {
+    "mgii": (0.45, 0.15),
+    "civ": (0.40, 0.17),
+    "ciii": (0.40, 0.20),
+    "lineother": (0.45, 0.20),
+}
+# 'tuned': linear R, normal, truncated to R >= 0, for the line groups, Fe II and the
+# Balmer continuum. Centers = the responsivities tuned on the Stripe 82 band-amplitude
+# ratios (MR16 full sample; those of the kept-fraction catalog kept_tunedR_mr16_full.h5),
+# so a fit with these priors is not an independent test of those ratios.
+TUNED_RESPONSIVITY_CENTERS = {
+    "line_mgii": 0.0004,
+    "line_civ": 0.9996,
+    "line_ciii": 0.9933,
+    "line_lineother": 0.7296,
+    "feii": 0.0,
+    "bc": 0.7963,
+}
+TUNED_RESPONSIVITY_WIDTH = 0.2
+# 'tuned' and test variants that move the Fe II center to 0.6 (a test value, from our own
+# within-redshift estimate 0.6-0.95) and, in addition, Mg II to 0.45 (literature).
+TUNED_RESPONSIVITY_CHOICES = {
+    "tuned": TUNED_RESPONSIVITY_CENTERS,
+    "tuned-feii": {**TUNED_RESPONSIVITY_CENTERS, "feii": 0.6},
+    "tuned-feii-mgii": {**TUNED_RESPONSIVITY_CENTERS, "feii": 0.6, "line_mgii": 0.45},
+    "tuned-exact": TUNED_RESPONSIVITY_CENTERS,
+}
+# Choices that sample R through z ~ N(0, 1) and the inverse CDF of the truncated normal.
+# The prior on R is the same; the Laplace fit, Gaussian in unconstrained space, then
+# reproduces it exactly, while sampling R itself (a log transform) pulls the MAP of a
+# group centered at 0 up to R = width.
+TUNED_RESPONSIVITY_INVERSE_CDF_CHOICES = ("tuned-exact", "tuned-file")
+# 'tuned-file' is 'tuned-exact' with the centers of --component-echo-centers-file. It has no
+# built-in centers: load_tuned_responsivity_centers registers them, and using it before fails.
+TUNED_FILE_CHOICE = "tuned-file"
+COMPONENT_LINE_GROUP_PRIORS = ("pr34-prior", "literature", *TUNED_RESPONSIVITY_CHOICES)
+COMPONENT_LINE_GROUP_SUM_TOLERANCE = 1e-6
+
+
+def literature_line_responsivity_prior(group):
+    center, width = LITERATURE_LINE_RESPONSIVITY_PRIORS[group]
+    return dist.TruncatedNormal(loc=center, scale=width, low=1e-3, high=1.0)
+
+
+def load_tuned_responsivity_centers(path):
+    """Read {"centers": {component: R}} and register them for 'tuned-file'."""
+
+    with open(path) as handle:
+        centers = json.load(handle)["centers"]
+    if set(centers) != set(TUNED_RESPONSIVITY_CENTERS):
+        raise ValueError(f"{path}: need exactly the centers {sorted(TUNED_RESPONSIVITY_CENTERS)}.")
+    centers = {name: float(centers[name]) for name in TUNED_RESPONSIVITY_CENTERS}
+    if not all(np.isfinite(value) and 0.0 <= value <= 2.0 for value in centers.values()):
+        raise ValueError(f"{path}: centers must be finite and within 0-2, got {centers}.")
+    TUNED_RESPONSIVITY_CHOICES[TUNED_FILE_CHOICE] = centers
+    return centers
+
+
+def tuned_responsivity_prior(component, choice="tuned"):
+    return dist.TruncatedNormal(
+        loc=TUNED_RESPONSIVITY_CHOICES[choice][component], scale=TUNED_RESPONSIVITY_WIDTH, low=0.0
+    )
+
+
+def sample_tuned_responsivity(component, choice):
+    """Sample ``resp_<component>`` from its tuned prior (directly or by inverse CDF)."""
+
+    name = f"resp_{component}"
+    if choice not in TUNED_RESPONSIVITY_INVERSE_CDF_CHOICES:
+        return numpyro.sample(name, tuned_responsivity_prior(component, choice))
+    center, width = TUNED_RESPONSIVITY_CHOICES[choice][component], TUNED_RESPONSIVITY_WIDTH
+    z = numpyro.sample(f"z_{name}", dist.Normal(0.0, 1.0))
+    # survival function of the truncated normal at R equals that of z
+    survival = ndtr(center / width) * ndtr(-z)
+    return numpyro.deterministic(name, jnp.maximum(center - width * ndtri(survival), 1e-12))
+
+
+def component_line_group_shares(source, bands):
+    """Return each line group's share of the band's line fraction, shape (group, band).
+
+    The shares of a band sum to one. A band without line flux is assigned to
+    the last group ("lineother"), where its weight is the PR's minimum weight.
+    """
+
+    shares = np.zeros((len(COMPONENT_LINE_GROUPS), len(bands)), dtype=float)
+    for index, band in enumerate(bands):
+        groups = np.array(
+            [float(source.get(f"f_{group}_psf_{band}", np.nan)) for group in COMPONENT_LINE_GROUPS]
+        )
+        line = float(source.get(f"f_line_psf_{band}", np.nan))
+        if not np.all(np.isfinite(groups)) or np.any(groups < 0.0) or not np.isfinite(line):
+            raise ValueError(f"Split line echoes need finite, non-negative group fractions in band {band}.")
+        if abs(groups.sum() - line) > COMPONENT_LINE_GROUP_SUM_TOLERANCE:
+            raise ValueError(
+                f"Line-group fractions sum to {groups.sum():.6g}, not f_line_psf_{band} = {line:.6g}."
+            )
+        if groups.sum() > 0.0:
+            shares[:, index] = groups / groups.sum()
+        else:
+            shares[-1, index] = 1.0
+    return shares
+
+
+def sample_line_group_log_responsivity(line_group_shares, prior):
+    """Sample one responsivity per line group and return the per-band log mixture."""
+
+    if prior == TUNED_FILE_CHOICE and prior not in TUNED_RESPONSIVITY_CHOICES:
+        raise ValueError("'tuned-file' needs the centers of --component-echo-centers-file.")
+    if prior not in (*COMPONENT_LINE_GROUP_PRIORS, TUNED_FILE_CHOICE):
+        raise ValueError(f"prior must be one of {COMPONENT_LINE_GROUP_PRIORS}, got {prior!r}.")
+    resp = []
+    for group in COMPONENT_LINE_GROUPS:
+        if prior == "literature":
+            value = numpyro.sample(f"resp_line_{group}", literature_line_responsivity_prior(group))
+        elif prior in TUNED_RESPONSIVITY_CHOICES:
+            value = sample_tuned_responsivity(f"line_{group}", prior)
+        else:
+            value = jnp.exp(numpyro.sample(f"log_resp_line_{group}", log_responsivity_prior("line")))
+        resp.append(value)
+    return jnp.log(jnp.stack(resp) @ jnp.asarray(line_group_shares, dtype=float))
+
+
+def sample_shared_echo_params(prior=None):
+    """Sample the Fe II and Balmer-continuum responsivities and lag ratios."""
+
+    def log_resp(name):
+        if prior in TUNED_RESPONSIVITY_CHOICES:
+            return numpyro.deterministic(
+                f"log_resp_{name}",
+                jnp.log(sample_tuned_responsivity(name, prior)),
+            )
+        return numpyro.sample(f"log_resp_{name}", log_responsivity_prior(name))
+
+    return {
+        "log_resp_feii": log_resp("feii"),
+        "log_resp_bc": log_resp("bc"),
+        "log_lag_ratio_feii_to_line": numpyro.sample(
+            "log_lag_ratio_feii_to_line", log_lag_ratio_feii_to_line_prior()
+        ),
+        "log_lag_ratio_bc_to_line": numpyro.sample(
+            "log_lag_ratio_bc_to_line", log_lag_ratio_bc_to_line_prior()
+        ),
+    }
+
+
 def sample_linear_trend_with_band_offsets(
     *,
     B,
@@ -3319,8 +3558,31 @@ def sample_flux_line_latent_params(
     disable_lag_blr=False,
     disable_lag_bc=False,
     n_blr_terms=1,
+    line_echo_weights=None,
+    line_group_shares=None,
+    line_group_prior=None,
 ):
-    """Sample flux-line parameters with independent per-band BLR lags."""
+    """Sample flux-line parameters with independent per-band BLR lags.
+
+    With ``line_echo_weights`` (the broad-line flux in each band relative to
+    the light-curve mean), the line echo amplitude in band b is
+    ``weight_b * responsivity * exp(delta_b)`` times the UV continuum RMS.
+    One responsivity is shared by all bands, and ``delta_b`` is a small
+    per-band correction. Lags stay independent per band. With
+    ``line_group_shares`` the shared responsivity becomes the share-weighted
+    mean of one responsivity per line group; echo and lag stay one per band.
+    """
+
+    if line_echo_weights is not None and (disable_lag_blr or n_blr_terms != 1):
+        raise ValueError("Line echo weights require one enabled BLR term per band.")
+    if line_echo_weights is not None:
+        if line_group_shares is None:
+            log_resp_line = numpyro.sample("log_resp_line", log_responsivity_prior("line"))
+        else:
+            log_resp_line = sample_line_group_log_responsivity(line_group_shares, line_group_prior)
+        log_line_weight = jnp.log(
+            jnp.maximum(jnp.asarray(line_echo_weights, dtype=float), COMPONENT_ECHO_MIN_WEIGHT)
+        )
 
     if disable_lag_blr or disable_lag_bc:
         dlog_amp_bc = None
@@ -3386,10 +3648,18 @@ def sample_flux_line_latent_params(
                 jnp.full(B, -9.0),
             )
         elif n_blr_terms <= 1:
-            log_amp_ratio_blr_raw = numpyro.sample(
-                "log_amp_ratio_blr_raw",
-                blr_amp_ratio_prior(),
-            )
+            if line_echo_weights is not None:
+                delta_log_amp_line = numpyro.sample(
+                    "delta_log_amp_line",
+                    dist.Normal(0.0, COMPONENT_LINE_BAND_SCATTER),
+                )
+                dlog_amp_blr_value = log_line_weight + log_resp_line + delta_log_amp_line
+            else:
+                log_amp_ratio_blr_raw = numpyro.sample(
+                    "log_amp_ratio_blr_raw",
+                    blr_amp_ratio_prior(),
+                )
+                dlog_amp_blr_value = log_amp_ratio_blr_raw - line_ratio_offsets["blr_band"]
             delta_log_lag_blr_raw = numpyro.sample(
                 "delta_log_lag_blr_raw",
                 relative_log_lag_blr_prior(z=z, log_lag0=log_lag0),
@@ -3397,7 +3667,7 @@ def sample_flux_line_latent_params(
             log_lag_blr_raw = delta_log_lag_blr_raw + log_lag0
             dlog_amp_blr = numpyro.deterministic(
                 "dlog_amp_blr",
-                log_amp_ratio_blr_raw - line_ratio_offsets["blr_band"],
+                dlog_amp_blr_value,
             )
             log_lag_blr = numpyro.deterministic(
                 "log_lag_blr",
@@ -3484,6 +3754,7 @@ def compute_parameter_kls(
     n_blr_terms=1,
     drw_parameterization=False,
     eta_prior_profile=DEFAULT_ETA_PRIOR_PROFILE,
+    component_echo_line_prior=None,
 ):
     """Return approximate KL(q||p) for sampled light-curve parameters."""
 
@@ -3614,6 +3885,43 @@ def compute_parameter_kls(
             lambda x: _dist_log_prob_array(lag_beta_prior(), x),
         )
 
+    tuned = component_echo_line_prior in TUNED_RESPONSIVITY_CHOICES
+    for component in TUNED_RESPONSIVITY_CENTERS if tuned else ():
+        key = f"resp_{component}"
+        if key in flat_samples:
+            prior = tuned_responsivity_prior(component, component_echo_line_prior)
+            kls[f"{key}_kl"] = kl_from_samples(
+                flat_samples[key],
+                lambda x, prior=prior: _dist_log_prob_array(prior, x),
+            )
+    for component in () if tuned else COMPONENT_ECHO_NAMES:
+        key = f"log_resp_{component}"
+        if key in flat_samples:
+            prior = log_responsivity_prior(component)
+            kls[f"{key}_kl"] = kl_from_samples(
+                flat_samples[key],
+                lambda x, prior=prior: _dist_log_prob_array(prior, x),
+            )
+    for group in () if tuned else COMPONENT_LINE_GROUPS:
+        for key, prior in (
+            (f"log_resp_line_{group}", log_responsivity_prior("line")),
+            (f"resp_line_{group}", literature_line_responsivity_prior(group)),
+        ):
+            if key in flat_samples:
+                kls[f"{key}_kl"] = kl_from_samples(
+                    flat_samples[key],
+                    lambda x, prior=prior: _dist_log_prob_array(prior, x),
+                )
+    for key, prior_fn in (
+        ("log_lag_ratio_feii_to_line", log_lag_ratio_feii_to_line_prior),
+        ("log_lag_ratio_bc_to_line", log_lag_ratio_bc_to_line_prior),
+    ):
+        if key in flat_samples:
+            prior = prior_fn()
+            kls[f"{key}_kl"] = kl_from_samples(
+                flat_samples[key],
+                lambda x, prior=prior: _dist_log_prob_array(prior, x),
+            )
     if not disable_lag_blr and not disable_lag_bc:
         if "dlog_amp_bc" in flat_samples:
             kls["dlog_amp_bc_kl"] = kl_from_samples(
@@ -3683,6 +3991,17 @@ def compute_parameter_kls(
         amp_keys = [f"dlog_amp_blr_{band}"]
         if n_blr_terms >= 2:
             amp_keys.append(f"dlog_amp_blr2_{band}")
+        delta_line_key = f"delta_log_amp_line_{band}"
+        if delta_line_key in flat_samples:
+            # Component echoes: the band amplitude is the spectral weight times
+            # a shared responsivity, so the per-band free parameter is delta.
+            amp_keys = []
+            kls[f"{delta_line_key}_kl"] = kl_from_samples(
+                flat_samples[delta_line_key],
+                lambda x: _dist_log_prob_array(
+                    dist.Normal(0.0, COMPONENT_LINE_BAND_SCATTER), x
+                ),
+            )
         for amp_key in amp_keys:
             if amp_key in flat_samples:
                 amp_prior = (
@@ -4174,6 +4493,11 @@ def build_explicit_model_params_relflux(
     else:
         amp_bc_relflux = jnp.zeros_like(amp_cont_relflux)
         lag_bc = jnp.zeros_like(lag_blr)
+    component_echo = component_echo_explicit_params(
+        raw_params,
+        log_sigma_uv_relflux_exp=log_sigma_uv_relflux_exp,
+        log_lag_blr=log_lag_blr,
+    )
     log_tau_scale = jnp.log(10.0) * log_single_pl(
         lam_rf,
         lambda_center_rf_exp,
@@ -4225,7 +4549,45 @@ def build_explicit_model_params_relflux(
     if has_bc_lag:
         explicit["dlog_amp_bc"] = dlog_amp_bc
         explicit["log_lag_ratio_bc_to_blr"] = log_lag_ratio_bc_to_blr
+    for key, value in component_echo.items():
+        explicit[key] = value
+        if key.startswith("amp_") and key.endswith("_relflux"):
+            explicit[key[: -len("_relflux")]] = scale * value
     return explicit
+
+
+COMPONENT_ECHO_EXPLICIT_KEYS = (
+    "lag_feii",
+    "lag_bc_shared",
+    "amp_feii_relflux",
+    "amp_bc_shared_relflux",
+    "amp_feii",
+    "amp_bc_shared",
+)
+
+
+def component_echo_explicit_params(raw_params, *, log_sigma_uv_relflux_exp, log_lag_blr):
+    """Return Fe II and Balmer-continuum echo lags and per-band amplitudes.
+
+    Both echoes are referenced to the band-averaged log line lag. Their
+    amplitudes are the spectral weight times the responsivity times the UV
+    continuum RMS. Returns an empty dict for models without component echoes.
+    """
+
+    if "log_resp_feii" not in raw_params:
+        return {}
+    log_lag_line_ref = jnp.mean(jnp.asarray(log_lag_blr), axis=-1)
+    out = {}
+    for name, key in (("feii", "feii"), ("bc", "bc_shared")):
+        weight = jnp.asarray(raw_params[f"echo_weight_{name}"])
+        log_resp = _expand_last(jnp.asarray(raw_params[f"log_resp_{name}"]))
+        log_ratio = jnp.asarray(raw_params[f"log_lag_ratio_{name}_to_line"])
+        out[f"lag_{key}"] = jnp.broadcast_to(
+            _expand_last(jnp.exp(log_lag_line_ref + log_ratio)),
+            jnp.shape(log_lag_blr),
+        )
+        out[f"amp_{key}_relflux"] = jnp.exp(log_sigma_uv_relflux_exp + log_resp) * weight
+    return out
 
 
 
@@ -4372,6 +4734,9 @@ def add_model_prediction_params(
             out["dlog_amp_blr2"] = np.asarray(explicit["dlog_amp_blr2"])
         if "log_lag_blr2" in explicit:
             out["log_lag_blr2"] = np.asarray(explicit["log_lag_blr2"])
+        for key in COMPONENT_ECHO_EXPLICIT_KEYS:
+            if key in explicit:
+                out[key] = np.asarray(explicit[key])
         out["lambda_center_rf"] = np.asarray(explicit["lambda_center_rf"])
         return scale_prediction_samples_by_fraction(out)
 
@@ -4458,10 +4823,28 @@ def build_single_object_model_mag_flux_linearized(
     enable_seeing_dependence=False,
     psf_fraction_mode=None,
     eta_prior_profile=DEFAULT_ETA_PRIOR_PROFILE,
+    component_echo_normalization=None,
+    component_echo_line_prior=None,
 ):
-    """Return the relative-flux quasi-separable model for one object."""
+    """Return the relative-flux quasi-separable model for one object.
+
+    ``component_echo_normalization`` turns on spectrally weighted echoes (see
+    ``component_echo_weights``). The line echo amplitudes follow the
+    spectral line fractions, and Fe II and Balmer-continuum echoes with their
+    own lags are added. It requires the shared-latent model.
+    """
 
     _validate_eta_prior_profile(eta_prior_profile)
+    if component_echo_normalization is not None:
+        if not shared_latent:
+            raise ValueError("Component echoes require the shared-latent BLR model.")
+        if disable_lag_blr:
+            raise ValueError("Component echoes require the BLR echo.")
+        if psf_fraction_mode is not None:
+            raise ValueError(
+                "Component echoes support only median PSF constant-flux subtraction, "
+                "not fraction marginalization."
+            )
     if n_blr_terms != 1:
         raise ValueError(
             "model_variant='mag_flux_linearized' currently supports only n_blr_terms=1."
@@ -4487,6 +4870,19 @@ def build_single_object_model_mag_flux_linearized(
     else:
         log_igm_transmission_band = jnp.zeros(B, dtype=lam_rf.dtype)
     baseline_flux_by_band = reference_flux_from_mean_magnitudes(obj_dict["mags_means"])
+    echo_weights = None
+    line_group_shares = None
+    if component_echo_line_prior is not None:
+        if component_echo_normalization is None:
+            raise ValueError("Split line echoes require component echoes.")
+        line_group_shares = component_line_group_shares(obj_dict, bands)
+    if component_echo_normalization is not None:
+        echo_weights = {
+            name: jnp.asarray(value, dtype=lam_rf.dtype)
+            for name, value in component_echo_weights(
+                obj_dict, bands, normalization=component_echo_normalization
+            ).items()
+        }
     fraction_draws = None
     logit_normal_mean = None
     logit_normal_scale_tril = None
@@ -4656,7 +5052,17 @@ def build_single_object_model_mag_flux_linearized(
             disable_lag_blr=disable_lag_blr,
             disable_lag_bc=(True if use_erlang else disable_lag_bc),
             n_blr_terms=n_blr_terms,
+            line_echo_weights=(None if echo_weights is None else echo_weights["line"]),
+            line_group_shares=line_group_shares,
+            line_group_prior=component_echo_line_prior,
         )
+        shared_echo_params = {}
+        if echo_weights is not None:
+            shared_echo_params = sample_shared_echo_params(component_echo_line_prior)
+            for name in COMPONENT_ECHO_NAMES:
+                shared_echo_params[f"echo_weight_{name}"] = numpyro.deterministic(
+                    f"echo_weight_{name}", echo_weights[name]
+                )
 
         _ = numpyro.deterministic("log_tau_fake", float(obj_dict.get("log_tau_fake", -99.0)))
         _ = numpyro.deterministic("log_sigma_fake", float(obj_dict.get("log_sigma_fake", -99.0)))
@@ -4687,6 +5093,7 @@ def build_single_object_model_mag_flux_linearized(
         if dlog_amp_bc is not None:
             raw_params["dlog_amp_bc"] = dlog_amp_bc
             raw_params["log_lag_ratio_bc_to_blr"] = log_lag_ratio_bc_to_blr
+        raw_params.update(shared_echo_params)
 
         params = build_explicit_model_params_relflux(
             raw_params,
@@ -4694,6 +5101,9 @@ def build_single_object_model_mag_flux_linearized(
             lam_lya_rf=lam_lya_rf,
             shared_latent=shared_latent,
         )
+        for key in COMPONENT_ECHO_EXPLICIT_KEYS:
+            if key in params:
+                numpyro.deterministic(key, params[key])
         if drw_parameterization:
             params["tau_drw_band"] = (
                 params["tau_fast_band"] + params["tau_slow_band"]
@@ -4981,6 +5391,174 @@ def _run_nuts_inference(
     return samples_flat, samples_per_chain, diagnostics
 
 
+LAPLACE_MIN_EIGENVALUE = 1.0
+LAPLACE_POLISH_MAXITER = 5000
+LAPLACE_EXTRA_FLOORS = (0.1, 0.01)
+
+
+def _run_laplace_inference(
+    numpyro_model,
+    rng_key,
+    *,
+    init_values,
+    num_samples,
+    num_steps,
+    learning_rate,
+    min_eigenvalue=LAPLACE_MIN_EIGENVALUE,
+    extra_floors=LAPLACE_EXTRA_FLOORS,
+):
+    """Laplace approximation of the final refined likelihood (``--fit_method laplace``).
+
+    Replaces the final NUTS run. The MAP is found in the unconstrained space of the
+    latent sites, potential U(u) = -(log joint + log|Jacobian|) (as numpyro's NUTS
+    and jaxsedfit.approximate.laplace_draws): Adam for ``num_steps`` steps at
+    ``learning_rate`` from the AutoNormal median ``init_values``, then an
+    L-BFGS-B polish (scipy, on the jitted value and gradient). If the exact
+    Hessian has non-finite entries, central differences of the gradient are used.
+    Draws at the extra floors ``extra_floors`` use the same random numbers and are
+    summarized (median, half 16-84% width) for the Hubble sites. The covariance is the inverse of the exact Hessian of U at the MAP;
+    Hessian eigenvalues below ``min_eigenvalue`` (flat or non-convex directions)
+    are raised to it (a unit-width Gaussian in those unconstrained directions, the
+    jaxsedfit convention) and counted in ``laplace_n_eigen_floored``.
+    ``num_samples`` draws are returned as one chain with the model's
+    deterministic sites added, so downstream summaries treat them like posterior
+    draws. The Gaussian centre equals the MAP. NUTS diagnostics are NaN except
+    ``num_divergences`` (0: no sampler).
+    """
+    from jax.flatten_util import ravel_pytree
+    from scipy.optimize import minimize as scipy_minimize
+    from numpyro.distributions.transforms import biject_to
+    from numpyro.infer.util import log_density
+
+    t0 = time.perf_counter()
+    model_trace = trace(seed(numpyro_model, rng_key)).get_trace()
+    latent_sites = {
+        name: site
+        for name, site in model_trace.items()
+        if site["type"] == "sample"
+        and not site.get("is_observed", False)
+        and not site.get("infer", {}).get("is_auxiliary")
+    }
+    deterministic = [
+        name for name, site in model_trace.items() if site["type"] == "deterministic"
+    ]
+    transforms = {name: biject_to(site["fn"].support) for name, site in latent_sites.items()}
+    u0 = {
+        name: t.inv(jnp.asarray(init_values[name], dtype=jnp.float64))
+        for name, t in transforms.items()
+    }
+    uflat0, unravel = ravel_pytree(u0)
+
+    def potential(uflat):
+        u = unravel(uflat)
+        params = {k: t(u[k]) for k, t in transforms.items()}
+        logdet = sum(
+            jnp.sum(t.log_abs_det_jacobian(u[k], params[k])) for k, t in transforms.items()
+        )
+        return -(log_density(numpyro_model, (), {}, params)[0] + logdet)
+
+    value_and_grad = jax.jit(jax.value_and_grad(potential))
+    u_init_value = float(device_get(value_and_grad(uflat0)[0]))
+    opt = Adam(learning_rate)
+    opt_state = opt.init(uflat0)
+
+    def body_fn(_, state):
+        _, g = value_and_grad(opt.get_params(state))
+        g = jnp.where(jnp.isfinite(g), g, 0.0)
+        return opt.update(g, state)
+
+    opt_state = lax.fori_loop(0, int(num_steps), body_fn, opt_state)
+    u_adam = opt.get_params(opt_state)
+    u_adam_value = float(device_get(value_and_grad(u_adam)[0]))
+    def fun_and_grad(x):
+        v, g = value_and_grad(jnp.asarray(x))
+        v, g = float(device_get(v)), np.asarray(device_get(g), dtype=float)
+        if not np.isfinite(v) or not np.all(np.isfinite(g)):
+            return np.inf, np.zeros_like(g)
+        return v, g
+
+    polish = scipy_minimize(
+        fun_and_grad, np.asarray(device_get(u_adam), dtype=float), jac=True, method="L-BFGS-B",
+        options={"maxiter": LAPLACE_POLISH_MAXITER, "maxfun": 4 * LAPLACE_POLISH_MAXITER, "gtol": 1e-6, "ftol": 1e-14},
+    )
+    u_map = jnp.asarray(polish.x)
+    u_map_value = float(polish.fun)
+    if not np.isfinite(u_map_value) or u_map_value > u_adam_value:
+        u_map, u_map_value = u_adam, u_adam_value
+    grad_norm = float(device_get(jnp.linalg.norm(value_and_grad(u_map)[1])))
+    hess = jax.hessian(potential)(u_map)
+    hessian_method = "exact"
+    if not bool(np.all(np.isfinite(np.asarray(device_get(hess))))):
+        # exact second derivatives can be NaN through where/clip branches; use central differences of the gradient
+        grad_fn = jax.grad(potential)
+        step = 1e-5 * jnp.maximum(1.0, jnp.abs(u_map))
+        shifts = jnp.eye(u_map.size) * step[:, None]
+        plus = jax.vmap(lambda e: grad_fn(u_map + e))(shifts)
+        minus = jax.vmap(lambda e: grad_fn(u_map - e))(shifts)
+        hess = (plus - minus) / (2.0 * step[:, None])
+        hessian_method = "finite_difference"
+    hess = 0.5 * (hess + hess.T)
+    eigval, eigvec = jnp.linalg.eigh(hess)
+    eigval_np = np.asarray(device_get(eigval))
+    eps = random.normal(random.fold_in(rng_key, 1), (int(num_samples), uflat0.size))
+    to_constrained = lambda d: {k: t(unravel(d)[k]) for k, t in transforms.items()}  # noqa: E731
+
+    def draws_at(floor):
+        flat = u_map + (eps / jnp.sqrt(jnp.maximum(eigval, floor))) @ eigvec.T
+        lat = jax.vmap(to_constrained)(flat)
+        if deterministic:
+            lat = {
+                **lat,
+                **Predictive(numpyro_model, posterior_samples=lat, return_sites=deterministic)(
+                    random.fold_in(rng_key, 2)
+                ),
+            }
+        return tree_map(lambda x: np.asarray(device_get(x)), lat)
+
+    latent = draws_at(min_eigenvalue)
+    extra_draws = {float(f): draws_at(f) for f in extra_floors} if extra_floors else {}
+    map_point = {k: v[None, ...] for k, v in to_constrained(u_map).items()}
+    if deterministic:
+        map_point = {
+            **map_point,
+            **Predictive(numpyro_model, posterior_samples=map_point, return_sites=deterministic)(
+                random.fold_in(rng_key, 3)
+            ),
+        }
+    samples_flat = latent
+    samples_per_chain = tree_map(lambda x: x[None, ...], samples_flat)
+    map_point = tree_map(lambda x: np.asarray(device_get(x)), map_point)
+    elapsed = time.perf_counter() - t0
+    diagnostics = unavailable_nuts_diagnostics()
+    diagnostics["num_divergences"] = 0
+    diagnostics["elapsed_sec"] = float(elapsed)
+    diagnostics["nuts_elapsed_sec"] = np.nan
+    diagnostics["laplace_neg_log_joint"] = u_map_value
+    diagnostics["laplace_adam_neg_log_joint"] = u_adam_value
+    diagnostics["laplace_grad_norm"] = grad_norm
+    diagnostics["laplace_polish_converged"] = int(bool(polish.success))
+    diagnostics["laplace_hessian_finite_difference"] = int(hessian_method == "finite_difference")
+    diagnostics["laplace_n_eigen_nonpositive"] = int(np.sum(eigval_np <= 0.0))
+    for f in extra_floors or ():
+        diagnostics[f"laplace_n_eigen_below_{f:g}"] = int(np.sum(eigval_np < f))
+    diagnostics["laplace_min_eigenvalue"] = float(eigval_np[0])
+    diagnostics["laplace_n_eigen_floored"] = int(np.sum(eigval_np < min_eigenvalue))
+    diagnostics["laplace_n_dim"] = int(uflat0.size)
+    diagnostics["laplace_eigen_floor"] = float(min_eigenvalue)
+    diagnostics["laplace_adam_steps"] = int(num_steps)
+    diagnostics["laplace_adam_lr"] = float(learning_rate)
+    diagnostics["laplace_elapsed_sec"] = float(elapsed)
+    logging.info(
+        "Laplace: U(init) %.6g, U(Adam) %.6g, U(MAP) %.6g, |grad| %.3g, BFGS converged %s, "
+        "dim %d, Hessian %s, min eigenvalue %.4g, eigenvalues floored at %.3g: %d, %.1f s",
+        u_init_value, u_adam_value, u_map_value, grad_norm, diagnostics["laplace_polish_converged"],
+        diagnostics["laplace_n_dim"], hessian_method, diagnostics["laplace_min_eigenvalue"], min_eigenvalue,
+        diagnostics["laplace_n_eigen_floored"], elapsed,
+    )
+    diagnostics["laplace_extra_draws"] = extra_draws
+    return samples_flat, samples_per_chain, diagnostics, map_point
+
+
 def _flux_linearized_fit_object(obj_dict, y_relflux, yerr_relflux):
     fit_obj = dict(obj_dict)
     fit_obj["y_relflux_fit"] = jnp.asarray(y_relflux, dtype=float)
@@ -5108,6 +5686,8 @@ def run_iterated_mag_flux_linearized_inference(
     enable_seeing_dependence=False,
     psf_fraction_mode=None,
     eta_prior_profile=DEFAULT_ETA_PRIOR_PROFILE,
+    component_echo_normalization=None,
+    component_echo_line_prior=None,
 ):
     """Iteratively refit the relative-flux QS model using local pseudo-data.
 
@@ -5126,10 +5706,12 @@ def run_iterated_mag_flux_linearized_inference(
         raise ValueError(
             "refinement_strategy must be 'nuts_each' or 'svi_then_nuts'."
         )
-    if refinement_strategy == "svi_then_nuts" and fit_method != "svi+nuts":
+    if refinement_strategy == "svi_then_nuts" and fit_method not in ("svi+nuts", "laplace"):
         raise ValueError(
-            "refinement_strategy='svi_then_nuts' requires fit_method='svi+nuts'."
+            "refinement_strategy='svi_then_nuts' requires fit_method='svi+nuts' or 'laplace'."
         )
+    if fit_method == "laplace" and refinement_strategy != "svi_then_nuts":
+        raise ValueError("fit_method='laplace' requires refinement_strategy='svi_then_nuts'.")
 
     y_fit, yerr_fit = _flux_linearized_initial_arrays(obj_dict)
     samples_flat = None
@@ -5162,6 +5744,8 @@ def run_iterated_mag_flux_linearized_inference(
         enable_seeing_dependence=enable_seeing_dependence,
         psf_fraction_mode=psf_fraction_mode,
         eta_prior_profile=eta_prior_profile,
+        component_echo_normalization=component_echo_normalization,
+        component_echo_line_prior=component_echo_line_prior,
     )
 
     for iter_idx in range(int(refinement_iters)):
@@ -5177,7 +5761,7 @@ def run_iterated_mag_flux_linearized_inference(
             refinement_strategy == "nuts_each"
             or iter_idx == int(refinement_iters) - 1
         )
-        if fit_method == "svi+nuts":
+        if fit_method in ("svi+nuts", "laplace"):
             svi_key, inference_key = random.split(iter_key)
             svi_start = time.perf_counter()
             init_values, svi_final_loss, svi_summary = run_svi_warm_start(
@@ -5207,19 +5791,61 @@ def run_iterated_mag_flux_linearized_inference(
             init_strategy = numpyro.infer.init_to_median()
 
         if run_nuts:
-            samples_flat, samples_per_chain, iter_diag = _run_nuts_inference(
-                iter_model,
-                inference_key,
-                num_warmup=num_warmup,
-                num_samples=num_samples,
-                num_chains=num_chains,
-                chain_method=chain_method,
-                progress_bar=progress_bar,
-                dense_mass=dense_mass,
-                max_tree_depth=max_tree_depth,
-                target_accept=target_accept,
-                init_strategy=init_strategy,
-            )
+            if fit_method == "laplace":
+                samples_flat, samples_per_chain, iter_diag, map_point = _run_laplace_inference(
+                    iter_model,
+                    inference_key,
+                    init_values=init_values,
+                    num_samples=num_samples,
+                    num_steps=svi_steps,
+                    learning_rate=svi_lr,
+                )
+                extra_draws = iter_diag.pop("laplace_extra_draws", {})
+                for name in [k for k in iter_diag if k.startswith("laplace_")]:
+                    diagnostics[name] = iter_diag.pop(name)
+                for floor, extra in extra_draws.items():
+                    if model_variant == SHARED_LATENT_BLR_VARIANT:
+                        extra = add_model_prediction_params(
+                            extra, lam_rf, model_variant=model_variant,
+                            lam_lya_rf=lam_lya_rf, disk_order=disk_order,
+                        )
+                    for site in (*HUBBLE_POSTERIOR_SITE_NAMES, "eta_sigma"):
+                        if site in extra:
+                            v = np.asarray(extra[site], dtype=float).reshape(len(extra[site]), -1)[:, 0]
+                            fin = v[np.isfinite(v)]
+                            tag = f"laplace_floor{floor:g}_{site}"
+                            diagnostics[f"{tag}_finite_frac"] = float(fin.size / max(1, v.size))
+                            if fin.size:
+                                q16, q50, q84 = np.percentile(fin, [16, 50, 84])
+                                diagnostics[f"{tag}_median"] = float(q50)
+                                diagnostics[f"{tag}_halfwidth"] = float(0.5 * (q84 - q16))
+                if model_variant == SHARED_LATENT_BLR_VARIANT:
+                    map_point = add_model_prediction_params(
+                        map_point,
+                        lam_rf,
+                        model_variant=model_variant,
+                        lam_lya_rf=lam_lya_rf,
+                        disk_order=disk_order,
+                    )
+                for site in (*HUBBLE_POSTERIOR_SITE_NAMES, "eta_sigma"):
+                    if site in map_point:
+                        diagnostics[f"laplace_map_{site}"] = float(
+                            np.asarray(map_point[site]).reshape(-1)[0]
+                        )
+            else:
+                samples_flat, samples_per_chain, iter_diag = _run_nuts_inference(
+                    iter_model,
+                    inference_key,
+                    num_warmup=num_warmup,
+                    num_samples=num_samples,
+                    num_chains=num_chains,
+                    chain_method=chain_method,
+                    progress_bar=progress_bar,
+                    dense_mass=dense_mass,
+                    max_tree_depth=max_tree_depth,
+                    target_accept=target_accept,
+                    init_strategy=init_strategy,
+                )
             if model_variant == SHARED_LATENT_BLR_VARIANT:
                 samples_flat = add_model_prediction_params(
                     samples_flat,
@@ -5444,9 +6070,17 @@ def main():
     parser.add_argument(
         "--fit_method",
         type=str,
-        choices=("nuts", "svi+nuts"),
+        choices=("nuts", "svi+nuts", "laplace"),
         default="nuts",
-        help="Posterior fitting backend: HMC/NUTS or SVI warm-start plus NUTS.",
+        help=(
+            "Posterior fitting backend: HMC/NUTS or SVI warm-start plus NUTS. "
+            "'laplace' (opt-in; flux-linearized variants with "
+            "--flux_linearized_refinement_strategy svi_then_nuts only) runs the "
+            "same SVI refinement schedule and replaces the final NUTS run by the "
+            "MAP (Adam for --svi_steps at --svi_lr, then L-BFGS-B) and --nsamp draws "
+            "from the Gaussian with the inverse Hessian at the MAP (unconstrained "
+            "space; eigenvalues below 1 raised to 1 and counted)."
+        ),
     )
     parser.add_argument("--inject_fake", action="store_true", help="Inject fake light curves.")
     parser.add_argument("--max_tree_depth", type=int, default=8, help="NUTS max tree depth.")
@@ -5699,6 +6333,40 @@ def main():
             "requires --psf-fraction-mode median."
         ),
     )
+    parser.add_argument(
+        "--component-echo",
+        action="store_true",
+        help=(
+            "Build the BLR echo from the spectral decomposition. Each band's line "
+            "echo is its spectral line fraction times one responsivity (with a "
+            "small per-band correction), and Fe II and Balmer-continuum echoes "
+            "with their own lags are added, weighted by their band fractions. "
+            "Requires --model_variant shared_latent_blr and --spectra_fit_h5 "
+            "with the per-band f_<component>_psf_<band> columns."
+        ),
+    )
+    parser.add_argument(
+        "--component-echo-split-lines",
+        choices=(*COMPONENT_LINE_GROUP_PRIORS, TUNED_FILE_CHOICE),
+        default=None,
+        help=(
+            "With --component-echo: one responsivity each for Mg II, C IV, C III] "
+            "and the other lines in place of the single line responsivity. "
+            "'pr34-prior' gives every group the single-responsivity prior; "
+            "'literature' uses published line responsivities; 'tuned' uses normal priors "
+            "in linear R (R >= 0, width 0.2) centered on the responsivities tuned on the "
+            "Stripe 82 band ratios, also for Fe II and the Balmer continuum; 'tuned-feii' "
+            "is 'tuned' with the Fe II center at 0.6, 'tuned-feii-mgii' also has Mg II at 0.45; 'tuned-exact' "
+            "is 'tuned' with R sampled by inverse CDF, so that the Laplace fit keeps the exact prior; "
+            "'tuned-file' is 'tuned-exact' with the centers of --component-echo-centers-file. Requires "
+            "f_{mgii,civ,ciii,lineother}_psf_<band> columns. Off by default."
+        ),
+    )
+    parser.add_argument(
+        "--component-echo-centers-file",
+        default=None,
+        help="JSON file with the prior centers of 'tuned-file' (required there, refused elsewhere).",
+    )
     args = parser.parse_args()
     try:
         apply_only_light_curve_plot_policy(args)
@@ -5765,6 +6433,33 @@ def main():
                 spectra_fit_h5s=args.spectra_fit_h5,
             )
 
+    if (args.component_echo_split_lines == TUNED_FILE_CHOICE) != bool(args.component_echo_centers_file):
+        raise ValueError(
+            "--component-echo-split-lines tuned-file and --component-echo-centers-file go together."
+        )
+    if args.component_echo_centers_file:
+        centers = load_tuned_responsivity_centers(args.component_echo_centers_file)
+        print(f"Tuned responsivity centers from {args.component_echo_centers_file}: {centers}")
+    if args.component_echo_split_lines and not args.component_echo:
+        raise ValueError("--component-echo-split-lines requires --component-echo.")
+    component_echo_normalization = None
+    if args.component_echo:
+        if args.model_variant != SHARED_LATENT_BLR_VARIANT:
+            raise ValueError("--component-echo requires --model_variant shared_latent_blr.")
+        if not args.spectra_fit_h5:
+            raise ValueError("--component-echo requires --spectra_fit_h5.")
+        if args.subtract_psf_constant_flux:
+            if args.psf_fraction_mode != "median":
+                raise ValueError(
+                    "--component-echo with --subtract_psf_constant_flux requires "
+                    "--psf-fraction-mode median."
+                )
+            # The light curve is then normalized by the retained variable flux.
+            component_echo_normalization = args.psf_fraction
+        else:
+            component_echo_normalization = "total"
+            objs = attach_spectra_rows_to_objects(objs, spectra_fit_h5s=args.spectra_fit_h5)
+
     if args.inject_random_fake_etas:
         rng = np.random.default_rng()
         alpha_sigma = float(rng.uniform(-1.0, 0.0))
@@ -5787,11 +6482,19 @@ def main():
         )
     if (
         args.flux_linearized_refinement_strategy == "svi_then_nuts"
-        and args.fit_method != "svi+nuts"
+        and args.fit_method not in ("svi+nuts", "laplace")
     ):
         raise ValueError(
             "--flux_linearized_refinement_strategy svi_then_nuts requires "
-            "--fit_method svi+nuts."
+            "--fit_method svi+nuts or laplace."
+        )
+    if args.fit_method == "laplace" and (
+        args.model_variant not in FLUX_LINEARIZED_MODEL_VARIANTS
+        or args.flux_linearized_refinement_strategy != "svi_then_nuts"
+    ):
+        raise ValueError(
+            "--fit_method laplace requires a flux-linearized --model_variant and "
+            "--flux_linearized_refinement_strategy svi_then_nuts."
         )
     if args.erlang_order < 1:
         raise ValueError("--erlang_order must be at least 1.")
@@ -5987,6 +6690,8 @@ def main():
                                 else None
                             ),
                             eta_prior_profile=args.eta_prior_profile,
+                            component_echo_normalization=component_echo_normalization,
+                            component_echo_line_prior=args.component_echo_split_lines,
                         )
                 elif args.fit_method in ("nuts", "svi+nuts"):
                     if args.fit_method == "svi+nuts":
@@ -6272,6 +6977,7 @@ def main():
                 n_blr_terms=args.n_blr_terms,
                 drw_parameterization=args.dho_drw_parameterization,
                 eta_prior_profile=args.eta_prior_profile,
+                component_echo_line_prior=args.component_echo_split_lines,
             )
 
             if args.plot:
@@ -6369,6 +7075,16 @@ def main():
             )
             final_result["psf_fraction"] = (
                 args.psf_fraction if args.subtract_psf_constant_flux else "none"
+            )
+            final_result["component_echo_split_lines"] = args.component_echo_split_lines or "none"
+            if args.component_echo_centers_file:
+                final_result["component_echo_centers"] = json.dumps(
+                    TUNED_RESPONSIVITY_CHOICES[TUNED_FILE_CHOICE], sort_keys=True
+                )
+            final_result["component_echo"] = (
+                component_echo_normalization
+                if component_echo_normalization is not None
+                else "none"
             )
             used_fraction_prefix = PSF_FRACTION_PREFIXES[args.psf_fraction]
             final_result["psf_agn_fraction_valid_count"] = int(

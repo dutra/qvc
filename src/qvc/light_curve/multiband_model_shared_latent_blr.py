@@ -3,6 +3,10 @@
 All observed components are linear filters of one unit-RMS DHO realization.
 Finite Erlang filter chains keep the augmented process Markovian and therefore
 compatible with tinygp's quasi-separable solver.
+
+Optionally, Fe II and Balmer-continuum echoes add one delayed chain each. Each
+chain is shared by all bands, because the component has one lag, and each band
+sees it with its own amplitude.
 """
 
 from __future__ import annotations
@@ -38,8 +42,26 @@ class SharedLatentDiskBLRQS(qs.Quasisep):
     lag_blr: jnp.ndarray
     amp_cont: jnp.ndarray
     amp_blr: jnp.ndarray
+    lag_feii: jnp.ndarray | None = None
+    lag_bc: jnp.ndarray | None = None
+    amp_feii: jnp.ndarray | None = None
+    amp_bc: jnp.ndarray | None = None
     disk_order: int = eqx.field(static=True, default=DEFAULT_DISK_ORDER)
     blr_order: int = eqx.field(static=True, default=3)
+
+    def _shared_echoes(self):
+        """Return (name, lag, per-band amplitude) for the enabled shared echoes."""
+
+        echoes = []
+        for name, lag, amp in (
+            ("feii", self.lag_feii, self.amp_feii),
+            ("bc", self.lag_bc, self.amp_bc),
+        ):
+            if (lag is None) != (amp is None):
+                raise ValueError(f"The {name} echo needs both a lag and amplitudes.")
+            if lag is not None:
+                echoes.append((name, lag, amp))
+        return tuple(echoes)
 
     def coord_to_sortable(self, X):
         t, b = X
@@ -58,12 +80,15 @@ class SharedLatentDiskBLRQS(qs.Quasisep):
             specs.append((band, "disk", int(self.disk_order)))
         for band in range(int(jnp.asarray(self.lag_blr).shape[0])):
             specs.append((band, "blr", int(self.blr_order)))
+        for name, _lag, _amp in self._shared_echoes():
+            specs.append((-1, name, int(self.blr_order)))
         return tuple(specs)
 
     def _response_lags(self):
-        return jnp.concatenate(
-            [jnp.asarray(self.lag_disk, dtype=float), jnp.asarray(self.lag_blr, dtype=float)]
-        )
+        lags = [jnp.asarray(self.lag_disk, dtype=float), jnp.asarray(self.lag_blr, dtype=float)]
+        for _name, lag, _amp in self._shared_echoes():
+            lags.append(jnp.atleast_1d(jnp.asarray(lag, dtype=float)).reshape(-1)[:1])
+        return jnp.concatenate(lags)
 
     def _chain_slices(self):
         start = 2
@@ -154,6 +179,12 @@ class SharedLatentDiskBLRQS(qs.Quasisep):
         h = h.at[blr_endpoint].set(
             _safe_pos(jnp.asarray(self.amp_blr))[band] / stds[blr_index]
         )
+        for offset, (_name, _lag, amp) in enumerate(self._shared_echoes()):
+            response_index = 2 * B + offset
+            endpoint = slices[response_index].stop - 1
+            # Zero is allowed: a band with no Fe II or Balmer continuum sees none.
+            amp_band = jnp.maximum(jnp.asarray(amp, dtype=h.dtype), 0.0)[band]
+            h = h.at[endpoint].set(amp_band / stds[response_index])
         return h
 
     def observation_model(self, X):
@@ -380,6 +411,25 @@ def continuum_effective_timescale(tau_fast, tau_slow, lag_disk, *, disk_order):
     return kernel.continuum_effective_timescales()[0]
 
 
+def shared_echo_kernel_kwargs(params):
+    """Return kernel arguments for the component echoes present in ``params``.
+
+    The component-echo model stores ``lag_feii``/``lag_bc_shared`` and the
+    per-band ``amp_feii_relflux``/``amp_bc_shared_relflux``. Models without
+    those keys get no shared echoes, which keeps older fits unchanged.
+    """
+
+    kwargs = {}
+    for name, lag_key, amp_key in (
+        ("feii", "lag_feii", "amp_feii_relflux"),
+        ("bc", "lag_bc_shared", "amp_bc_shared_relflux"),
+    ):
+        if lag_key in params and amp_key in params:
+            kwargs[f"lag_{name}"] = jnp.atleast_1d(jnp.asarray(params[lag_key])).reshape(-1)[:1]
+            kwargs[f"amp_{name}"] = jnp.asarray(params[amp_key])
+    return kwargs
+
+
 class SharedLatentDiskBLRRelativeFluxModel(ContiBLRRelativeFlux_SHO_Model):
     """Relative-flux likelihood for the shared latent response kernel."""
 
@@ -399,6 +449,7 @@ class SharedLatentDiskBLRRelativeFluxModel(ContiBLRRelativeFlux_SHO_Model):
             lag_blr=jnp.asarray(params["lag_blr"]),
             amp_cont=jnp.asarray(params["amp_cont_relflux"]),
             amp_blr=jnp.asarray(params["amp_blr_relflux"]),
+            **shared_echo_kernel_kwargs(params),
             disk_order=self.disk_order,
             blr_order=self.blr_order,
         )
@@ -465,4 +516,5 @@ __all__ = [
     "continuum_effective_timescale",
     "SharedLatentDiskBLRRelativeFluxModel",
     "make_multiband_shared_latent_blr_model",
+    "shared_echo_kernel_kwargs",
 ]
