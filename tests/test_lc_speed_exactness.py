@@ -14,7 +14,8 @@ import jax.numpy as jnp
 from astropy.table import Table
 
 from qvc.light_curve import multiband_generate_lc as gen
-from qvc.light_curve.fit_light_curves import laplace_hessian
+from qvc.light_curve import fit_light_curves as fit_lc
+from qvc.light_curve.fit_light_curves import finite_difference_hessian, laplace_hessian, laplace_hessian_method
 from qvc.light_curve.multiband_dho_core import ContiBLRRelativeFlux_SHO_Model
 from qvc.light_curve.multiband_model_shared_latent_blr import make_multiband_shared_latent_blr_model
 
@@ -23,7 +24,7 @@ jax.config.update("jax_enable_x64", True)
 N_BAND, N_SURVEY = 4, 3
 
 
-def _synthetic_model(seed, disk_order):
+def _synthetic_model(seed, disk_order, *, n_band=N_BAND, blr_order=3, has_jitter=True, empty_band=None, repeats=False):
     rng = np.random.default_rng(seed)
     n_epoch = 60
     # survey epochs: some with all bands at the same time (exact ties), some single-band
@@ -31,10 +32,17 @@ def _synthetic_model(seed, disk_order):
     for epoch, t0 in enumerate(np.sort(rng.uniform(0.0, 4000.0, n_epoch))):
         survey = epoch % N_SURVEY
         if survey == 0:
-            for b in range(N_BAND):
+            for b in range(n_band):
                 times.append(round(t0, 2)); bands.append(b); surveys.append(survey)
+                if repeats and b == 0:  # same band, same time, twice
+                    times.append(round(t0, 2)); bands.append(b); surveys.append(survey)
         else:
-            times.append(t0); bands.append(int(rng.integers(N_BAND))); surveys.append(survey)
+            times.append(t0); bands.append(int(rng.integers(n_band))); surveys.append(survey)
+    if empty_band is not None:
+        keep = [b != empty_band for b in bands]
+        times = [x for x, k in zip(times, keep) if k]
+        surveys = [x for x, k in zip(surveys, keep) if k]
+        bands = [x for x, k in zip(bands, keep) if k]
     order = rng.permutation(len(times))  # unsorted input, as in the fitter
     t = np.asarray(times)[order]
     b = np.asarray(bands, dtype=np.int32)[order]
@@ -43,14 +51,15 @@ def _synthetic_model(seed, disk_order):
     yerr = rng.uniform(0.01, 0.03, size=t.size)
     seeing = rng.normal(size=t.size)
     model = make_multiband_shared_latent_blr_model(
-        (jnp.asarray(t), jnp.asarray(b)), jnp.asarray(y), jnp.asarray(yerr), n_band=N_BAND,
-        survey_idx=s, seeing_covariate=seeing, zero_mean=False, has_jitter=True,
-        disk_order=disk_order, blr_order=3,
+        (jnp.asarray(t), jnp.asarray(b)), jnp.asarray(y), jnp.asarray(yerr), n_band=n_band,
+        survey_idx=s, seeing_covariate=seeing, zero_mean=False, has_jitter=has_jitter,
+        disk_order=disk_order, blr_order=blr_order,
     )
     return model
 
 
-def _params(seed, echoes=True):
+def _params(seed, echoes=True, *, n_band=N_BAND, negative_echo=False):
+    N_BAND = n_band  # noqa: N806  (shadows the module default for this call)
     rng = np.random.default_rng(100 + seed)
     u = lambda lo, hi, n=None: jnp.asarray(rng.uniform(lo, hi, n))  # noqa: E731
     p = dict(
@@ -64,8 +73,11 @@ def _params(seed, echoes=True):
         survey_delta_mag=u(-0.02, 0.02, (N_BAND, N_SURVEY)),
     )
     if echoes:
-        p.update(lag_feii=u(20.0, 300.0, 1), amp_feii_relflux=u(0.0, 0.05, N_BAND),
-                 lag_bc_shared=u(5.0, 100.0, 1), amp_bc_shared_relflux=u(0.0, 0.05, N_BAND))
+        p.update(lag_feii=u(20.0, 300.0, 1), amp_feii_relflux=u(0.0, 0.05, N_BAND))
+        if echoes != "feii":
+            p.update(lag_bc_shared=u(5.0, 100.0, 1), amp_bc_shared_relflux=u(0.0, 0.05, N_BAND))
+        if negative_echo:
+            p["amp_feii_relflux"] = p["amp_feii_relflux"].at[0].set(-0.02)  # clipped to zero in both paths
     return p
 
 
@@ -75,14 +87,11 @@ def _dense_path_log_prob(model, params):
     return gp.log_probability(y=model._observed_y_sorted(params, inds))
 
 
-@pytest.mark.parametrize("disk_order", [3, 2])
-@pytest.mark.parametrize("echoes", [True, False])
-def test_block_scan_likelihood_matches_quasiseparable_gp(disk_order, echoes):
-    model = _synthetic_model(0, disk_order)
+def _check_matches(model, make_params, n_points=5):
     new = jax.jit(jax.value_and_grad(lambda p: model.log_prob(p)))
     old = jax.jit(jax.value_and_grad(lambda p: _dense_path_log_prob(model, p)))
-    for point in range(5):
-        params = _params(point, echoes)
+    for point in range(n_points):
+        params = make_params(point)
         v_new, g_new = new(params)
         v_old, g_old = old(params)
         assert np.isfinite(float(v_old))
@@ -91,6 +100,58 @@ def test_block_scan_likelihood_matches_quasiseparable_gp(disk_order, echoes):
         flat_old = jnp.concatenate([jnp.ravel(g_old[k]) for k in sorted(g_old)])
         rel = float(jnp.linalg.norm(flat_new - flat_old) / jnp.linalg.norm(flat_old))
         assert rel < 1e-9, rel
+
+
+@pytest.mark.parametrize("disk_order", [3, 2])
+@pytest.mark.parametrize("echoes", [True, False])
+def test_block_scan_likelihood_matches_quasiseparable_gp(disk_order, echoes):
+    _check_matches(_synthetic_model(0, disk_order), lambda i: _params(i, echoes))
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        dict(disk_order=1), dict(disk_order=4), dict(blr_order=2), dict(blr_order=4),
+        dict(n_band=1), dict(echoes="feii"), dict(negative_echo=True), dict(empty_band=2),
+        dict(has_jitter=False), dict(repeats=True),
+    ],
+)
+def test_block_scan_likelihood_matches_for_other_model_shapes(shape):
+    shape = dict(shape)
+    echoes = shape.pop("echoes", True)
+    negative = shape.pop("negative_echo", False)
+    disk_order = shape.pop("disk_order", 3)
+    n_band = shape.get("n_band", N_BAND)
+    model = _synthetic_model(4, disk_order, **shape)
+    _check_matches(model, lambda i: _params(i, echoes, n_band=n_band, negative_echo=negative), n_points=3)
+
+
+def test_block_scan_likelihood_under_vmap_matches_loop():
+    # the empirical PSF-fraction mode evaluates log_prob under vmap over fraction draws
+    model = _synthetic_model(5, 3)
+    params = _params(5)
+    scales = jnp.asarray([0.8, 1.0, 1.15])
+    scaled = lambda a: {**params, "amp_cont_relflux": params["amp_cont_relflux"] * a}  # noqa: E731
+    batched = jax.jit(jax.vmap(lambda a: model.log_prob(scaled(a))))(scales)
+    looped = [float(_dense_path_log_prob(model, scaled(a))) for a in scales]
+    np.testing.assert_allclose(np.asarray(batched), looped, rtol=1e-10, atol=0.0)
+
+
+def test_exact_hessian_of_block_scan_matches_finite_differences_of_old_path():
+    from jax.flatten_util import ravel_pytree
+
+    model = _synthetic_model(6, 3)
+    params = _params(6)
+    logp = {k: jnp.log(v) for k, v in params.items() if k.startswith(("tau_", "lag_", "amp_cont"))}
+    rest = {k: v for k, v in params.items() if k not in logp}
+    flat, unravel = ravel_pytree(logp)
+
+    def make(fn):
+        return lambda u: -fn({**rest, **{k: jnp.exp(v) for k, v in unravel(u).items()}})
+
+    exact = np.asarray(laplace_hessian(make(model.log_prob), flat))
+    reference = np.asarray(finite_difference_hessian(make(lambda p: _dense_path_log_prob(model, p)), flat))
+    assert np.max(np.abs(exact - reference)) <= 1e-5 * np.max(np.abs(reference))
 
 
 def test_compact_transitions_match_transition_matrix():
@@ -223,3 +284,129 @@ def test_narrow_dr16q_cache_matches_full_file(tmp_path):
     for name in gen.DR16Q_REQUIRED_COLUMNS:
         np.testing.assert_array_equal(np.asarray(from_cache[name]), np.asarray(from_full[name]))
         assert np.asarray(from_cache[name]).dtype == np.asarray(from_full[name]).dtype
+
+
+# ---------------------------------------------------------------- Laplace per model variant
+def _laplace_model(log_prob, names_center):
+    def model():
+        params = {}
+        for name, (center, size, fixed) in names_center.items():
+            if fixed:
+                params[name] = jnp.asarray(center)
+            else:
+                params[name] = fit_lc.numpyro.sample(
+                    name, fit_lc.dist.LogNormal(jnp.log(jnp.full(size, center)), 0.3).to_event(1)
+                )
+        fit_lc.numpyro.factor("loglike", log_prob(params))
+    return model
+
+
+def _run_variant_laplace(model, centers, variant):
+    init = {k: jnp.full(size, c) for k, (c, size, fixed) in centers.items() if not fixed}
+    _, _, diag, _ = fit_lc._run_laplace_inference(
+        _laplace_model(model.log_prob, centers), jax.random.PRNGKey(0), init_values=init,
+        num_samples=8, num_steps=20, learning_rate=1e-3, extra_floors=(),
+        hessian=laplace_hessian_method(variant),
+    )
+    return diag
+
+
+@pytest.mark.parametrize("fast_solver", [False, True])
+def test_laplace_runs_for_erlang_flux_linearized_variant(fast_solver):
+    from test_fast_quasisep import _data
+    from qvc.light_curve.multiband_model_dho_blr_erlang import make_multiband_dho_blr_flux_linearized_erlang_model
+
+    B = 4
+    X, y, yerr = _data(30, np.random.default_rng(0), True)
+    model = make_multiband_dho_blr_flux_linearized_erlang_model(
+        X, y, yerr, n_band=B, has_jitter=True, use_fast_solver=fast_solver)
+    centers = {"tau_fast_band": (15.0, B, False), "tau_slow_band": (150.0, B, False), "lag_blr": (80.0, B, False),
+               "amp_cont": (0.1, B, False), "amp_blr": (0.03, B, False), "mean_offset": (np.zeros(B), B, True),
+               "mean_slope": (np.zeros(B), B, True), "log_jitter": (np.full(B, -5.0), B, True)}
+    assert laplace_hessian_method("mag_flux_linearized_erlang") == "finite_difference"
+    diag = _run_variant_laplace(model, centers, "mag_flux_linearized_erlang")
+    assert diag["laplace_hessian_finite_difference"] == 1
+    assert np.isfinite(diag["laplace_neg_log_joint"]) and np.isfinite(diag["laplace_min_eigenvalue"])
+
+
+def test_laplace_runs_for_drw_flux_linearized_variant():
+    from qvc.light_curve.multiband_model_dho_blr_erlang_drw import make_multiband_dho_blr_flux_linearized_erlang_drw_model
+
+    times = jnp.asarray(np.sort(np.random.default_rng(1).uniform(0, 2000, 40)))
+    band = jnp.zeros(40, dtype=jnp.int32)
+    y = 0.05 * jnp.sin(times / 90.0)
+    model = make_multiband_dho_blr_flux_linearized_erlang_drw_model(
+        (times, band), y, jnp.full(40, 0.02), n_band=1, survey_idx=jnp.zeros(40, dtype=jnp.int32), erlang_order=2)
+    centers = {"tau_drw_band": (100.0, 1, False), "tau_perturb_band": (2.0, 1, False), "lag_blr": (80.0, 1, False),
+               "amp_cont_relflux": (0.1, 1, False), "amp_blr_relflux": (0.02, 1, False),
+               "quality_factor": (3.0, (), True), "log_jitter": (np.full((1, 3), -6.0), 1, True),
+               "survey_delta_mag": (np.zeros((1, 3)), 1, True), "mean": (np.zeros(1), 1, True),
+               "linear_trend": (0.0, (), True), "linear_trend_band_offset": (np.zeros(1), 1, True)}
+    diag = _run_variant_laplace(model, centers, "mag_flux_linearized_erlang_drw")
+    assert diag["laplace_hessian_finite_difference"] == 1
+    assert np.isfinite(diag["laplace_neg_log_joint"]) and np.isfinite(diag["laplace_min_eigenvalue"])
+
+
+def test_laplace_uses_exact_hessian_for_shared_latent_model():
+    model = _synthetic_model(7, 3, has_jitter=False)
+    base = _params(7, echoes=False)
+    fixed = {k: (v, np.shape(v)[0] if np.ndim(v) else (), True) for k, v in base.items()
+             if k not in ("lag_disk", "amp_cont_relflux")}
+    centers = {"lag_disk": (3.0, N_BAND, False), "amp_cont_relflux": (0.15, N_BAND, False), **fixed}
+    assert laplace_hessian_method("shared_latent_blr") == "exact"
+    diag = _run_variant_laplace(model, centers, "shared_latent_blr")
+    assert diag["laplace_hessian_finite_difference"] == 0
+    assert np.isfinite(diag["laplace_min_eigenvalue"])
+
+
+# ---------------------------------------------------------------- more loader cases
+def test_loader_accepts_numpy_and_generator_ids_and_edge_cases(tmp_path, monkeypatch):
+    ids = _write_synthetic_s82(tmp_path)
+    monkeypatch.setattr(gen, "resolve_qvc_data_path", lambda p: str(tmp_path / p))
+    full = {o["object_id"]: o for o in gen.concat_light_curves(filter_object_ids=None)}
+
+    def check(wanted, expected):
+        got = gen.concat_light_curves(filter_object_ids=wanted)
+        assert [o["object_id"] for o in got] == expected
+        for obj in got:
+            _same(obj, full[obj["object_id"]])
+
+    check(np.asarray(["1000002", "1000004"]), [o for o in full if o in ("1000002", "1000004")])
+    check((i for i in ["1000001"]), ["1000001"])                    # generator
+    check(["1000003"], ["1000003"])                                  # no PS1 match
+    check(["1000002", "1000002"], ["1000002"])                       # duplicate id
+    check(["9999999"], [])                                           # nonexistent id
+    check(["1000001", 1000002], ["1000001"])                         # mixed: full read, int ids never match
+
+
+def test_psf_fraction_rows_for_requested_ids_match_full_pass(monkeypatch):
+    from types import SimpleNamespace
+    from qvc.light_curve import psf_constant_flux_correction as psf
+
+    prefix = psf.psf_fraction_prefix(psf.DEFAULT_PSF_FRACTION)
+    frame = pd.DataFrame({"object_id": ["11", "12", "13", "12"],
+                          **{f"{prefix}{b}": np.arange(4) * 0.1 + i for i, b in enumerate("ugriz")}})
+    catalog = SimpleNamespace(frame=frame, valid_count=np.array([2, 3, 1, 2]),
+                              fraction_draws=np.arange(40.0).reshape(4, 10), bands=list("ugriz"))
+    monkeypatch.setattr(psf, "resolve_qvc_data_path", lambda p: p)
+    monkeypatch.setattr(psf, "read_spectra_catalog_hdf5", lambda path, include_fraction_draws: catalog)
+    for draws in (False, True):
+        full = psf.load_spectra_psf_fractions(["x.h5"], include_fraction_draws=draws)
+        part = psf.load_spectra_psf_fractions(["x.h5"], include_fraction_draws=draws, object_ids={"12", "99"})
+        assert set(part) == {"12"}
+        _same(part["12"], full["12"])   # the later duplicate row wins in both
+
+
+def test_stale_narrow_dr16q_cache_is_ignored(tmp_path):
+    import os
+    n = 10
+    cols = {name: np.arange(n, dtype=float) for name in gen.DR16Q_REQUIRED_COLUMNS}
+    cols["SDSS_NAME"] = np.asarray([f"J{i:06d}" for i in range(n)])
+    path = tmp_path / "dr16q.fits"
+    Table(cols).write(path)
+    gen.build_dr16q_narrow_cache(path)
+    cols["RA"] = cols["RA"] + 100.0                  # the source changes after the cache was built
+    Table(cols).write(path, overwrite=True)
+    st = os.stat(path)
+    os.utime(path, (st.st_atime, st.st_mtime + 5))
+    np.testing.assert_array_equal(np.asarray(gen.read_dr16q_columns(path)["RA"]), cols["RA"])
