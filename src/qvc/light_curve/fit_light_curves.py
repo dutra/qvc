@@ -39,6 +39,14 @@ os.environ["OMP_NUM_THREADS"] = "1"
 os.environ.pop("NUMEXPR_MAX_THREADS", None)
 os.environ["NUMEXPR_NUM_THREADS"] = "1"
 os.environ["JAX_PLATFORM_NAME"] = "cpu"
+# XLA's CPU client sizes its execute and intra-op thread pools as
+# max(PJRT_NPROC or the CPU affinity count, number of host devices). With parallel
+# chains (one host device per chain) on a job that has only as many CPUs as chains,
+# every pool thread is held by a device execution for the whole sampling run, and
+# host memory then grows steadily during sampling (Linux; tens of GB per fit).
+# A larger pool keeps the memory flat; the pool size does not change the results.
+if num_cores > 1:
+    os.environ.setdefault("PJRT_NPROC", str(2 * num_cores))
 
 prefix = os.environ.get("PREFIX", "test")
 suffix = os.environ.get("SUFFIX", "test")
