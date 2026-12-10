@@ -245,6 +245,24 @@ def test_sdss_override_replaces_qvc_means_without_changing_values():
     assert result["catalog"].eq("sdss_dr16_notebook").all()
 
 
+def _skip_without_reference_chi2():
+    """Skip when the installed jaxsedfit has no reference chi-square floors."""
+    import dataclasses
+
+    jaxsedfit = pytest.importorskip("jaxsedfit")
+    fields = {field.name for field in dataclasses.fields(jaxsedfit.LikelihoodConfig)}
+    missing = [name for name in joint.REFERENCE_CHI2_FLOOR_FIELDS if name not in fields]
+    if missing:
+        pytest.skip(f"installed jaxsedfit lacks LikelihoodConfig fields {missing}")
+
+
+def _skip_without_sub_lyman_exclusion():
+    """Skip when the installed jaxsedfit cannot exclude sub-Lyman photometry."""
+    preload = pytest.importorskip("jaxsedfit.preload")
+    if not hasattr(preload, "rest_frame_photometry_exclusion"):
+        pytest.skip("installed jaxsedfit lacks jaxsedfit.preload.rest_frame_photometry_exclusion")
+
+
 def test_qvc_psf_photometry_requires_z_even_if_variability_fit_dropped_it():
     record = _record_with_ugriz()
     record["psf_mag_z"] = np.nan
@@ -255,6 +273,7 @@ def test_qvc_psf_photometry_requires_z_even_if_variability_fit_dropped_it():
 
 def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     pytest.importorskip("jaxsedfit")
+    _skip_without_reference_chi2()
     record = {
         **_record_with_ugriz(),
         "sdss_name": "000000.00+000000.0",
@@ -2906,6 +2925,7 @@ def test_safe_worker_does_not_swallow_interrupt(tmp_path):
 
 @pytest.mark.parametrize('success', [False, True])
 def test_run_fit_writes_failures_and_reports_status(monkeypatch, tmp_path, success):
+    _skip_without_reference_chi2()
     args = _hybrid_args(tmp_path)
     args.resume_only = True
     args.nproc = 1
@@ -2933,6 +2953,7 @@ def test_run_fit_writes_failures_and_reports_status(monkeypatch, tmp_path, succe
 
 
 def test_run_fit_output_write_errors_remain_fatal(monkeypatch, tmp_path):
+    _skip_without_reference_chi2()
     args = _hybrid_args(tmp_path)
     args.nproc = 1
     args.catalog_progress = False
@@ -3548,6 +3569,8 @@ def test_sub_lyman_cli_is_off_by_default_and_validated():
 
 def test_sub_lyman_config_is_unchanged_when_off(tmp_path):
     pytest.importorskip("jaxsedfit")
+    _skip_without_reference_chi2()
+    _skip_without_sub_lyman_exclusion()
     off, _ = _sub_lyman_config(tmp_path, 2.6)
     assert off.likelihood.exclude_photometry_below_rest_wavelength is None
     on, _ = _sub_lyman_config(tmp_path, 2.6, drop_sub_lyman_photometry=True)
@@ -3574,6 +3597,8 @@ def test_sub_lyman_config_is_unchanged_when_off(tmp_path):
 )
 def test_sub_lyman_bands_dropped_by_redshift(tmp_path, redshift, max_fraction, expected):
     pytest.importorskip("jaxsedfit")
+    _skip_without_reference_chi2()
+    _skip_without_sub_lyman_exclusion()
     from jaxsedfit.preload import rest_frame_photometry_exclusion
 
     overrides = {"drop_sub_lyman_photometry": True}
