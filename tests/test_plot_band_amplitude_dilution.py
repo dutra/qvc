@@ -40,7 +40,10 @@ def test_binned_ratios_use_median_excess_variance_ratio():
 
 def test_toy_lyman_alpha_dilutes_u_more_than_r_at_z_two():
     pytest.importorskip("jaxsedfit")
-    toy = script.DilutionToy(script.jaxsedfit_resource_dir(), [1.0, 2.0])
+    resource_dir = script.jaxsedfit_resource_dir()
+    if not (resource_dir / "templates" / "Fe_d11-m20-20.5.txt").is_file():
+        pytest.skip("installed jaxsedfit lacks the Fe_d11-m20-20.5 Fe II template the toy reads")
+    toy = script.DilutionToy(resource_dir, [1.0, 2.0])
     params = dict(ew_fe=0.0, f_bc=0.0, r_line=0.0, r_bc=0.0, r_fe=0.0)
     dilution = toy.log_dilution(params)
 

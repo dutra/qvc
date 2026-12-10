@@ -76,33 +76,62 @@ try:
         build_tied_line_meta_from_linelist,
         reconstruct_posterior_components,
     )
-except ModuleNotFoundError as exc:
-    if exc.name != "jaxqsofit":
-        raise
+except ImportError as exc:
+    # jaxqsofit not installed, or an installed jaxqsofit that needs the flat jaxsedfit layout, which
+    # jaxsedfit removed in its package layout (upstream #182): use jaxsedfit's own spectral modules.
+    import importlib.util as _importlib_util
 
-    from jaxsedfit.spectral_config import (
-        BALConfig,
-        ContinuumConfig,
-        FitConfig,
-        HostConfig,
-        InferenceConfig,
-        LineConfig,
-        Observation,
-        OutputConfig,
-        PreprocessingConfig,
-        PSFPhotometryData,
-        PriorConfig,
-        SpectroscopyData,
-    )
-    from jaxsedfit.spectral_custom_components import normalize_custom_line_components
-    from jaxsedfit.spectral_model import (
-        _broad_line_mask,
-        _evaluate_custom_line_component_jax,
-        _extract_line_table_from_prior_config,
-        _many_gauss_lnlam,
-        build_tied_line_meta_from_linelist,
-        reconstruct_posterior_components,
-    )
+    _jaxsedfit_package_layout = _importlib_util.find_spec("jaxsedfit.spectral_config") is None
+    if exc.name != "jaxqsofit" and not _jaxsedfit_package_layout:
+        raise
+    if not _jaxsedfit_package_layout:
+        from jaxsedfit.spectral_config import (
+            BALConfig,
+            ContinuumConfig,
+            FitConfig,
+            HostConfig,
+            InferenceConfig,
+            LineConfig,
+            Observation,
+            OutputConfig,
+            PreprocessingConfig,
+            PSFPhotometryData,
+            PriorConfig,
+            SpectroscopyData,
+        )
+        from jaxsedfit.spectral_custom_components import normalize_custom_line_components
+        from jaxsedfit.spectral_model import (
+            _broad_line_mask,
+            _evaluate_custom_line_component_jax,
+            _extract_line_table_from_prior_config,
+            _many_gauss_lnlam,
+            build_tied_line_meta_from_linelist,
+            reconstruct_posterior_components,
+        )
+    else:
+        from jaxsedfit.spectral.config import (
+            BALConfig,
+            ContinuumConfig,
+            FitConfig,
+            HostConfig,
+            InferenceConfig,
+            LineConfig,
+            Observation,
+            OutputConfig,
+            PreprocessingConfig,
+            PSFPhotometryData,
+            PriorConfig,
+            SpectroscopyData,
+        )
+        from jaxsedfit.spectral.custom_components import normalize_custom_line_components
+        from jaxsedfit.spectral.model import (
+            _broad_line_mask,
+            _evaluate_custom_line_component_jax,
+            _extract_line_table_from_prior_config,
+            _many_gauss_lnlam,
+            build_tied_line_meta_from_linelist,
+            reconstruct_posterior_components,
+        )
 
     class JAXQSOFit:
         """Fail clearly if the retired standalone spectral workflow is invoked."""
