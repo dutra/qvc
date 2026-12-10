@@ -87,6 +87,7 @@ def relative_fluxerr_to_magerr(flux, fluxerr):
 def load_spectra_psf_fractions(
     spectra_fit_h5s,
     *,
+    object_ids=None,
     include_fraction_draws: bool = False,
     fraction: str = DEFAULT_PSF_FRACTION,
 ) -> dict[str, dict]:
@@ -114,7 +115,13 @@ def load_spectra_psf_fractions(
                 f"Spectra HDF5 {resolved} is missing required per-band columns "
                 f"'{prefix}<band>'."
             )
-        for row_index, (_, row) in enumerate(frame.iterrows()):
+        if object_ids is None:
+            indices = range(len(frame))
+        else:
+            # only the requested objects' rows, in file order (same rows and order as a full pass)
+            indices = np.flatnonzero(frame["object_id"].map(normalize_object_id).isin(object_ids))
+        for row_index in indices:
+            row = frame.iloc[row_index]
             object_id = normalize_object_id(row["object_id"])
             value = row.to_dict()
             if include_fraction_draws:
@@ -329,7 +336,11 @@ def apply_constant_flux_correction_to_objects(
 ):
     """Apply spectra-informed constant-flux subtraction to a list of objects."""
 
-    spectra_rows = load_spectra_psf_fractions(spectra_fit_h5s, fraction=fraction)
+    spectra_rows = load_spectra_psf_fractions(
+        spectra_fit_h5s,
+        fraction=fraction,
+        object_ids={normalize_object_id(o["object_id"]) for o in objs},
+    )
     corrected_objs = []
     summary = {
         "n_objects": len(objs),
@@ -474,7 +485,11 @@ def attach_spectra_rows_to_objects(
     spectral fit (``f_cont_psf_<band>`` and its siblings).
     """
 
-    spectra_rows = load_spectra_psf_fractions(spectra_fit_h5s, fraction=fraction)
+    spectra_rows = load_spectra_psf_fractions(
+        spectra_fit_h5s,
+        fraction=fraction,
+        object_ids={normalize_object_id(o["object_id"]) for o in objs},
+    )
     attached = []
     missing = []
     for obj in objs:

@@ -507,6 +507,11 @@ def concat_light_curves(
     et al. (2012) S82 light curves instead (see ``load_macleod_sdss_lcs``), which
     restricts the sample to the about 9,200 quasars in the MacLeod catalog and
     carries no SDSS seeing values.
+
+    With ``filter_object_ids`` (string IDs, default SDSS source) only the rows of
+    the requested objects are read from the survey and seeing files (parquet row
+    filters) instead of the whole Stripe 82 sample. The rows kept and their order
+    are the same as for a full read, so the light curves are identical.
     """
     if sdss_source not in SDSS_SOURCES:
         raise ValueError(f"sdss_source must be one of {SDSS_SOURCES}, got {sdss_source!r}")
@@ -521,13 +526,35 @@ def concat_light_curves(
     )
 
     cat = pd.read_parquet(resolve_qvc_data_path("data/S82/Catalog.parquet")).set_index("idx")
+    row_filters = {"sdss": None, "ps1": None, "ztf": None}
+    if (
+        sdss_source == "dr16s82"
+        and filter_object_ids
+        and all(isinstance(object_id, str) for object_id in filter_object_ids)
+    ):
+        requested_ids = sorted(set(filter_object_ids))
+        requested_ps1 = cat.loc[cat["objectId"].isin(requested_ids), "ps1objID"]
+        requested_ps1 = sorted(set(requested_ps1[pd.notna(requested_ps1)].astype(np.int64).tolist()))
+        row_filters = {
+            "sdss": [("objectId", "in", requested_ids)],
+            "ps1": [("ps1objID", "in", requested_ps1)],
+            "ztf": [("ps1objID", "in", requested_ps1)],
+        }
+
+    def _read_rows(path, survey):
+        if row_filters[survey] is None:
+            return pd.read_parquet(path)
+        if survey in ("ps1", "ztf") and not row_filters[survey][0][2]:
+            return pd.read_parquet(path).iloc[0:0]
+        return pd.read_parquet(path, filters=row_filters[survey])
+
     if sdss_source == "macleod":
         sdss = load_macleod_sdss_lcs(cat.reset_index())
     else:
-        sdss = pd.read_parquet(resolve_qvc_data_path("data/S82/dr16s82_sdssLCRaw.parquet"))
+        sdss = _read_rows(resolve_qvc_data_path("data/S82/dr16s82_sdssLCRaw.parquet"), "sdss")
     sdss = sdss[sdss.mjd.notna()].copy()
-    ps1 = pd.read_parquet(resolve_qvc_data_path("data/S82/dr16s82_ps1LCRaw.parquet"))
-    ztf = pd.read_parquet(resolve_qvc_data_path("data/S82/dr16s82_ZuberLCRaw.parquet"))
+    ps1 = _read_rows(resolve_qvc_data_path("data/S82/dr16s82_ps1LCRaw.parquet"), "ps1")
+    ztf = _read_rows(resolve_qvc_data_path("data/S82/dr16s82_ZuberLCRaw.parquet"), "ztf")
 
     def _attach_seeing_sidecar(frame, survey, keys):
         try:
@@ -536,7 +563,18 @@ def concat_light_curves(
             return frame
         if not sidecar_path.exists():
             return frame
-        sidecar = pd.read_parquet(sidecar_path)
+        if row_filters[survey] is not None and survey == "ps1":
+            # the PS1 seeing file is keyed by detection: keep the detections read above
+            detect_ids = sorted(set(frame["detectID"].astype(np.int64).tolist()))
+            sidecar = (
+                pd.read_parquet(sidecar_path, filters=[("detectID", "in", detect_ids)])
+                if detect_ids
+                else pd.read_parquet(sidecar_path).iloc[0:0]
+            )
+        elif row_filters[survey] is not None and row_filters[survey][0][2]:
+            sidecar = pd.read_parquet(sidecar_path, filters=row_filters[survey])
+        else:
+            sidecar = pd.read_parquet(sidecar_path)
         required = [*keys, "psf_fwhm_arcsec"]
         missing = [name for name in required if name not in sidecar.columns]
         if missing:
@@ -1005,7 +1043,88 @@ def load_s82_from_hdf5(file_path="s82_objs.h5"):
 
     return s82_objs
 
+DR16Q_RELATIVE_PATH = "data/dr16q_prop_May01_2024.fits"
+DR16Q_REQUIRED_COLUMNS = (
+    "RA",
+    "DEC",
+    "Z_SYS",
+    "Z_SYS_ERR",
+    "SDSS_NAME",
+    "EBV",
+    "LOGLBOL",
+    "LOGLBOL_ERR",
+    "LOGL3000",
+    "LOGL3000_ERR",
+    "LOGL5100",
+    "LOGL5100_ERR",
+    "LOGMBH",
+    "LOGMBH_ERR",
+    "LOGLEDD_RATIO",
+    "LOGLEDD_RATIO_ERR",
+    "PLATE",
+    "MJD",
+    "FIBERID",
+    "SN_MEDIAN_ALL",
+)
+DR16Q_NARROW_SUFFIX = ".narrow.fits"
+
+
+def _dr16q_source_stamp(path):
+    stat = Path(path).stat()
+    return int(stat.st_size), int(stat.st_mtime)
+
+
+def dr16q_narrow_cache_path(path):
+    path = Path(path)
+    return path.with_name(path.stem + DR16Q_NARROW_SUFFIX)
+
+
+def build_dr16q_narrow_cache(path=None, columns=DR16Q_REQUIRED_COLUMNS):
+    """Write all rows and only ``columns`` of the DR16Q file next to it (a regenerable cache).
+
+    The header records the size and modification time of the source so a stale
+    cache is ignored. Run once per data directory, e.g.
+    ``python -c "from qvc.light_curve.multiband_generate_lc import build_dr16q_narrow_cache as b; b()"``.
+    """
+    path = Path(resolve_qvc_data_path(DR16Q_RELATIVE_PATH) if path is None else path)
+    with fits.open(path, memmap=True) as hdul:
+        table = Table({name: np.array(hdul[1].data[name]) for name in columns})
+    size, mtime = _dr16q_source_stamp(path)
+    table.meta["SRCSIZE"] = size
+    table.meta["SRCMTIME"] = mtime
+    out = dr16q_narrow_cache_path(path)
+    tmp = out.with_name(out.name + ".tmp")
+    table.write(tmp, format="fits", overwrite=True)
+    os.replace(tmp, out)
+    return out
+
+
+def read_dr16q_columns(path, columns=DR16Q_REQUIRED_COLUMNS):
+    """DR16Q table restricted to ``columns``: from the narrow cache if current, else from a memory map."""
+    path = Path(path)
+    cache = dr16q_narrow_cache_path(path)
+    if cache.exists():
+        table = Table.read(cache, hdu=1)
+        size, mtime = _dr16q_source_stamp(path)
+        if (
+            table.meta.get("SRCSIZE") == size
+            and table.meta.get("SRCMTIME") == mtime
+            and all(name in table.colnames for name in columns)
+        ):
+            return table[list(columns)]
+    full = Table.read(path, hdu=1, memmap=True)
+    return Table({name: np.array(full[name]) for name in columns if name in full.colnames})
+
+
+
 def populate_sdss_fields(s82_objs, progress_bar=False, *, preserve_stone_redshift=False):
+    """Attach DR16Q and S82 catalog fields to the light curves.
+
+    Only the DR16Q columns listed in ``DR16Q_REQUIRED_COLUMNS`` are read: from the
+    narrow cache next to the DR16Q file when it is current (see
+    ``build_dr16q_narrow_cache``), otherwise from a memory map of the full file.
+    The values are the same either way.
+    """
     redshift_tolerance = 1.0e-3
     _ = progress_bar
     if not s82_objs:
@@ -1056,29 +1175,8 @@ def populate_sdss_fields(s82_objs, progress_bar=False, *, preserve_stone_redshif
         missing_ids = ", ".join(str(object_id) for object_id in missing_catalog_ids)
         raise ValueError(f"Missing S82 catalog match for object_id(s): {missing_ids}")
 
-    dr16q = Table.read(resolve_qvc_data_path("data/dr16q_prop_May01_2024.fits"), hdu=1)
-    required_dr16q_columns = (
-        "RA",
-        "DEC",
-        "Z_SYS",
-        "Z_SYS_ERR",
-        "SDSS_NAME",
-        "EBV",
-        "LOGLBOL",
-        "LOGLBOL_ERR",
-        "LOGL3000",
-        "LOGL3000_ERR",
-        "LOGL5100",
-        "LOGL5100_ERR",
-        "LOGMBH",
-        "LOGMBH_ERR",
-        "LOGLEDD_RATIO",
-        "LOGLEDD_RATIO_ERR",
-        "PLATE",
-        "MJD",
-        "FIBERID",
-        "SN_MEDIAN_ALL"
-    )
+    dr16q = read_dr16q_columns(resolve_qvc_data_path(DR16Q_RELATIVE_PATH))
+    required_dr16q_columns = DR16Q_REQUIRED_COLUMNS
     missing_dr16q_columns = [name for name in required_dr16q_columns if name not in dr16q.colnames]
     if missing_dr16q_columns:
         missing_cols = ", ".join(missing_dr16q_columns)
