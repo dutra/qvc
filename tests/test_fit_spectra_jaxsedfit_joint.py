@@ -907,7 +907,7 @@ def test_save_spectrum_figure_uses_separate_spectrum_filename(tmp_path):
     )
 
     assert fitter.show_plot is False
-    assert fitter.plot_residual is False
+    assert fitter.plot_residual is True
     assert path == tmp_path / "z0.300_205105.02-003302.7_spectrum.pdf"
     assert path.is_file()
 
@@ -987,7 +987,7 @@ def test_plot_init_saves_each_stage_without_showing(tmp_path, monkeypatch):
     class FakeFitter:
         def plot_sed(self, *, output_path=None, show=False, title=None, plot_residual=True, rest_frame=False):
             assert rest_frame is True
-            assert plot_residual is False
+            assert plot_residual is True
             calls.append(
                 {"output_path": output_path, "show": show, "title": title}
             )
@@ -1040,8 +1040,8 @@ def test_plot_init_saves_each_stage_without_showing(tmp_path, monkeypatch):
     ]
     assert all(Path(call["output_path"]).is_file() for call in calls[:2])
     assert spectrum_calls == [
-        {"show_plot": False, "plot_residual": False},
-        {"show_plot": False, "plot_residual": False},
+        {"show_plot": False, "plot_residual": True},
+        {"show_plot": False, "plot_residual": True},
     ]
     assert (
         tmp_path
@@ -2501,7 +2501,7 @@ def _dummy_resume_fitter_cls(rec, prediction, filter_names, agn=None):
 
         def plot_sed(self, *, output_path, show, plot_residual=True, rest_frame=False):
             assert rest_frame is True
-            assert plot_residual is False
+            assert plot_residual is True
             assert show is False
             fig = plt.figure()
             fig.savefig(output_path)
@@ -2769,12 +2769,12 @@ def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_
     assert result["fit_result_path"] == str(saved_path)
 
 
-def test_final_sed_disables_residuals_without_initialization_plots(tmp_path):
+def test_final_sed_draws_residuals_without_initialization_plots(tmp_path):
     class Fitter:
         def plot_sed(self, *, output_path, show, plot_residual=True, rest_frame=False):
             assert rest_frame is True
             assert show is False
-            assert plot_residual is False
+            assert plot_residual is True
             return "final figure"
 
         def fit(self, *, progress_bar):

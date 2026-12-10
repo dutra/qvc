@@ -2030,7 +2030,7 @@ def parse_args():
     
 
     p.add_argument("--nproc", type=int, default=1, help="Use spawn multiprocessing when nproc > 1.")
-    p.add_argument("--plot-residual", dest="plot_residual", action="store_true", default=False, help="Plot residuals in fit figures.")
+    p.add_argument("--plot-residual", dest="plot_residual", action=argparse.BooleanOptionalAction, default=True, help="Plot residual panels in fit figures (default on; --no-plot-residual turns them off).")
     p.add_argument("--plot_mcmc_diagnostics", action="store_true", default=False, help="Plot trace/corner MCMC diagnostics when posterior samples are available.")
     p.set_defaults(save_fig=True)
     p.add_argument("--save-fig", dest="save_fig", action="store_true")
