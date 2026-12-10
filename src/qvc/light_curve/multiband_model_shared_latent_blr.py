@@ -22,11 +22,14 @@ from tinygp.kernels import quasisep as qs
 from tinygp.solvers.quasisep.core import DiagQSM, StrictLowerTriQSM, SymmQSM
 from tinygp.solvers.quasisep.general import GeneralQSM
 
+from qvc.light_curve.fast_quasisep import block_atmul, block_scan_loglike
 from qvc.light_curve.multiband_dho_core import (
     ContiBLRRelativeFlux_SHO_Model,
     OverdampedSHOBaseQS,
+    _mag_from_relflux_scale,
     _safe_pos,
     make_linear_mean_func,
+    qs_psd,
 )
 
 
@@ -249,6 +252,105 @@ class SharedLatentDiskBLRQS(qs.Quasisep):
             phi = phi.at[chain_slice, 1].set(col_slow)
         return phi
 
+    @staticmethod
+    def _driver_to_chain_columns_batched(dt, lam, e_lam, q, eq, order, sign):
+        """``_driver_to_chain_columns`` for dt (N, 1), q (R,), eq (N, R) -> (N, R, order).
+
+        Same two branches and the same 26-term series, evaluated by Horner's rule.
+        """
+        z = q - lam
+        zt = z * dt
+        use_series = jnp.abs(zt) <= 1.0
+        n_terms = 26
+        x = jnp.where(use_series, zt, 0.0)[..., None]
+        coeffs = np.asarray(
+            [[1.0 / math.factorial(p + j) for j in range(1, order + 1)] for p in range(n_terms)]
+        )
+        acc = jnp.broadcast_to(jnp.asarray(coeffs[-1]), x.shape[:-1] + (order,))
+        for p in range(n_terms - 2, -1, -1):
+            acc = acc * x + coeffs[p]
+        qdt = (q * dt)[..., None]
+        series = eq[..., None] * jnp.concatenate([qdt**j for j in range(1, order + 1)], axis=-1) * acc
+        z_safe = jnp.where(use_series, 1.0, z)
+        zt_safe = jnp.where(use_series, 1.0, zt)
+        partial = jnp.cumsum(
+            jnp.stack([zt_safe**m / math.factorial(m) for m in range(order)], axis=-1), axis=-1
+        )
+        qz = (q / z_safe)[..., None]
+        difference = jnp.concatenate([qz**j for j in range(1, order + 1)], axis=-1) * (
+            e_lam[..., None] - eq[..., None] * partial
+        )
+        return sign * jnp.where(use_series[..., None], series, difference)
+
+    def _order_groups(self):
+        """Runs of consecutive responses with equal chain order: (first, stop, order)."""
+        groups = []
+        for index, (_band, _kind, order) in enumerate(self._response_specs()):
+            if groups and groups[-1][2] == order:
+                groups[-1][1] = index + 1
+            else:
+                groups.append([index, index + 1, order])
+        return tuple(tuple(g) for g in groups)
+
+    def compact_transitions(self, dt):
+        """All forward transitions in the compact form of ``fast_quasisep.block_scan_loglike``.
+
+        Returns dg (N, 2), C (N, M, 2) and a tuple of (N, R_g, k_g, k_g) Toeplitz
+        blocks, with the same entries as ``vmap(transition_matrix)`` over time gaps dt.
+        """
+        base = self._base()
+        tau_fast, tau_slow = base._ordered_taus()
+        lam_fast, lam_slow = 1.0 / tau_fast[0], 1.0 / tau_slow[0]
+        obs_scale = base._obs_scale()[0]
+        orders = np.asarray([order for _b, _k, order in self._response_specs()], dtype=float)
+        rates = orders / _safe_pos(self._response_lags())
+        dt = jnp.asarray(dt)[:, None]
+        n = dt.shape[0]
+        e_fast, e_slow = jnp.exp(-lam_fast * dt), jnp.exp(-lam_slow * dt)
+        columns, blocks = [], []
+        for first, stop, order in self._order_groups():
+            q = rates[first:stop]
+            eq = jnp.exp(-q * dt)
+            qdt = q * dt
+            powers = [eq] + [eq * qdt**d / math.factorial(d) for d in range(1, order)]
+            zero = jnp.zeros_like(eq)
+            blocks.append(
+                jnp.stack(
+                    [jnp.stack([powers[i - j] if i >= j else zero for j in range(order)], axis=-1)
+                     for i in range(order)],
+                    axis=-2,
+                )
+            )
+            fast = obs_scale * self._driver_to_chain_columns_batched(dt, lam_fast, e_fast, q, eq, order, +1.0)
+            slow = obs_scale * self._driver_to_chain_columns_batched(dt, lam_slow, e_slow, q, eq, order, -1.0)
+            columns.append(jnp.stack([fast.reshape(n, -1), slow.reshape(n, -1)], axis=-1))
+        return jnp.concatenate([e_fast, e_slow], axis=1), jnp.concatenate(columns, axis=1), tuple(blocks)
+
+    def log_likelihood_sorted(self, t, band, noise, residual):
+        """Gaussian log-likelihood of ``residual`` at time-sorted (t, band) with diagonal ``noise``.
+
+        Same value as ``GaussianProcess(self, (t, band), diag=noise).log_probability``
+        (the quasiseparable solver), computed with the block-structured scan and
+        its hand-written adjoint.
+        """
+        Pinf = self.stationary_covariance()
+        slices, _size = self._chain_slices()
+        endpoints = jnp.asarray([chain_slice.stop - 1 for chain_slice in slices])
+        stds = jnp.sqrt(_safe_pos(Pinf[endpoints, endpoints]))
+        n_band = int(jnp.asarray(self.lag_disk).shape[0])
+        band = jnp.asarray(band, dtype=jnp.int32)
+        h_band = jax.vmap(lambda b: self._observation_model_with_stds((0.0, b), stds))(
+            jnp.arange(n_band, dtype=jnp.int32)
+        )
+        h = h_band[band]
+        d = jnp.einsum("bi,ij,bj->b", h_band, Pinf, h_band)[band] + noise
+        q = (h_band @ Pinf.T)[band]
+        dg, C, blocks = self.compact_transitions(jnp.diff(t, prepend=t[0]))
+        p = jax.vmap(block_atmul)(dg, C, blocks, h)
+        ties = jnp.concatenate([jnp.zeros((1,), bool), jnp.diff(t) == 0.0])
+        value = block_scan_loglike(d, p, q, dg, C, blocks, residual, ties)
+        return value - 0.5 * d.shape[0] * jnp.log(2 * jnp.pi)
+
     def to_symm_qsm(self, X):
         Pinf = self.stationary_covariance()
         slices, _size = self._chain_slices()
@@ -454,6 +556,26 @@ class SharedLatentDiskBLRRelativeFluxModel(ContiBLRRelativeFlux_SHO_Model):
             blr_order=self.blr_order,
         )
 
+    @eqx.filter_jit
+    def log_prob(self, params):
+        """GP log-likelihood with the block-structured quasiseparable scan (see ``log_likelihood_sorted``)."""
+
+        t, band = self.X
+        inds = jnp.argsort(t)
+        diag = self.diag
+        if self.has_jitter:
+            diag = diag + self._jitter_diag(params, band)
+        X = (t[inds], band[inds])
+        mean = jax.vmap(lambda Xi: self.get_mean(self.zero_mean, params, Xi))(X)
+        residual = self._observed_y_sorted(params, inds) - mean
+        return self._build_kernel(params).log_likelihood_sorted(X[0], X[1], diag[inds], residual)
+
+    def psd(self, params, omega, b: int = 0, sigma_n2: float = 0.0):
+        """Band ``b`` power spectrum in magnitude units, from the kernel alone (no GP factorization)."""
+
+        params = {k: jnp.asarray(v) for k, v in params.items()}
+        return _kernel_psd(self, params, jnp.asarray(omega), int(b), float(sigma_n2))
+
     def _build_gp(self, params):
         means = lambda X: self.get_mean(self.zero_mean, params, X)
         t, band = self.X
@@ -471,6 +593,12 @@ class SharedLatentDiskBLRRelativeFluxModel(ContiBLRRelativeFlux_SHO_Model):
             ),
             inds,
         )
+
+
+@eqx.filter_jit
+def _kernel_psd(model, params, omega, b, sigma_n2):
+    relflux_psd = qs_psd(kernel=model._build_kernel(params), omega=omega, b=b, sigma_n2=sigma_n2)
+    return relflux_psd * _mag_from_relflux_scale(relflux_psd.dtype) ** 2
 
 
 def make_multiband_shared_latent_blr_model(

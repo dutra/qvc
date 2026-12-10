@@ -26,7 +26,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-__all__ = ["fused_log_probability", "scan_loglike", "erlang_transitions"]
+__all__ = ["fused_log_probability", "scan_loglike", "erlang_transitions", "block_scan_loglike", "block_amul", "block_atmul"]
 
 
 def _driver_to_chain_columns_horner(dt, lam, e_lam, q, eq, sign, order):
@@ -296,3 +296,143 @@ def fused_log_probability(kernel, X, diag, resid, *, sort_time=None):
     value = scan_loglike(d, p, q, a, resid, ties)
     n = d.shape[0]
     return value - 0.5 * n * jnp.log(2 * jnp.pi)
+
+
+# ---------------------------------------------------------------------------
+# Block-structured scan for transitions with a fixed sparsity pattern
+# ---------------------------------------------------------------------------
+#
+# For the shared-latent kernel the transition between consecutive points is
+#
+#     a = [[diag(dg)  0              ]
+#          [C         blockdiag(T_g) ]]
+#
+# with dg (2,) the driver poles, C (M, 2) the driver-to-chain columns and, for
+# each group g of consecutive chains of equal order k_g, T_g (R_g, k_g, k_g) the
+# lower-triangular Toeplitz block of every chain (M = sum_g R_g k_g, state size
+# D = 2 + M). ``block_scan_loglike`` is ``scan_loglike`` with every product by
+# ``a`` done on this compact form; its adjoint returns gradients for (dg, C, T_g)
+# only. Same factorization, different summation order: values agree to rounding.
+
+
+def _blocks_apply(Ts, X1, transpose):
+    out, offset = [], 0
+    for T in Ts:
+        R, k = T.shape[0], T.shape[1]
+        seg = X1[offset:offset + R * k]
+        segr = seg.reshape((R, k) + seg.shape[1:])
+        spec = "rji,rj...->ri..." if transpose else "rij,rj...->ri..."
+        out.append(jnp.einsum(spec, T, segr).reshape(seg.shape))
+        offset += R * k
+    return jnp.concatenate(out, axis=0)
+
+
+def block_amul(dg, C, Ts, X):
+    """``a @ X`` for X of shape (D, ...)."""
+    X0, X1 = X[:2], X[2:]
+    top = dg.reshape((2,) + (1,) * (X.ndim - 1)) * X0
+    bot = jnp.tensordot(C, X0, axes=(1, 0)) + _blocks_apply(Ts, X1, False)
+    return jnp.concatenate([top, bot], axis=0)
+
+
+def block_atmul(dg, C, Ts, X):
+    """``a.T @ X`` for X of shape (D, ...)."""
+    X0, X1 = X[:2], X[2:]
+    top = dg.reshape((2,) + (1,) * (X.ndim - 1)) * X0 + jnp.tensordot(C.T, X1, axes=(1, 0))
+    return jnp.concatenate([top, _blocks_apply(Ts, X1, True)], axis=0)
+
+
+def _block_fwd_impl(d, p, q, dg, C, Ts, r, ties):
+    D = p.shape[1]
+    F0 = jnp.zeros((D, D), dtype=d.dtype)
+    f0 = jnp.zeros((D,), dtype=d.dtype)
+
+    def step(carry, data):
+        F, f = carry
+        d_k, p_k, q_k, dg_k, C_k, Ts_k, r_k, tie_k = data
+        Fp = F @ p_k
+        c = jnp.sqrt(d_k - p_k @ Fp)
+
+        def full(_):
+            w = (q_k - block_amul(dg_k, C_k, Ts_k, Fp)) / c
+            aF = block_amul(dg_k, C_k, Ts_k, F)
+            G = block_amul(dg_k, C_k, Ts_k, aF.T)
+            return w, G + jnp.outer(w, w), block_amul(dg_k, C_k, Ts_k, f)
+
+        def tie(_):
+            w = (q_k - Fp) / c
+            return w, F + jnp.outer(w, w), f
+
+        w, F_next, af = jax.lax.cond(tie_k, tie, full, None)
+        x = (r_k - p_k @ f) / c
+        return (F_next, af + w * x), (jnp.log(c), x, w, F, f)
+
+    _, (logc, xs, ws, Fs, fs) = jax.lax.scan(step, (F0, f0), (d, p, q, dg, C, Ts, r, ties))
+    return -jnp.sum(logc) - 0.5 * jnp.sum(jnp.square(xs)), (logc, xs, ws, Fs, fs)
+
+
+@jax.custom_vjp
+def block_scan_loglike(d, p, q, dg, C, Ts, r, ties):
+    """``scan_loglike`` for block-structured transitions given as (dg (n,2), C (n,M,2), Ts tuple of (n,R_g,k_g,k_g))."""
+    return _block_fwd_impl(d, p, q, dg, C, Ts, r, ties)[0]
+
+
+def _block_fwd(d, p, q, dg, C, Ts, r, ties):
+    value, res = _block_fwd_impl(d, p, q, dg, C, Ts, r, ties)
+    return value, (d, p, q, dg, C, Ts, r, ties, res)
+
+
+def _block_bwd(saved, g):
+    d, p, q, dg, C, Ts, r, ties, (logc, xs, ws, Fs, fs) = saved
+    cs = jnp.exp(logc)
+    D = p.shape[1]
+
+    def step(carry, data):
+        lF, lf = carry
+        p_k, dg_k, C_k, Ts_k, tie_k, c, x, w, F, f = data
+        Fp = F @ p_k
+        x_bar = -x + lf @ w
+        w_bar = 2.0 * (lF @ w) + lf * x
+        c_bar = -1.0 / c - (w_bar @ w + x_bar * x) / c
+        s_bar = 0.5 * c_bar / c
+        u_bar = w_bar / c
+        v_bar = x_bar / c
+
+        def full(_):
+            H = block_atmul(dg_k, C_k, Ts_k, lF).T            # lF @ a (lF symmetric)
+            Fp_bar = -block_atmul(dg_k, C_k, Ts_k, u_bar) - s_bar * p_k
+            F_bar = block_atmul(dg_k, C_k, Ts_k, H)           # a.T @ H
+            # a_bar = 2 H F^T - u_bar Fp^T + lf f^T, kept on the sparsity pattern only
+            dg_bar = 2.0 * jnp.sum(H[:2] * F[:2], axis=1) - u_bar[:2] * Fp[:2] + lf[:2] * f[:2]
+            C_bar = 2.0 * H[2:] @ F[:2].T - jnp.outer(u_bar[2:], Fp[:2]) + jnp.outer(lf[2:], f[:2])
+            T_bars, off = [], 2
+            for (R, k) in [(T.shape[0], T.shape[1]) for T in Ts_k]:
+                sl = slice(off, off + R * k)
+                Hr, Fr = H[sl].reshape(R, k, D), F[sl].reshape(R, k, D)
+                ub, fp_ = u_bar[sl].reshape(R, k), Fp[sl].reshape(R, k)
+                lfr, fr = lf[sl].reshape(R, k), f[sl].reshape(R, k)
+                T_bars.append(2.0 * jnp.einsum("ric,rjc->rij", Hr, Fr)
+                              - ub[:, :, None] * fp_[:, None, :] + lfr[:, :, None] * fr[:, None, :])
+                off += R * k
+            return Fp_bar, F_bar, dg_bar, C_bar, tuple(T_bars), block_atmul(dg_k, C_k, Ts_k, lf)
+
+        def tie(_):
+            Fp_bar = -u_bar - s_bar * p_k
+            return (Fp_bar, lF, jnp.zeros_like(dg_k), jnp.zeros_like(C_k),
+                    tuple(jnp.zeros_like(T) for T in Ts_k), lf)
+
+        Fp_bar, F_bar, dg_bar, C_bar, T_bars, f_bar = jax.lax.cond(tie_k, tie, full, None)
+        F_bar = F_bar + _sym(jnp.outer(Fp_bar, p_k))
+        p_bar = -s_bar * Fp - v_bar * f + F @ Fp_bar
+        f_bar = f_bar - v_bar * p_k
+        return (F_bar, f_bar), (s_bar, p_bar, u_bar, dg_bar, C_bar, T_bars, v_bar)
+
+    lF0 = jnp.zeros((D, D), dtype=d.dtype)
+    lf0 = jnp.zeros((D,), dtype=d.dtype)
+    _, (d_bar, p_bar, q_bar, dg_bar, C_bar, T_bars, r_bar) = jax.lax.scan(
+        step, (lF0, lf0), (p, dg, C, Ts, ties, cs, xs, ws, Fs, fs), reverse=True)
+    return (g * d_bar, g * p_bar, g * q_bar, g * dg_bar, g * C_bar,
+            tuple(g * T for T in T_bars), g * r_bar, None)
+
+
+block_scan_loglike.defvjp(_block_fwd, _block_bwd)
