@@ -4896,8 +4896,22 @@ def parse_args(argv=None):
     parser.add_argument("--nuts-warmup", type=int, default=250)
     parser.add_argument("--nuts-samples", type=int, default=250)
     parser.add_argument("--nuts-chains", type=int, default=1)
-    parser.add_argument("--nuts-target-accept", type=float, default=0.9)
-    parser.add_argument("--dense-mass", choices=("blocks", "true", "false"), default="blocks")
+    parser.add_argument(
+        "--nuts-target-accept",
+        type=float,
+        default=0.65,
+        help=(
+            "NUTS step-size target. NUTS starts from the MAP with jaxsedfit's Laplace "
+            "metric (fixed inverse-Hessian mass matrix, chains at Laplace draws), "
+            "where a lower target than the old adapted-metric runs is used."
+        ),
+    )
+    parser.add_argument(
+        "--dense-mass",
+        choices=("blocks", "true", "false"),
+        default="blocks",
+        help="Adapted mass-matrix structure; jaxsedfit uses it only for NUTS without a MAP start.",
+    )
     parser.add_argument("--seed", type=int, default=3)
     parser.add_argument(
         "--map-starts",
