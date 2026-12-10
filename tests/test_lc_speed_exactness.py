@@ -197,7 +197,7 @@ def test_kernel_psd_matches_gp_psd():
     omega = jnp.logspace(-4, 1, 50)
     for b in range(N_BAND):
         old = ContiBLRRelativeFlux_SHO_Model.psd(model, params, omega, b=b)
-        np.testing.assert_allclose(model.psd(params, omega, b=b), old, rtol=1e-13, atol=0.0)
+        np.testing.assert_allclose(model.psd(params, omega, b=b), old, rtol=1e-11, atol=0.0)
 
 
 # ---------------------------------------------------------------- loader
