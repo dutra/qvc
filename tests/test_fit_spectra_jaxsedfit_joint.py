@@ -502,7 +502,10 @@ def test_m2500_attenuation_matches_jaxsedfit_normalized_curve():
 
 def test_alpha_nu_1450_2500_is_exact_bent_disk_secant_with_paired_dust():
     pytest.importorskip("jaxsedfit")
-    from jaxsedfit.model import _powerlaw_jax
+    try:
+        from jaxsedfit.model import _powerlaw_jax
+    except ImportError:  # jaxsedfit package layout (upstream #182)
+        from jaxsedfit.model.agn import _powerlaw_jax
 
     samples = {
         "log_agn_amp": np.log(np.array([1.0e38, 1.1e38])),

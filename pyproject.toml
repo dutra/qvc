@@ -14,15 +14,15 @@ dependencies = [
     "dynesty==2.1.5",
     "dustmaps",
     "h5py==3.14.0",
-    "jax==0.6.2",
-    "jaxlib==0.6.2",
+    "jax==0.12.1",
+    "jaxlib==0.12.1",
     "jaxopt",
-    "equinox==0.12.2",
-    "jaxsedfit @ git+https://github.com/burke86/jaxsedfit.git@041f51f65fedf32b95fda8c20e7aac6f6a6fa572",
+    "equinox==0.13.1",
+    "jaxsedfit @ git+https://github.com/dutra/jaxsedfit.git@3ec65d6a4133bbfd381d43150b0a728a8cfc29de",
     "eztaox @ git+https://github.com/dutra/EzTaoX.git@dc054d2a3a216aecceb66456ab71b2e8e7174f2d",
     "matplotlib==3.10.0",
     "numpy==2.3.1",
-    "numpyro==0.19.0",
+    "numpyro==0.22.0",
     "pandas==2.3.1",
     "pypdf>=6.0",
     "pyarrow==19.0.0",
@@ -37,7 +37,8 @@ dependencies = [
     "xonsh>=0.19,<0.20",
     "colorama==0.4.6",
     "statsmodels==0.14.6",
-    "jaxns>=2.6.9"
+    "jaxns==2.6.9",
+    "tfp-nightly==0.26.0.dev20261127"
 ]
 
 [tool.setuptools]

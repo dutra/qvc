@@ -1129,8 +1129,12 @@ def build_joint_config(
         PhotometryData,
         SpectroscopyData,
     )
-    from jaxsedfit.filters import load_filter_curves
-    from jaxsedfit.spectral_defaults import build_default_bal_components
+    try:  # jaxsedfit flat layout (before upstream #182)
+        from jaxsedfit.filters import load_filter_curves
+        from jaxsedfit.spectral_defaults import build_default_bal_components
+    except ImportError:  # jaxsedfit package layout (upstream #182 and later)
+        from jaxsedfit.data.filters import load_filter_curves
+        from jaxsedfit.spectral.defaults import build_default_bal_components
 
     del JAXSEDFit  # imported here as an early API/version check
     phot = add_qvc_psf_photometry(rec, phot)
