@@ -354,13 +354,14 @@ def test_run_mcmc_pipeline_new_checkpoint_writes_fit_object_ids(
         logz = np.array([0.0], dtype=float)
         logzerr = np.array([0.1], dtype=float)
         logwt = np.log(np.array([1.0, 2.0, 3.0], dtype=float))
+        # stored compact blob of --eiv-mode none: (ln integrals, dmi, sd) in float32
         blob = np.array(
             [
-                [[1.0, 1.1], [0.01, 0.02], [0.1, 0.2]],
-                [[2.0, 2.1], [0.03, 0.04], [0.3, 0.4]],
-                [[3.0, 3.1], [0.05, 0.06], [0.5, 0.6]],
+                [[-0.1, -0.2], [0.01, 0.02], [0.1, 0.2]],
+                [[-0.3, -0.4], [0.03, 0.04], [0.3, 0.4]],
+                [[-0.5, -0.6], [0.05, 0.06], [0.5, 0.6]],
             ],
-            dtype=float,
+            dtype=np.float32,
         )
 
     class DummySampler:
