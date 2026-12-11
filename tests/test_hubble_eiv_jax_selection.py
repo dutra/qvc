@@ -24,6 +24,16 @@ PROFILE = "centered_lcdm_om01"
 A, B, C, W = 1.0, 0.35, -0.05, 0.08  # toy selection P(pass | s, t) = Phi((A s + B t - C) / W)
 
 
+@pytest.fixture(autouse=True)
+def _release_compiled_functions():
+    """Free each case's compiled likelihoods; they otherwise pile up across the parametrized cases."""
+    yield
+    import gc
+
+    gc.collect()
+    jax.clear_caches()
+
+
 @pytest.fixture(scope="module")
 def data():
     d = _mock(n=N, seed=11)
