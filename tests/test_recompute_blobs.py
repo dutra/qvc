@@ -1,5 +1,6 @@
-"""QVC_HUBBLE_BLOBS (off by default): switch parsing, the log-likelihood-only wrapper, and the recomputed per-object
-summaries, which must equal bit for bit the summaries the stored-blob path takes from results.blob."""
+"""QVC_HUBBLE_BLOBS (off by default): switch parsing, the log-likelihood-only wrapper, the recomputed per-object
+summaries, which must equal bit for bit the summaries of the full float64 blob, and the verify report against the
+stored compact blobs."""
 import pickle
 
 import numpy as np
@@ -32,7 +33,7 @@ def _posterior(seed=3, nsamp=400):
 
 
 def _stored_path(samples, weights, flat_idx, *, completeness):
-    """The stored-blob expressions of run_mcmc_pipeline (default path), on the full (samples, rows, N) array."""
+    """The float64 reference: the summaries of the full (samples, rows, N) float64 blob array."""
     blobs = np.asarray([toy_loglike(t, n_obj=N_OBJ)[1] for t in samples])
     flat_blobs = blobs[flat_idx]
     idx_max_weight = np.argmax(weights)
@@ -150,17 +151,33 @@ def test_non_finite_likelihood_refused():
         )
 
 
-def test_verify_report(tmp_path):
+@pytest.mark.parametrize("integrals_constant", [True, False])
+def test_verify_report(tmp_path, integrals_constant):
+    """verify: summaries from the stored compact float32 blobs agree with the recomputed float64 ones."""
     samples, logl, weights, flat_idx = _posterior()
-    idx_max_weight, stored = _stored_path(samples, weights, flat_idx, completeness=True)
+    idx_max_weight = int(np.argmax(weights))
+
+    def loglike(theta, *, n_obj):
+        value, blob = toy_loglike(theta, n_obj=n_obj)
+        if integrals_constant:
+            blob = blob.copy()
+            blob[0] = 1.0
+        return value, blob
+
+    compact = np.asarray(
+        [hf.compact_blob(loglike(t, n_obj=N_OBJ)[1], integrals_constant=integrals_constant) for t in samples]
+    )
+    stored = hf.compact_blob_summaries(
+        compact, flat_idx, idx_max_weight, integrals_constant=integrals_constant, completeness=True
+    )
     rec = hf.recompute_blob_summaries(
         samples, logl, flat_idx, idx_max_weight,
-        loglike_func=toy_loglike, logl_kwargs=dict(n_obj=N_OBJ), completeness=True,
+        loglike_func=loglike, logl_kwargs=dict(n_obj=N_OBJ), completeness=True,
     )
     ckpt = str(tmp_path / "ckpt.h5")
     assert hf._report_blobs_verify(ckpt, stored=stored, recomputed=rec[:5]) is True
     saved = np.load(ckpt + ".blobs_verify.npz")
-    assert bool(saved["all_identical"])
+    assert bool(saved["all_agree"])
     perturbed = list(rec[:5])
-    perturbed[2] = perturbed[2] + 1e-15
+    perturbed[2] = perturbed[2] * (1.0 + 1e-4)
     assert hf._report_blobs_verify(ckpt, stored=stored, recomputed=perturbed) is False

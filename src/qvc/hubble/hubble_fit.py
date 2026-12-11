@@ -736,11 +736,11 @@ def build_warm_start_live_points(
             logl, blob = value, None
         live_logl.append(float(logl))
         if blob is not None:
-            live_blobs.append(np.asarray(blob, dtype=float))
+            live_blobs.append(np.asarray(blob))  # keeps the float32 of the stored compact blob
 
     live_logl = np.asarray(live_logl, dtype=float)
     if len(live_blobs) == len(live_logl):
-        return [live_u, live_v, live_logl, np.asarray(live_blobs, dtype=float)]
+        return [live_u, live_v, live_logl, np.asarray(live_blobs)]
     return [live_u, live_v, live_logl]
 
 
@@ -3493,40 +3493,86 @@ def generate_fresh_completeness_sim_file(
     )
     return str(output_path)
 
-# Compact dynesty blobs (off by default): with QVC_HUBBLE_COMPACT_BLOBS=1 the sampler stores, per saved point, only the
-# rows (dmi, sd(L | m)) of the latent-lf blob as float32, instead of (ones, dmi, sd(L | m)) as float64 (a third of the
-# memory). Only for --eiv-mode latent-lf, where row 0 is identically 1. Unset, empty or 0 keeps the default behavior.
-def _compact_blobs_from_env():
-    raw = os.environ.get("QVC_HUBBLE_COMPACT_BLOBS", "").strip()
-    if raw in ("", "0"):
-        return False
-    if raw == "1":
-        return True
-    raise ValueError(f"QVC_HUBBLE_COMPACT_BLOBS must be unset, 0 or 1, got {raw!r}.")
+# Stored dynesty blobs. The likelihood returns, per object, the rows (integrals, dmi, sd(L | m)) in float64; dynesty
+# stores one blob with every saved point, which dominates the memory of large runs. The sampler therefore receives the
+# compact form of the blob, in float32:
+#   --eiv-mode latent-lf: rows (dmi, sd(L | m)). The integrals row is identically 1 there; it is not stored and is
+#                         reconstructed as ones;
+#   other modes:          rows (ln integrals, dmi, sd(L | m)). The integrals are stored as their logarithm, because a
+#                         selection integral below about 1e-38 would underflow to 0 in float32; ln 0 = -inf (the
+#                         placeholder blob of points outside the prior) round-trips to 0.
+# dmi and sd(L | m) are magnitudes of order 1, far inside the float32 range; float32 keeps them to a relative 6e-8.
+def compact_blob(blob, *, integrals_constant):
+    """(3, N) float64 likelihood blob -> compact float32 blob (see above)."""
+    blob = np.asarray(blob, dtype=float)
+    if integrals_constant:
+        return blob[1:].astype(np.float32)
+    with np.errstate(divide="ignore"):
+        log_integrals = np.log(blob[0])
+    return np.vstack([log_integrals, blob[1:]]).astype(np.float32)
 
 
 class _CompactBlobLoglike:
-    """Picklable dynesty log-likelihood wrapper: (logl, blob) -> (logl, blob[1:] as float32)."""
+    """Picklable dynesty log-likelihood wrapper: (logl, blob) -> (logl, compact_blob(blob))."""
 
-    def __init__(self, func):
+    def __init__(self, func, *, integrals_constant):
         self.func = func
+        self.integrals_constant = bool(integrals_constant)
 
     def __call__(self, theta, **kwargs):
         logl, blob = self.func(theta, **kwargs)
-        return logl, np.asarray(blob)[1:].astype(np.float32)
+        return logl, compact_blob(blob, integrals_constant=self.integrals_constant)
+
+
+def compact_blob_summaries(blobs, flat_idx, idx_max_weight, *, integrals_constant, completeness):
+    """Per-object summaries from the stored compact blobs (n_saved, n_rows, N).
+
+    Returns (integrals_max_w, dmi_max_w, dmi_posterior_median, dmi_posterior_sigma,
+    dmi_selection_sigma_posterior_median) in float64: integrals and dmi of the highest-weight row idx_max_weight, and the
+    median and half 16-84 width of dmi and the median of sd(L | m) (only with completeness) over the equal-weight rows
+    flat_idx. One row of the equal-weight rows is expanded to float64 at a time.
+    """
+    blobs = np.asarray(blobs)
+    flat_idx = np.asarray(flat_idx)
+    idx_max_weight = int(idx_max_weight)
+    dmi_row = 0 if integrals_constant else 1
+    if integrals_constant:
+        integrals_max_w = np.ones(blobs.shape[-1], dtype=float)
+    else:
+        integrals_max_w = np.exp(np.asarray(blobs[idx_max_weight, 0, :], dtype=float))
+    dmi_max_w = np.asarray(blobs[idx_max_weight, dmi_row, :], dtype=float)
+    dmi_flat = np.asarray(blobs[flat_idx, dmi_row, :], dtype=float)
+    dmi_posterior_median = np.median(dmi_flat, axis=0)
+    dmi_posterior_sigma = 0.5 * (
+        np.percentile(dmi_flat, 84, axis=0)
+        - np.percentile(dmi_flat, 16, axis=0)
+    )
+    del dmi_flat
+    if completeness and blobs.ndim == 3 and blobs.shape[1] > dmi_row + 1:
+        dmi_selection_sigma_posterior_median = np.median(
+            np.asarray(blobs[flat_idx, dmi_row + 1, :], dtype=float), axis=0
+        )
+    else:
+        dmi_selection_sigma_posterior_median = None
+    return (
+        integrals_max_w,
+        dmi_max_w,
+        dmi_posterior_median,
+        dmi_posterior_sigma,
+        dmi_selection_sigma_posterior_median,
+    )
 
 
 # Per-quasar blobs recomputed after sampling (off by default). QVC_HUBBLE_BLOBS selects how the per-object values of the
 # likelihood blob (integrals, dmi, sd(L | m)) reach the post-sampling summaries:
-#   unset, empty or "stored": default, dynesty stores the full blob with every saved point (unchanged behavior);
-#   "recompute": dynesty stores NO blob (log-likelihood only, the same values); after sampling the blob function is
-#                re-evaluated, through a worker pool, once at each distinct posterior point that the summaries use (the
-#                equal-weight resampled rows and the highest-weight row), and the summaries (median, 16/84 percentiles,
-#                highest-weight row) are reduced from those values by column chunks, with the same numpy calls on the
-#                same values as the stored path;
-#   "verify":    stores the blobs as by default AND recomputes them, reports whether the two sets of summaries are
-#                bitwise identical, writes both next to the checkpoint (<checkpoint>.blobs_verify.npz) and continues with
-#                the stored values (for checking the recompute path on a real run).
+#   unset, empty or "stored": default, dynesty stores the compact float32 blob with every saved point (see above);
+#   "recompute": dynesty stores NO blob (log-likelihood only, the same values); after sampling the float64 blob
+#                function is re-evaluated, through a worker pool, once at each distinct posterior point that the
+#                summaries use (the equal-weight resampled rows and the highest-weight row), and the summaries (median,
+#                16/84 percentiles, highest-weight row) are reduced from those values by column chunks;
+#   "verify":    stores the compact blobs as by default AND recomputes the summaries in float64, reports whether the two
+#                sets agree to float32 tolerance, writes both next to the checkpoint (<checkpoint>.blobs_verify.npz) and
+#                continues with the stored values (for checking the stored path on a real run).
 BLOBS_MODE_STORED = "stored"
 BLOBS_MODE_RECOMPUTE = "recompute"
 BLOBS_MODE_VERIFY = "verify"
@@ -3738,10 +3784,39 @@ _BLOB_SUMMARY_NAMES = (
 )
 
 
+# QVC_HUBBLE_BLOBS=verify: stored (float32) and recomputed (float64) summaries agree when
+#   integrals_max_w:   |ln a - ln b| <= rtol * max(1, |ln b|) (the integrals are stored as float32 logarithms);
+#   other summaries:   |a - b| <= rtol * (|b| + scale), scale = the largest |value| of that summary and of the dmi
+#                      median (the 16-84 half width is a difference of two dmi values, so its rounding scales with dmi).
+_BLOBS_VERIFY_RTOL = 1e-6
+
+
+def blob_summaries_agree(name, a, b, *, dmi_scale=0.0, rtol=_BLOBS_VERIFY_RTOL):
+    """Elementwise float32-tolerance agreement of one stored and one recomputed summary (see above)."""
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    if a.shape != b.shape:
+        return np.zeros(b.shape, dtype=bool)
+    if name == "integrals_max_w":
+        with np.errstate(divide="ignore"):
+            la, lb = np.log(a), np.log(b)
+        same_inf = np.isneginf(la) & np.isneginf(lb)
+        with np.errstate(invalid="ignore"):
+            close = np.abs(la - lb) <= rtol * np.maximum(1.0, np.abs(lb))
+        return same_inf | close
+    finite_b = np.abs(b[np.isfinite(b)])
+    scale = max(float(finite_b.max(initial=0.0)), float(dmi_scale))
+    return np.abs(a - b) <= rtol * (np.abs(b) + scale)
+
+
 def _report_blobs_verify(checkpoint_file, *, stored, recomputed):
     """QVC_HUBBLE_BLOBS=verify: compare stored-blob and recomputed summaries, save both next to the checkpoint."""
     payload = {}
-    all_identical = True
+    all_agree = True
+    dmi_scale = 0.0
+    if recomputed[2] is not None:
+        finite = np.abs(np.asarray(recomputed[2], dtype=float))
+        dmi_scale = float(finite[np.isfinite(finite)].max(initial=0.0))
     for name, a, b in zip(_BLOB_SUMMARY_NAMES, stored, recomputed):
         if a is None or b is None:
             same = a is None and b is None
@@ -3750,29 +3825,32 @@ def _report_blobs_verify(checkpoint_file, *, stored, recomputed):
                 f"recomputed {'None' if b is None else 'array'} -> {'same' if same else 'DIFFERENT'}",
                 flush=True,
             )
-            all_identical &= same
+            all_agree &= same
             continue
         a = np.asarray(a, dtype=float)
         b = np.asarray(b, dtype=float)
-        identical = a.shape == b.shape and a.tobytes() == b.tobytes()
+        agree = bool(np.all(blob_summaries_agree(name, a, b, dmi_scale=dmi_scale)))
         if a.shape == b.shape:
             diff = np.abs(a - b)
-            rel = diff / np.maximum(np.abs(a), np.finfo(float).tiny)
+            rel = diff / np.maximum(np.abs(b), np.finfo(float).tiny)
             max_diff, max_rel = float(np.nanmax(diff, initial=0.0)), float(np.nanmax(rel, initial=0.0))
         else:
             max_diff = max_rel = np.inf
         print(
-            f"[blobs verify] {name}: bitwise identical {identical}; max |diff| {max_diff:.3e}; "
+            f"[blobs verify] {name}: within float32 tolerance {agree}; max |diff| {max_diff:.3e}; "
             f"max relative diff {max_rel:.3e}",
             flush=True,
         )
-        all_identical &= identical
+        all_agree &= agree
         payload[f"stored_{name}"] = a
         payload[f"recomputed_{name}"] = b
     out = f"{checkpoint_file}.blobs_verify.npz"
-    np.savez(out, all_identical=bool(all_identical), **payload)
-    print(f"[blobs verify] all summaries bitwise identical: {bool(all_identical)}; both sets saved to {out}", flush=True)
-    return bool(all_identical)
+    np.savez(out, all_agree=bool(all_agree), **payload)
+    print(
+        f"[blobs verify] all summaries within float32 tolerance: {bool(all_agree)}; both sets saved to {out}",
+        flush=True,
+    )
+    return bool(all_agree)
 
 
 def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_LogdetCov,
@@ -3821,15 +3899,10 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
     # eiv_mode None: the default (latent-lf; none for SN-only fits). "none" gives the forward likelihood.
     eiv_mode = resolve_eiv_mode(eiv_mode, only_sna=only_sna)
     eiv_active = eiv_is_active(eiv_mode)
-    compact_blobs = _compact_blobs_from_env()
-    if compact_blobs:
-        if normalize_eiv_mode(eiv_mode) != EIV_MODE_LATENT_LF:
-            raise ValueError("QVC_HUBBLE_COMPACT_BLOBS=1 requires --eiv-mode latent-lf (row 0 of the blob is then identically 1).")
-        print("[compact blobs] on: dynesty stores (dmi, sd(L | m)) per saved point as float32; integrals = 1 (latent-lf).")
+    # Stored blobs: the integrals row is identically 1 in latent-lf and is then not stored (see compact_blob).
+    integrals_constant = normalize_eiv_mode(eiv_mode) == EIV_MODE_LATENT_LF
     blobs_mode = _blobs_mode_from_env()
     if blobs_mode != BLOBS_MODE_STORED:
-        if compact_blobs:
-            raise ValueError("QVC_HUBBLE_BLOBS=recompute or verify cannot be combined with QVC_HUBBLE_COMPACT_BLOBS=1.")
         print(
             f"[blobs] QVC_HUBBLE_BLOBS={blobs_mode}: "
             + (
@@ -4443,10 +4516,12 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                 if agn_calibrators_data is not None and not only_sna
                 else log_likelihood
             )
-            if compact_blobs:
-                loglike_func = _CompactBlobLoglike(loglike_func)
+            # loglike_func returns the float64 blob (used by the recompute path); the sampler stores the compact
+            # float32 blob, or none with QVC_HUBBLE_BLOBS=recompute.
             sampler_loglike_func = (
-                _LoglOnlyLoglike(loglike_func) if blobs_mode == BLOBS_MODE_RECOMPUTE else loglike_func
+                _LoglOnlyLoglike(loglike_func)
+                if blobs_mode == BLOBS_MODE_RECOMPUTE
+                else _CompactBlobLoglike(loglike_func, integrals_constant=integrals_constant)
             )
             sampler = DynamicNestedSampler(
                 sampler_loglike_func,
@@ -4531,7 +4606,6 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                 rstate=np.random.default_rng(int(rng_seed) + 1),
             )
         flat_samples = samples[flat_idx]
-        flat_blobs   = blobs[flat_idx] if blobs is not None else None
         eiv_hyper_labels_run = list(model_labels[n_standard_params:])
         eiv_hyper_samples = flat_samples[:, n_standard_params:]
         if eiv_active:
@@ -4579,33 +4653,20 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                 dmi_selection_sigma_posterior_median,
                 _,
             ) = recomputed_blob_summaries
-        elif not compact_blobs:
-            integrals_max_w = blobs[idx_max_weight,:][0]  # this is integrals for that sample, shape: (nobj,)
-            dmi_max_w = blobs[idx_max_weight,:][1]  # this is dmi for that sample, shape: (nobj,)
-            dmi_posterior_median = np.median(flat_blobs[:, 1, :], axis=0)
-            dmi_posterior_sigma = 0.5 * (
-                np.percentile(flat_blobs[:, 1, :], 84, axis=0)
-                - np.percentile(flat_blobs[:, 1, :], 16, axis=0)
-            )
-            if completeness and flat_blobs.ndim == 3 and flat_blobs.shape[1] >= 3:
-                dmi_selection_sigma_posterior_median = np.median(flat_blobs[:, 2, :], axis=0)
-            else:
-                dmi_selection_sigma_posterior_median = None
         else:
-            # compact layout: rows (dmi, sd(L | m)) in float32; the latent-lf integrals row is identically 1
-            dmi_flat = np.asarray(flat_blobs[:, 0, :], dtype=float)
-            integrals_max_w = np.ones(blobs.shape[-1], dtype=float)
-            dmi_max_w = np.asarray(blobs[idx_max_weight, 0, :], dtype=float)
-            dmi_posterior_median = np.median(dmi_flat, axis=0)
-            dmi_posterior_sigma = 0.5 * (
-                np.percentile(dmi_flat, 84, axis=0)
-                - np.percentile(dmi_flat, 16, axis=0)
+            (
+                integrals_max_w,
+                dmi_max_w,
+                dmi_posterior_median,
+                dmi_posterior_sigma,
+                dmi_selection_sigma_posterior_median,
+            ) = compact_blob_summaries(
+                blobs,
+                flat_idx,
+                idx_max_weight,
+                integrals_constant=integrals_constant,
+                completeness=completeness,
             )
-            del dmi_flat
-            if completeness and flat_blobs.ndim == 3 and flat_blobs.shape[1] >= 2:
-                dmi_selection_sigma_posterior_median = np.median(np.asarray(flat_blobs[:, 1, :], dtype=float), axis=0)
-            else:
-                dmi_selection_sigma_posterior_median = None
         
         print("\nHighest-weight (posterior) sample:")
         print("  idx:", idx_max_weight)
@@ -4625,7 +4686,6 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
         print("  weights max:", float(weights.max()))
         print("  effective samples (ESS):", float(neff))
         print("  resampled samples shape:", flat_samples.shape)
-        print("  resampled blobs shape:", None if flat_blobs is None else flat_blobs.shape)
         if blobs_mode == BLOBS_MODE_VERIFY:
             _report_blobs_verify(
                 checkpoint_file,
