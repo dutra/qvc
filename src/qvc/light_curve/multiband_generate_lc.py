@@ -699,10 +699,15 @@ def concat_light_curves(
         }
     )
 
+    # Survey files may carry extra columns (calibrated releases add their own
+    # ``object_id``, for example). Columns that also come from the catalog are
+    # taken from the catalog only, so the merge below cannot produce suffixed names.
+    catalog_columns = [name for name in cat_ps1.columns if name != "ps1objID"]
+
     if len(ps1_ids) > 0:
         ps1_subset = ps1[
             ps1["ps1objID"].isin(ps1_ids) & ps1["filterID"].isin(valid_filter_ids)
-        ].copy()
+        ].drop(columns=catalog_columns, errors="ignore")
         ps1_merge = ps1_subset.merge(cat_ps1, on="ps1objID", how="inner")
         ps1_merge["band"] = ps1_merge["filterID"].map(filter_to_band)
         ps1_offset = _offset_from_band(ps1_merge)
@@ -724,7 +729,7 @@ def concat_light_curves(
 
         ztf_subset = ztf[
             ztf["ps1objID"].isin(ps1_ids) & ztf["filterID"].isin(valid_filter_ids)
-        ].copy()
+        ].drop(columns=catalog_columns, errors="ignore")
         ztf_merge = ztf_subset.merge(cat_ps1, on="ps1objID", how="inner")
         ztf_merge["band"] = ztf_merge["filterID"].map(filter_to_band)
         ztf_offset = _offset_from_band(ztf_merge)
