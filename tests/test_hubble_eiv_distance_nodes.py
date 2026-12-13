@@ -1,0 +1,135 @@
+"""Free distance nodes in the batched latent-lf likelihood (hubble_eiv_jax_gpu, QVC_EIV_DISTANCE_NODES; off by default)."""
+
+import os
+import sys
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+
+sys.path.insert(0, os.path.dirname(__file__))
+from test_hubble_eiv_lf import TRUTH, _mock, _pivot_context, _theta  # noqa: E402
+
+from qvc.hubble import hubble_eiv_jax as J  # noqa: E402
+from qvc.hubble import hubble_eiv_jax_gpu as G  # noqa: E402
+from qvc.hubble import hubble_eiv_lf as E  # noqa: E402
+from qvc.hubble.hubble_model import get_model_params  # noqa: E402
+
+PROFILE = "centered_lcdm_om01"
+CFG = G.distance_nodes_config(z_nodes=(0.44, 0.70, 1.00, 1.50, 2.00, 2.50, 3.16))
+
+
+@pytest.fixture(scope="module")
+def data():
+    d = _mock(n=800)
+    d["z_err"] = np.where(np.random.default_rng(1).random(800) < 0.7, 1e-3, 0.0)
+    return d
+
+
+def _labels():
+    _, labels, _ = get_model_params("FlatLambdaCDM", only_agn=True, eiv_mode="latent-lf", prior_profile=PROFILE)
+    return labels
+
+
+def _node_setup(labels, nodes=None):
+    nl = [l for l in labels if l not in ("Om0", "H0")] + CFG["labels"]
+    base = {k: TRUTH[k] for k in TRUTH}
+    vals = dict(zip(CFG["labels"], np.zeros(len(CFG["labels"])) if nodes is None else nodes))
+    theta = np.array([vals[l] if l in vals else base[l] for l in nl], dtype=float)
+    return nl, theta
+
+
+def test_config_and_labels():
+    assert CFG["labels"] == ["dmu_z0p44", "dmu_z0p70", "dmu_z1p00", "dmu_z2p00", "dmu_z2p50", "dmu_z3p16"]
+    assert CFG["fixed_index"] == 3 and CFG["z_fixed"] == 1.5
+    assert all(b == (-1.5, 1.5) for b in CFG["bounds"].values())
+    with pytest.raises(ValueError):
+        G.distance_nodes_config(z_fixed=1.2)
+
+
+def test_env_switch(monkeypatch):
+    monkeypatch.delenv(G.DISTANCE_NODES_ENV, raising=False)
+    assert G.distance_nodes_from_env() is None
+    monkeypatch.setenv(G.DISTANCE_NODES_ENV, "1")
+    assert G.distance_nodes_from_env()["labels"] == CFG["labels"]
+    monkeypatch.setenv(G.DISTANCE_NODES_ENV, "0.5,1.5,3.0")
+    monkeypatch.setenv("QVC_EIV_DISTANCE_NODES_PRIOR", "0.8")
+    c = G.distance_nodes_from_env()
+    assert c["labels"] == ["dmu_z0p50", "dmu_z3p00"] and c["bounds"]["dmu_z0p50"] == (-0.8, 0.8)
+
+
+def test_interpolation_linear_in_ln1pz():
+    z = np.array([0.44, 0.7, 1.0, 1.5, 2.0, 2.5, 3.16, 0.85, 2.2])
+    k, f = G.distance_nodes_interp(z, CFG)
+    d = np.array([0.3, -0.2, 0.1, 0.0, 0.4, -0.5, 0.25])
+    D = (1 - f) * d[k] + f * d[k + 1]
+    np.testing.assert_allclose(D[:7], d, atol=1e-12)
+    x0, x1 = np.log(1.7), np.log(2.0)
+    np.testing.assert_allclose(D[7], d[1] + (np.log(1.85) - x0) / (x1 - x0) * (d[2] - d[1]), atol=1e-12)
+    with pytest.raises(ValueError):
+        G.distance_nodes_interp(np.array([0.3]), CFG)
+
+
+def test_zero_nodes_equal_production_at_reference(data):
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    theta_p = np.asarray(_theta(TRUTH, {"H0": 73.6, "Om0": 0.3}, labels), dtype=float)
+    nl, theta_n = _node_setup(labels)
+    for prec, tol in (("f64", 1e-10), ("mixed", 2e-5)):
+        P = G.BatchedLogL(static, "FlatLambdaCDM", labels, precision=prec)
+        N = G.BatchedLogL(static, "FlatLambdaCDM", nl, {"H0": 73.6}, precision=prec, distance_nodes=CFG)
+        a = np.asarray(jax.jit(P.per_object)(jax.numpy.asarray(theta_p))[0])
+        b = np.asarray(jax.jit(N.per_object)(jax.numpy.asarray(theta_n))[0])
+        assert np.max(np.abs(a - b)) < tol, (prec, np.max(np.abs(a - b)))
+
+
+def test_nodes_shift_mu_exactly(data):
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    nodes = np.array([0.2, 0.1, 0.05, -0.05, -0.1, -0.2])
+    nl, theta = _node_setup(labels, nodes)
+    N = G.BatchedLogL(static, "FlatLambdaCDM", nl, {"H0": 73.6}, distance_nodes=CFG)
+    mu, sl, smz = N._distance_terms(N._params(jax.numpy.asarray(theta)))
+    ref_mu, ref_sl, ref_smz = N.ref.distance_terms({"Om0": 0.3, "H0": 73.6})
+    k, f = G.distance_nodes_interp(static["z"], CFG)
+    d = np.insert(nodes, 3, 0.0)
+    np.testing.assert_allclose(np.asarray(mu), np.asarray(ref_mu) + (1 - f) * d[k] + f * d[k + 1], atol=1e-10)
+    np.testing.assert_allclose(np.asarray(sl), np.asarray(ref_sl), atol=1e-14)
+    np.testing.assert_allclose(np.asarray(smz), np.asarray(ref_smz), atol=1e-14)
+
+
+def test_constant_magnitude_shift_absorbed_by_intercept_and_pivot(data):
+    """m -> m + delta with m_att fixed (a shift through A): M0 -> M0 + delta, tau0 -> tau0 - tau_lum delta leaves
+    every per-object ln p unchanged (psi is evaluated at m_att and does not move)."""
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    nl, theta = _node_setup(labels, np.array([0.2, 0.1, 0.05, -0.05, -0.1, -0.2]))
+    delta = 0.137
+    sh = dict(static)
+    sh["m"] = static["m"] + delta
+    th2 = theta.copy()
+    th2[nl.index("M0_agn")] += delta
+    th2[nl.index(E.EIV_TAU0_PARAM)] -= theta[nl.index(E.EIV_TAU_LUM_PARAM)] * delta
+    a = np.asarray(G.BatchedLogL(static, "FlatLambdaCDM", nl, {"H0": 73.6}, distance_nodes=CFG).per_object(jax.numpy.asarray(theta))[0])
+    b = np.asarray(G.BatchedLogL(sh, "FlatLambdaCDM", nl, {"H0": 73.6}, distance_nodes=CFG).per_object(jax.numpy.asarray(th2))[0])
+    assert np.max(np.abs(a - b)) < 1e-9
+
+
+def test_refuses_om0_and_other_models(data):
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    with pytest.raises(ValueError):
+        G.BatchedLogL(static, "FlatLambdaCDM", labels + CFG["labels"], {"H0": 73.6}, distance_nodes=CFG)
+    nl, _ = _node_setup(labels)
+    with pytest.raises(ValueError):
+        G.BatchedLogL(static, "FlatwCDM", nl, {"H0": 73.6}, distance_nodes=CFG)
+
+
+def test_off_path_unchanged(data):
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    theta = np.asarray(_theta(TRUTH, {"H0": 72.0, "Om0": 0.31}, labels), dtype=float)
+    ref = float(J.EivJaxLikelihood(static, "FlatLambdaCDM").loglike_vector(labels)(theta))
+    out = float(G.BatchedLogL(static, "FlatLambdaCDM", labels, distance_nodes=None).single(jax.numpy.asarray(theta)))
+    assert abs(out - ref) < 1e-8

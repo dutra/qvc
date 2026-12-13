@@ -18,6 +18,15 @@ by default, ``"nodes"`` for the exact K-node recipe; ``sel_gh`` Gauss-Hermite no
 the run scripts is the environment variable ``QVC_EIV_SELECTION_TABLE``; without a table the code path and
 the result are unchanged.
 
+Free distance nodes (off by default, diagnostic): ``distance_nodes=`` (a config from :func:`distance_nodes_config` /
+:func:`distance_nodes_from_env`, switch ``QVC_EIV_DISTANCE_NODES``) replaces the fitted distance modulus by
+mu_ref(z) + D(z): mu_ref is flat LambdaCDM at a fixed reference (Om0 0.3, H0 73.6 by default) used only as an
+interpolation coordinate, D is linear in ln(1 + z) between the node redshifts, one node fixed at 0 (z = 1.50 by
+default) and the others sampled (labels ``dmu_z0p44`` ...; no Om0 parameter). mu_ref + D enters everywhere mu enters
+(the latent luminosity, the timescale-population pivot, the selection term); the lensing and redshift-error scatter
+terms are frozen at the reference; the ln psi table stays in observed attenuated magnitude. With D = 0 the
+likelihood equals the production one at the reference cosmology.
+
 ``BatchedLogL.batch(thetas)`` evaluates a (B, ndim) array of parameter points (vmap, optionally in chunks with
 ``jax.lax.map(batch_size=...)``). Parameters not sampled (H0, and eiv_tau_z when QVC_EIV_TAU_Z_FIXED is set) are
 passed in ``fixed``. Prior bounds are not checked here; see ``unit_cube_loglike``.
@@ -38,6 +47,67 @@ from qvc.hubble import hubble_eiv_lf as E  # noqa: E402
 
 PRECISIONS = ("f64", "f32", "mixed")
 
+DISTANCE_NODES_ENV = "QVC_EIV_DISTANCE_NODES"
+DISTANCE_NODES_DEFAULT_Z = (0.44, 0.70, 1.00, 1.50, 2.00, 2.50, 3.16)
+DISTANCE_NODES_DEFAULT_FIXED_Z = 1.50
+DISTANCE_NODES_REF = dict(Om0=0.3, H0=73.6)
+DISTANCE_NODES_PRIOR_HALFWIDTH = 1.5  # mag; U(-1.5, 1.5) on every free node
+
+
+def distance_node_label(z):
+    """Parameter label of the distance node at redshift z (e.g. 0.44 -> 'dmu_z0p44')."""
+    return "dmu_z" + f"{float(z):.2f}".replace(".", "p")
+
+
+def distance_nodes_config(z_nodes=DISTANCE_NODES_DEFAULT_Z, z_fixed=DISTANCE_NODES_DEFAULT_FIXED_Z, om0_ref=None, h0_ref=None,
+                          prior_halfwidth=DISTANCE_NODES_PRIOR_HALFWIDTH):
+    """Settings of the free-distance-node likelihood: node redshifts (increasing), the node fixed at D = 0, the
+    reference flat LambdaCDM (interpolation coordinate only), the free labels and their uniform prior bounds."""
+    zn = np.asarray(z_nodes, dtype=float)
+    if zn.ndim != 1 or zn.size < 2 or np.any(np.diff(zn) <= 0.0) or zn[0] < 0.0:
+        raise ValueError(f"distance nodes must be increasing and non-negative, got {z_nodes!r}")
+    kfix = int(np.argmin(np.abs(zn - float(z_fixed))))
+    if abs(zn[kfix] - float(z_fixed)) > 1e-9:
+        raise ValueError(f"the fixed node z = {z_fixed} is not one of the nodes {zn.tolist()}")
+    labels_all = [distance_node_label(v) for v in zn]
+    if len(set(labels_all)) != len(labels_all):
+        raise ValueError("node labels collide (nodes closer than 0.01)")
+    free = [l for i, l in enumerate(labels_all) if i != kfix]
+    hw = float(prior_halfwidth)
+    return dict(z_nodes=zn.tolist(), fixed_index=kfix, z_fixed=float(zn[kfix]), labels_all=labels_all, labels=free,
+                bounds={l: (-hw, hw) for l in free},
+                om0_ref=float(DISTANCE_NODES_REF["Om0"] if om0_ref is None else om0_ref),
+                h0_ref=float(DISTANCE_NODES_REF["H0"] if h0_ref is None else h0_ref), prior_halfwidth=hw)
+
+
+def distance_nodes_from_env():
+    """Config of QVC_EIV_DISTANCE_NODES (None when unset or empty). Value "1" = the default node grid, otherwise a
+    comma-separated list of node redshifts. QVC_EIV_DISTANCE_NODES_FIXED (default 1.50), QVC_EIV_DISTANCE_NODES_REF_OM0
+    (0.3), QVC_EIV_DISTANCE_NODES_REF_H0 (73.6) and QVC_EIV_DISTANCE_NODES_PRIOR (1.5 mag) change the other settings."""
+    import os as _os
+    raw = _os.environ.get(DISTANCE_NODES_ENV, "").strip()
+    if not raw or raw == "0":
+        return None
+    zn = DISTANCE_NODES_DEFAULT_Z if raw == "1" else tuple(float(v) for v in raw.split(","))
+    env = lambda k, d: float(_os.environ.get(k, "").strip() or d)  # noqa: E731
+    return distance_nodes_config(zn, env("QVC_EIV_DISTANCE_NODES_FIXED", DISTANCE_NODES_DEFAULT_FIXED_Z),
+                                 env("QVC_EIV_DISTANCE_NODES_REF_OM0", DISTANCE_NODES_REF["Om0"]),
+                                 env("QVC_EIV_DISTANCE_NODES_REF_H0", DISTANCE_NODES_REF["H0"]),
+                                 env("QVC_EIV_DISTANCE_NODES_PRIOR", DISTANCE_NODES_PRIOR_HALFWIDTH))
+
+
+def distance_nodes_interp(z, cfg):
+    """(interval index k, fraction f) of each redshift for D(z) = (1 - f) D[k] + f D[k + 1], linear in ln(1 + z).
+    Redshifts outside the node range are refused (no extrapolation)."""
+    z = np.asarray(z, dtype=float)
+    zn = np.asarray(cfg["z_nodes"], dtype=float)
+    if np.any(z < zn[0] - 1e-9) or np.any(z > zn[-1] + 1e-9):
+        raise ValueError(f"redshifts outside the node range [{zn[0]}, {zn[-1]}]: min {z.min()}, max {z.max()}")
+    x, xn = np.log1p(np.clip(z, zn[0], zn[-1])), np.log1p(zn)
+    k = np.clip(np.searchsorted(xn, x, side="right") - 1, 0, zn.size - 2)
+    f = (x - xn[k]) / (xn[k + 1] - xn[k])
+    return k.astype(np.int64), np.clip(f, 0.0, 1.0)
+
 
 def _grid_cast(grid, dtype):
     g = J.DistanceGrid.__new__(J.DistanceGrid)
@@ -53,7 +123,7 @@ def _grid_cast(grid, dtype):
 class BatchedLogL:
     def __init__(self, static, cosmo_model, labels, fixed=None, *, early_de_guard=False, precision="f64",
                  chunk=None, selection=None, sel_gh=None, sel_lmode="moment", sel_quad=None, sel_numerator=None,
-                 sel_block=None):
+                 sel_block=None, distance_nodes=None):
         if precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}")
         self.ref = J.EivJaxLikelihood(static, cosmo_model, early_de_guard=early_de_guard)
@@ -81,6 +151,23 @@ class BatchedLogL:
         self.inv_du = 1.0 / ref.du
         if ref.interp_grid is not None:
             raise ValueError("only distance_mode='exact' is supported")
+        self.dnodes = None
+        if distance_nodes is not None:
+            cfg = dict(distance_nodes)
+            if cosmo_model != "FlatLambdaCDM":
+                raise ValueError("distance nodes use a flat LambdaCDM reference; cosmo_model must be FlatLambdaCDM")
+            bad = [l for l in ("Om0", "w0", "wa") if l in self.labels]
+            if bad:
+                raise ValueError(f"distance nodes replace the cosmology: {bad} must not be sampled")
+            missing = [l for l in cfg["labels"] if l not in self.labels and l not in self.fixed]
+            if missing:
+                raise ValueError(f"distance-node labels neither sampled nor fixed: {missing}")
+            rp = {"Om0": jnp.asarray(cfg["om0_ref"]), "H0": jnp.asarray(cfg["h0_ref"])}
+            mu_r, sl_r, smz_r = (np.asarray(v, dtype=np.float64) for v in ref.distance_terms(rp))
+            k, f = distance_nodes_interp(s["z"], cfg)
+            self.dnodes = dict(cfg=cfg, mu_ref=jnp.asarray(mu_r, dtype=vd), sigma_lens=jnp.asarray(sl_r, dtype=vd),
+                               sigma_mu_z=jnp.asarray(smz_r, dtype=vd), k=jnp.asarray(k, dtype=jnp.int32),
+                               f=jnp.asarray(f, dtype=vd))
         self.sel = None
         if selection is not None:
             lp = np.asarray(selection["log_p"])
@@ -116,7 +203,23 @@ class BatchedLogL:
             p[k] = jnp.asarray(v, dtype=theta.dtype)
         return p
 
+    def node_values(self, p):
+        """D at all node redshifts (the fixed node 0), from the parameter dict p."""
+        cfg = self.dnodes["cfg"]
+        z0 = jnp.zeros((), dtype=self.vd)
+        return jnp.stack([z0 if i == cfg["fixed_index"] else jnp.asarray(p[l], dtype=self.vd)
+                          for i, l in enumerate(cfg["labels_all"])])
+
+    def distance_offset(self, p):
+        """D(z_i) per object (distance-node mode only)."""
+        dn = self.dnodes
+        d = self.node_values(p)
+        return (1.0 - dn["f"]) * d[dn["k"]] + dn["f"] * d[dn["k"] + 1]
+
     def _distance_terms(self, p):
+        if self.dnodes is not None:
+            dn = self.dnodes
+            return dn["mu_ref"] + self.distance_offset(p), dn["sigma_lens"], dn["sigma_mu_z"]
         n = self.n_obj
         w0 = p.get("w0", -1.0)
         wa = p.get("wa", 0.0)
@@ -326,7 +429,10 @@ class BatchedLogL:
         p = self.ref
         params = {lab: theta[i] for i, lab in enumerate(self.labels)}
         params.update({k: jnp.asarray(v, dtype=jnp.float64) for k, v in self.fixed.items()})
-        mu, sigma_lens, sigma_mu_z = p.distance_terms(params)
+        if self.dnodes is not None:
+            mu, sigma_lens, sigma_mu_z = (jnp.asarray(v, dtype=jnp.float64) for v in self._distance_terms(params))
+        else:
+            mu, sigma_lens, sigma_mu_z = p.distance_terms(params)
         s = p.s
         v_mag = jnp.exp(2.0 * params["log_f"]) + s["m_err2"] + sigma_lens ** 2 + sigma_mu_z ** 2
         offs = jnp.sqrt(v_mag)[:, None] * p.g[None, :]
