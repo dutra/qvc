@@ -184,3 +184,65 @@ def test_robust_variance(data):
     lam = 0.5 * np.sqrt(2) * erfinv(u)
     sh = dict(static); sh["m_err2"] = static["m_err2"] + lam ** 2 * q
     np.testing.assert_allclose(_po(static, lab, np.append(theta, u), robust=dict(q=q, scale=0.5)), _po(sh, nl, theta), atol=1e-10)
+
+
+def _sel_table(n):
+    s = np.linspace(-1.5, 1.0, 26)
+    t = np.linspace(-2.0, 2.0, 21)
+    lp = np.log(0.5 * (1 + np.tanh(3.0 * (s[:, None] + 0.4) + 0.3 * t[None, :])))
+    lp = np.broadcast_to(np.clip(lp, -30, 0), (n,) + lp.shape).copy()
+    return dict(log_p=lp, s0=s[0], ds=s[1] - s[0], ns=s.size, t0=t[0], dt=t[1] - t[0], nt=t.size, extrapolate=True)
+
+
+def test_zero_nodes_equal_production_with_selection_term(data):
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    sel = _sel_table(static["z"].size)
+    theta_p = np.asarray(_theta(TRUTH, {"H0": 73.6, "Om0": 0.3}, labels), dtype=float)
+    nl, theta_n = _node_setup(labels)
+    P = G.BatchedLogL(static, "FlatLambdaCDM", labels, selection=sel, sel_gh=7)
+    N = G.BatchedLogL(static, "FlatLambdaCDM", nl, {"H0": 73.6}, selection=sel, sel_gh=7, distance_nodes=CFG)
+    a = np.asarray(P.per_object(jax.numpy.asarray(theta_p))[0])
+    b = np.asarray(N.per_object(jax.numpy.asarray(theta_n))[0])
+    assert np.all(np.isfinite(a)) and np.max(np.abs(a - b)) < 1e-9
+    # and the term matters (differs from the run without the table)
+    c = np.asarray(G.BatchedLogL(static, "FlatLambdaCDM", nl, {"H0": 73.6}, distance_nodes=CFG).per_object(jax.numpy.asarray(theta_n))[0])
+    assert np.max(np.abs(b - c)) > 1e-3
+
+
+def test_latent_summary_uses_nodes(data):
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    nodes = np.array([0.2, 0.1, 0.05, -0.05, -0.1, -0.2])
+    nl, theta = _node_setup(labels, nodes)
+    N = G.BatchedLogL(static, "FlatLambdaCDM", nl, {"H0": 73.6}, distance_nodes=CFG)
+    lhat, sd, mu = N.latent_summary(jax.numpy.asarray(theta))
+    nl0, theta0 = _node_setup(labels)
+    lhat0, sd0, mu0 = N.latent_summary(jax.numpy.asarray(theta0))
+    P = G.BatchedLogL(static, "FlatLambdaCDM", labels)
+    lp, sp, mp = P.latent_summary(jax.numpy.asarray(_theta(TRUTH, {"H0": 73.6, "Om0": 0.3}, labels), dtype=float))
+    np.testing.assert_allclose(np.asarray(lhat0), np.asarray(lp), atol=1e-10)
+    np.testing.assert_allclose(np.asarray(mu0), np.asarray(mp), atol=1e-10)
+    k, f = G.distance_nodes_interp(static["z"], CFG)
+    d = np.insert(nodes, 3, 0.0)
+    np.testing.assert_allclose(np.asarray(mu) - np.asarray(mu0), (1 - f) * d[k] + f * d[k + 1], atol=1e-10)
+    np.testing.assert_allclose(np.asarray(lhat0) - np.asarray(lhat), (1 - f) * d[k] + f * d[k + 1], atol=1e-10)
+
+
+def test_shift_of_m_and_psi_coordinate_absorbed(data):
+    """m and m_att both + delta with the psi table moved with them (u0 + delta): exact absorption by M0 + delta,
+    tau0 - tau_lum delta, also with the selection term on."""
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    sel = _sel_table(static["z"].size)
+    nl, theta = _node_setup(labels, np.array([0.2, 0.1, 0.05, -0.05, -0.1, -0.2]))
+    delta = 0.23
+    sh = dict(static)
+    sh["m"], sh["m_att"], sh["u0"] = static["m"] + delta, static["m_att"] + delta, static["u0"] + delta
+    t2 = theta.copy()
+    t2[nl.index("M0_agn")] += delta
+    t2[nl.index(E.EIV_TAU0_PARAM)] -= theta[nl.index(E.EIV_TAU_LUM_PARAM)] * delta
+    for kw in ({}, dict(selection=sel, sel_gh=7)):
+        a = _po(static, nl, theta, **kw)
+        b = _po(sh, nl, t2, **kw)
+        assert np.max(np.abs(a - b)) < 1e-8, kw
