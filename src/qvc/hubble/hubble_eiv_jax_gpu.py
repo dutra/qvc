@@ -27,6 +27,17 @@ default) and the others sampled (labels ``dmu_z0p44`` ...; no Om0 parameter). mu
 terms are frozen at the reference; the ln psi table stays in observed attenuated magnitude. With D = 0 the
 likelihood equals the production one at the reference cosmology.
 
+Further diagnostic switches (all off by default; off = unchanged code path):
+
+* ``dust_coef=`` (:func:`dust_coef_config`): coefficient on the dust correction, m_eff = m + (1 - c_g) (A - A_center(z)),
+  i.e. m_att - A_center - c (A - A_center) up to the catalog gap m - (m_att - A), which is kept; c = 1 is the plain fit,
+  global version A_center = 0; one c per group (labels ``eiv_dust_c`` or ``eiv_dust_c_g<k>``). m_att stays the psi
+  coordinate; the magnitude error is not changed.
+* ``tau_matt=`` (dict with ``m_p``): timescale-population mean tau0 + tau_lum (m_att - m_p) + tau_z zeta (the observed
+  attenuated magnitude instead of the latent luminosity); the s | L, t relation is unchanged. Not with the selection term.
+* ``robust=`` (dict with ``q`` per object and ``scale``): magnitude variance v_i + lambda^2 q_i with lambda ~ HalfNormal(scale),
+  sampled through the label ``eiv_rob_u`` uniform on [0, 1] (lambda = scale sqrt(2) erfinv(u): exact prior, ln Z unchanged).
+
 ``BatchedLogL.batch(thetas)`` evaluates a (B, ndim) array of parameter points (vmap, optionally in chunks with
 ``jax.lax.map(batch_size=...)``). Parameters not sampled (H0, and eiv_tau_z when QVC_EIV_TAU_Z_FIXED is set) are
 passed in ``fixed``. Prior bounds are not checked here; see ``unit_cube_loglike``.
@@ -96,6 +107,19 @@ def distance_nodes_from_env():
                                  env("QVC_EIV_DISTANCE_NODES_PRIOR", DISTANCE_NODES_PRIOR_HALFWIDTH))
 
 
+def dust_coef_config(A, A_center=None, group=None):
+    """Dust-coefficient switch: per-object A (catalog dust correction), A_center (None = 0, the global version) and an
+    optional integer group per object (one free c per group)."""
+    A = np.asarray(A, dtype=float)
+    Ac = np.zeros_like(A) if A_center is None else np.asarray(A_center, dtype=float)
+    g = np.zeros(A.size, dtype=np.int64) if group is None else np.asarray(group, dtype=np.int64)
+    ng = int(g.max()) + 1
+    if g.min() < 0 or np.any(np.bincount(g, minlength=ng) == 0):
+        raise ValueError("groups must be 0..n-1 and all non-empty")
+    labels = ["eiv_dust_c"] if ng == 1 else [f"eiv_dust_c_g{k}" for k in range(ng)]
+    return dict(A=A, A_center=Ac, group=g, labels=labels, bounds={l: (-0.5, 1.5) for l in labels})
+
+
 def distance_nodes_interp(z, cfg):
     """(interval index k, fraction f) of each redshift for D(z) = (1 - f) D[k] + f D[k + 1], linear in ln(1 + z).
     Redshifts outside the node range are refused (no extrapolation)."""
@@ -123,7 +147,7 @@ def _grid_cast(grid, dtype):
 class BatchedLogL:
     def __init__(self, static, cosmo_model, labels, fixed=None, *, early_de_guard=False, precision="f64",
                  chunk=None, selection=None, sel_gh=None, sel_lmode="moment", sel_quad=None, sel_numerator=None,
-                 sel_block=None, distance_nodes=None):
+                 sel_block=None, distance_nodes=None, dust_coef=None, tau_matt=None, robust=None):
         if precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}")
         self.ref = J.EivJaxLikelihood(static, cosmo_model, early_de_guard=early_de_guard)
@@ -151,6 +175,20 @@ class BatchedLogL:
         self.inv_du = 1.0 / ref.du
         if ref.interp_grid is not None:
             raise ValueError("only distance_mode='exact' is supported")
+        self.dust = None
+        if dust_coef is not None:
+            if np.asarray(dust_coef["A"]).size != self.n_obj:
+                raise ValueError("dust_coef arrays must match the sample")
+            self.dust = dict(labels=list(dust_coef["labels"]), dA=jnp.asarray(np.asarray(dust_coef["A"]) - np.asarray(dust_coef["A_center"]), dtype=vd),
+                             group=jnp.asarray(dust_coef["group"], dtype=jnp.int32))
+        self.tau_matt = None
+        if tau_matt is not None:
+            if selection is not None:
+                raise ValueError("tau_matt is not implemented with the selection term")
+            self.tau_matt = jnp.asarray(s["m_att"] - float(tau_matt["m_p"]), dtype=bd)
+        self.robust = None
+        if robust is not None:
+            self.robust = dict(q=jnp.asarray(robust["q"], dtype=vd), scale=float(robust["scale"]))
         self.dnodes = None
         if distance_nodes is not None:
             cfg = dict(distance_nodes)
@@ -263,7 +301,15 @@ class BatchedLogL:
         sigma_m2 = jnp.exp(2.0 * p["log_f"])
         v = self.v
         v_mag = sigma_m2 + v["m_err2"] + sigma_lens ** 2 + sigma_mu_z ** 2
-        dm_obs = v["m"] - mu
+        m_fit = v["m"]
+        if self.dust is not None:
+            c = jnp.stack([jnp.asarray(p[l], dtype=vd) for l in self.dust["labels"]])
+            m_fit = m_fit + (1.0 - c[self.dust["group"]]) * self.dust["dA"]
+        if self.robust is not None:
+            u = jnp.clip(jnp.asarray(p["eiv_rob_u"], dtype=vd), 0.0, 1.0 - 1e-12)
+            lam = self.robust["scale"] * jnp.sqrt(2.0) * jax.scipy.special.erfinv(u)
+            v_mag = v_mag + lam ** 2 * self.robust["q"]
+        dm_obs = m_fit - mu
         sd = jnp.sqrt(v_mag).astype(bd)
         cM = (dm_obs - M0).astype(bd)  # L - M0 = cM + offs
         cP = (dm_obs - E.EIV_TAU_LUM_PIVOT).astype(bd)  # L - L_pivot = cP + offs
@@ -276,7 +322,10 @@ class BatchedLogL:
         offs = sd[:, None] * self.g[None, :]
         pos = self.a_tab[:, None] + offs * jnp.asarray(self.inv_du, bd)
         lnprior = self.lnw[None, :] + self._interp(pos)
-        tbar = tau0_b + tau_l_b * (cP[:, None] + offs) + (tau_z_b * b["zeta"])[:, None]
+        if self.tau_matt is None:
+            tbar = tau0_b + tau_l_b * (cP[:, None] + offs) + (tau_z_b * b["zeta"])[:, None]
+        else:
+            tbar = (tau0_b + tau_l_b * self.tau_matt + tau_z_b * b["zeta"])[:, None] + 0.0 * offs
         sbar = (cM[:, None] + offs - beta_b * tbar) / alpha_b
         ratio = beta_b / alpha_b
         s_ss = ratio * ratio * st2_b + eta2_b + k2_b * b["var_s"]

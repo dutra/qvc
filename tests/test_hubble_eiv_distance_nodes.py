@@ -133,3 +133,54 @@ def test_off_path_unchanged(data):
     ref = float(J.EivJaxLikelihood(static, "FlatLambdaCDM").loglike_vector(labels)(theta))
     out = float(G.BatchedLogL(static, "FlatLambdaCDM", labels, distance_nodes=None).single(jax.numpy.asarray(theta)))
     assert abs(out - ref) < 1e-8
+
+
+# ---- dust coefficient, magnitude-based timescale population, robust variance (diagnostic switches) ----
+def _po(static, labels, theta, **kw):
+    L = G.BatchedLogL(static, "FlatLambdaCDM", labels, {"H0": 73.6}, distance_nodes=CFG, **kw)
+    return np.asarray(L.per_object(jax.numpy.asarray(theta))[0])
+
+
+def test_dust_coefficient_limits(data):
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    nl, theta = _node_setup(labels, np.array([0.2, 0.1, 0.05, -0.05, -0.1, -0.2]))
+    rng = np.random.default_rng(3)
+    A = rng.gamma(2.0, 0.1, static["z"].size)
+    Ac = np.full(A.size, A.mean())
+    base = _po(static, nl, theta)
+    for cfg in (G.dust_coef_config(A), G.dust_coef_config(A, Ac), G.dust_coef_config(A, Ac, (static["z"] > 1.5).astype(int))):
+        lab = nl + cfg["labels"]
+        one = _po(static, lab, np.concatenate([theta, np.ones(len(cfg["labels"]))]), dust_coef=cfg)
+        assert np.max(np.abs(one - base)) < 1e-10  # c = 1: plain fit
+        zero = _po(static, lab, np.concatenate([theta, np.zeros(len(cfg["labels"]))]), dust_coef=cfg)
+        sh = dict(static); sh["m"] = static["m"] + (A - cfg["A_center"])  # c = 0: dust correction removed (about A_center)
+        assert np.max(np.abs(zero - _po(sh, nl, theta))) < 1e-10
+    with pytest.raises(ValueError):
+        G.dust_coef_config(A, group=np.full(A.size, 1))
+
+
+def test_tau_matt_equals_standard_when_slope_zero(data):
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    nl, theta = _node_setup(labels)
+    theta[nl.index(E.EIV_TAU_LUM_PARAM)] = 0.0
+    a = _po(static, nl, theta)
+    b = _po(static, nl, theta, tau_matt=dict(m_p=21.0))
+    assert np.max(np.abs(a - b)) < 1e-10
+    theta[nl.index(E.EIV_TAU_LUM_PARAM)] = -0.1
+    assert np.max(np.abs(_po(static, nl, theta) - _po(static, nl, theta, tau_matt=dict(m_p=21.0)))) > 1e-3
+
+
+def test_robust_variance(data):
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    nl, theta = _node_setup(labels)
+    q = (np.arange(static["z"].size) % 5 == 0).astype(float)
+    lab = nl + ["eiv_rob_u"]
+    assert np.max(np.abs(_po(static, lab, np.append(theta, 0.0), robust=dict(q=q, scale=0.5)) - _po(static, nl, theta))) < 1e-12
+    u = 0.6
+    from scipy.special import erfinv
+    lam = 0.5 * np.sqrt(2) * erfinv(u)
+    sh = dict(static); sh["m_err2"] = static["m_err2"] + lam ** 2 * q
+    np.testing.assert_allclose(_po(static, lab, np.append(theta, u), robust=dict(q=q, scale=0.5)), _po(sh, nl, theta), atol=1e-10)
