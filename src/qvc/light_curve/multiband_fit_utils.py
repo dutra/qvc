@@ -144,6 +144,7 @@ def pad_batch(batch_data, nBands):
     return jnp.array(arr)
 
 import logging
+import warnings
 import numpy as np
 
 def select_samples_for_object_per_chain(samples_per_chain, obj_index, universal_params):
@@ -941,7 +942,16 @@ def process_samples(
     """
 
     def sym_percentile(x, p=percentiles, axis=0):
-        lower, median, upper = np.percentile(x, p, axis=axis)
+        # Non-finite draws are left out (per parameter, per column along ``axis``); NaN only without any finite
+        # draw. All-finite draws take the plain np.percentile path, so their summaries are unchanged.
+        x = np.asarray(x)
+        finite = np.isfinite(x)
+        if finite.all():
+            lower, median, upper = np.percentile(x, p, axis=axis)
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)     # all-NaN slice: NaN, as documented
+                lower, median, upper = np.nanpercentile(np.where(finite, x, np.nan), p, axis=axis)
         return median, 0.5 * (upper - lower)
 
     lam_rf_kept = np.asarray([lambda_pivot[band] / (1.0 + data['z']) for band in bands], dtype=float)

@@ -95,3 +95,45 @@ def test_too_few_finite_pairs():
     assert np.isfinite(v[0]) and np.isfinite(v[1]) and v[2] == 0.0
     assert gaussian_rank_correlation(x[[0, 1, 4, 5]], 2 * x[[0, 1, 4, 5]]) != 0.0   # four pairs: computed
     assert np.all(np.isnan(percentile_rank_cov([np.nan, 1.0], [2.0, np.inf])))
+
+
+def _draws(seed=4, n=2000):
+    rng = np.random.default_rng(seed)
+    return {
+        "log_sigma_uv": np.log(0.2) + 0.1 * rng.standard_normal(n),
+        "log_tau_uv": np.log(300.0) + 0.3 * rng.standard_normal(n),
+        "eta_sigma": -0.45 + 0.05 * rng.standard_normal(n),
+        "eta_tau": 0.2 + 0.1 * rng.standard_normal(n),
+    }
+
+
+def test_summary_all_finite_draws_use_plain_percentiles():
+    """All-finite draws: every median and width is exactly the np.percentile value (bitwise)."""
+    from qvc.light_curve.multiband_fit_utils import process_samples
+
+    s = _draws()
+    r = process_samples(s, {"object_id": "a", "z": 1.0}, bands=["g", "r"])
+    for k in ("log_sigma_uv", "log_tau_uv"):
+        lo, med, hi = np.percentile(s[k] / np.log(10), [16, 50, 84])
+        assert r[k] == med and r[f"{k}_err"] == 0.5 * (hi - lo)
+    lo, med, hi = np.percentile(s["eta_sigma"], [16, 50, 84])
+    assert r["eta_sigma"] == med and r["eta_sigma_err"] == 0.5 * (hi - lo)
+
+
+def test_summary_non_finite_draws_do_not_give_nan_medians():
+    """A few NaN / inf draws: medians and widths come from the finite draws of each parameter; zero finite
+    draws: NaN."""
+    from qvc.light_curve.multiband_fit_utils import process_samples
+
+    s = _draws()
+    s["log_sigma_uv"][:3] = np.nan
+    s["log_tau_uv"][5] = np.inf
+    r = process_samples(s, {"object_id": "a", "z": 1.0}, bands=["g", "r"])
+    good = np.isfinite(s["log_sigma_uv"])
+    lo, med, hi = np.percentile(s["log_sigma_uv"][good] / np.log(10), [16, 50, 84])
+    assert r["log_sigma_uv"] == med and r["log_sigma_uv_err"] == 0.5 * (hi - lo)
+    for k in ("log_tau_uv", "log_tau_uv_rf", "log_sigma_band_g", "cov_log_sigma_uv_log_tau_uv_rf"):
+        assert np.isfinite(r[k]), k
+    s["quality_factor"] = np.full(s["eta_tau"].size, np.nan)
+    r = process_samples(s, {"object_id": "a", "z": 1.0}, bands=["g"])
+    assert np.isnan(r["quality_factor"]) and np.isnan(r["quality_factor_err"]) and np.isfinite(r["log_sigma_uv"])
