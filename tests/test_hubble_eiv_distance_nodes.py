@@ -285,11 +285,13 @@ def _mods_case(static, **kw):
     g = (np.arange(n) % 3 == 0).astype(float)
     return G.obj_mods_config(n, group=g, u_alpha=u if kw.get("a") else None, u_beta=u if kw.get("b") else None,
                              u_eta=u if kw.get("h") else None, x_m0=u if kw.get("d") else None, s_quad=kw.get("s", False),
-                             group_alpha=kw.get("ga", False), group_intercept=kw.get("gi", False)), u, g
+                             group_alpha=kw.get("ga", False), group_intercept=kw.get("gi", False),
+                             u_em=u if kw.get("r") else None, u_cov=u if kw.get("k") else None,
+                             u_sbar=u if kw.get("p") else None), u, g
 
 
 @pytest.mark.parametrize("kw", [dict(ga=True), dict(gi=True), dict(ga=True, gi=True), dict(a=True), dict(b=True), dict(h=True),
-                                dict(s=True), dict(d=True)])
+                                dict(s=True), dict(d=True), dict(r=True), dict(k=True), dict(p=True)])
 def test_obj_mods_zero_coefficients_equal_plain(data, kw):
     labels = _labels()
     static = J.eiv_static_inputs(data, _pivot_context().values)
@@ -327,3 +329,26 @@ def test_obj_mods_exact_limits(data):
     assert abs(float(G.gauss_from_quantile(0.5, 0.2))) < 1e-15
     with pytest.raises(ValueError):
         G.obj_mods_config(n)
+
+
+def test_obj_mods_noise_limits(data):
+    """Constant predictor: e_m scaled = static with scaled m_err2; covariance scaled = static with scaled var_s, var_t, cov_st;
+    phi u in the mean of s = M0 shift of -alpha phi."""
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    nl, theta = _node_setup(labels, np.array([0.2, 0.1, 0.05, -0.05, -0.1, -0.2]))
+    n = static["z"].size
+    q = 0.8
+    r = float(G.gauss_from_quantile(q, 0.3))
+    cfg = G.obj_mods_config(n, u_em=np.ones(n))
+    st = dict(static); st["m_err2"] = static["m_err2"] * np.exp(2 * r)
+    np.testing.assert_allclose(_po(static, nl + cfg["labels"], np.append(theta, q), obj_mods=cfg), _po(st, nl, theta), atol=1e-10)
+    cfg = G.obj_mods_config(n, u_cov=np.ones(n))
+    st = dict(static)
+    for k in ("var_s", "var_t", "cov_st"):
+        st[k] = static[k] * np.exp(2 * r)
+    np.testing.assert_allclose(_po(static, nl + cfg["labels"], np.append(theta, q), obj_mods=cfg), _po(st, nl, theta), atol=1e-10)
+    phi = float(G.gauss_from_quantile(q, 0.1))
+    cfg = G.obj_mods_config(n, u_sbar=np.ones(n))
+    th = theta.copy(); th[nl.index("M0_agn")] -= theta[nl.index("alpha_agn")] * phi
+    np.testing.assert_allclose(_po(static, nl + cfg["labels"], np.append(theta, q), obj_mods=cfg), _po(static, nl, th), atol=1e-10)

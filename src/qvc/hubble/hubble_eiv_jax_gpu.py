@@ -44,7 +44,8 @@ Further diagnostic switches (all off by default; off = unchanged code path):
   conditional mean and covariance of s | L, t (including beta / alpha):
   a second group with its own alpha (``alpha_agn_g1``) and / or its own intercept offset (``eiv_dM0_g1``);
   alpha_i = alpha exp(a u_i), beta_i = beta + b u_i, eta_i = eta exp(h u_i); mean s gains gamma ((L - L_pivot) / 2)^2;
-  M0_i = M0 + delta x_i. a, b, h, gamma, delta have centered Gaussian priors, sampled through uniform quantile labels
+  M0_i = M0 + delta x_i; magnitude error e_m,i -> e_m,i exp(r u_em,i); light-curve measurement covariance of (s, t)
+  C_i -> C_i exp(2 kappa u_cov,i); mean s gains phi u_sbar,i. a, b, h, gamma, delta, r, kappa, phi have centered Gaussian priors, sampled through uniform quantile labels
   (``eiv_mod_a_q`` ...; value = sd sqrt(2) erfinv(2 q - 1); q = 0.5 is exactly zero). Not with the selection term.
 
 ``BatchedLogL.batch(thetas)`` evaluates a (B, ndim) array of parameter points (vmap, optionally in chunks with
@@ -157,14 +158,15 @@ def dust_coef_config(A, A_center=None, group=None):
     return dict(A=A, A_center=Ac, group=g, labels=labels, bounds={l: (-0.5, 1.5) for l in labels})
 
 
-OBJ_MODS_PRIOR_SD = dict(a=0.20, b=1.0, h=0.20, gamma=0.03, delta=0.30)
+OBJ_MODS_PRIOR_SD = dict(a=0.20, b=1.0, h=0.20, gamma=0.03, delta=0.30, r=0.30, kappa=0.30, phi=0.10)
 
 
 def obj_mods_config(n_obj, group=None, group_alpha=False, group_intercept=False, u_alpha=None, u_beta=None, u_eta=None,
-                    s_quad=False, x_m0=None, prior_sd=None, alpha_bounds=(5.0, 20.0)):
+                    s_quad=False, x_m0=None, prior_sd=None, alpha_bounds=(5.0, 20.0), u_em=None, u_cov=None, u_sbar=None):
     """Per-object modifier switch (see the module docstring). group: 0/1 per object (1 = the second group); u_*: one
     predictor per object for alpha (exp), beta (linear), eta (exp); x_m0: predictor added to the intercept (delta x);
-    s_quad: gamma ((L - L_pivot) / 2)^2 in the mean of s. Labels and prior bounds are returned with the arrays."""
+    s_quad: gamma ((L - L_pivot) / 2)^2 in the mean of s; u_em: magnitude error scaled by exp(r u); u_cov: (s, t) measurement
+    covariance scaled by exp(2 kappa u); u_sbar: phi u added to the mean of s. Labels and prior bounds are returned with the arrays."""
     sd = dict(OBJ_MODS_PRIOR_SD); sd.update(prior_sd or {})
     labels, bounds, arr = [], {}, {}
 
@@ -184,7 +186,8 @@ def obj_mods_config(n_obj, group=None, group_alpha=False, group_intercept=False,
             labels.append("alpha_agn_g1"); bounds["alpha_agn_g1"] = tuple(float(v) for v in alpha_bounds)
         if group_intercept:
             labels.append("eiv_dM0_g1"); bounds["eiv_dM0_g1"] = (-1.0, 1.0)
-    for key, x, lab in (("u_alpha", u_alpha, "a"), ("u_beta", u_beta, "b"), ("u_eta", u_eta, "h"), ("x_m0", x_m0, "delta")):
+    for key, x, lab in (("u_alpha", u_alpha, "a"), ("u_beta", u_beta, "b"), ("u_eta", u_eta, "h"), ("x_m0", x_m0, "delta"),
+                         ("u_em", u_em, "r"), ("u_cov", u_cov, "kappa"), ("u_sbar", u_sbar, "phi")):
         if x is not None:
             arr[key] = vec(x, key); labels.append(f"eiv_mod_{lab}_q"); bounds[f"eiv_mod_{lab}_q"] = (0.0, 1.0)
     if s_quad:
@@ -282,7 +285,7 @@ class BatchedLogL:
             if missing:
                 raise ValueError(f"obj_mods labels neither sampled nor fixed: {missing}")
             self.mods = dict(obj_mods)
-            for k in ("g1", "u_alpha", "u_beta", "u_eta", "x_m0"):
+            for k in ("g1", "u_alpha", "u_beta", "u_eta", "x_m0", "u_em", "u_cov", "u_sbar"):
                 if k in self.mods:
                     if np.asarray(self.mods[k]).size != self.n_obj:
                         raise ValueError("obj_mods arrays must match the sample")
@@ -358,7 +361,7 @@ class BatchedLogL:
         """Physical values of the obj_mods coefficients (a, b, h, gamma, delta; absent ones omitted)."""
         md = self.mods
         out = {}
-        for lab in ("a", "b", "h", "gamma", "delta"):
+        for lab in ("a", "b", "h", "gamma", "delta", "r", "kappa", "phi"):
             key = f"eiv_mod_{lab}_q"
             if key in md["labels"]:
                 out[lab] = gauss_from_quantile(jnp.asarray(p[key], dtype=self.vd), md["prior_sd"][lab], xp=jnp)
@@ -404,6 +407,7 @@ class BatchedLogL:
         M0, alpha, beta = p["M0_agn"], p["alpha_agn"], p["beta_agn"]
         eta2 = jnp.exp(2.0 * p[E.EIV_LOG_ETA_PARAM])
         gamma = None
+        mv = {}
         if self.mods is not None:  # per-object alpha, beta, eta, M0 (vectors); scalars stay scalars when unused
             md, mv = self.mods, self.mod_values(p)
             if md["group_alpha"]:
@@ -426,7 +430,10 @@ class BatchedLogL:
         tau_z = self.ref._tau_z(p)
         sigma_m2 = jnp.exp(2.0 * p["log_f"])
         v = self.v
-        v_mag = sigma_m2 + v["m_err2"] + sigma_lens ** 2 + sigma_mu_z ** 2
+        m_err2 = v["m_err2"]
+        if "r" in mv:
+            m_err2 = m_err2 * jnp.exp(2.0 * mv["r"] * self.mods["u_em"])
+        v_mag = sigma_m2 + m_err2 + sigma_lens ** 2 + sigma_mu_z ** 2
         m_fit = v["m"]
         if self.dust is not None:
             c = jnp.stack([jnp.asarray(p[l], dtype=vd) for l in self.dust["labels"]])
@@ -456,10 +463,15 @@ class BatchedLogL:
         sbar = (cM[:, None] + offs - col(beta_b) * tbar) / col(alpha_b)
         if gamma is not None:
             sbar = sbar + jnp.asarray(gamma, dtype=bd) * (0.5 * (cP[:, None] + offs)) ** 2
+        if "phi" in mv:
+            sbar = sbar + (mv["phi"] * self.mods["u_sbar"]).astype(bd)[:, None]
+        kc = k2_b
+        if "kappa" in mv:
+            kc = k2_b * jnp.exp(2.0 * mv["kappa"] * self.mods["u_cov"]).astype(bd)
         ratio = beta_b / alpha_b
-        s_ss = ratio * ratio * st2_b + eta2_b + k2_b * b["var_s"]
-        s_tt = st2_b + k2_b * b["var_t"]
-        s_st = -ratio * st2_b + k2_b * b["cov_st"]
+        s_ss = ratio * ratio * st2_b + eta2_b + kc * b["var_s"]
+        s_tt = st2_b + kc * b["var_t"]
+        s_st = -ratio * st2_b + kc * b["cov_st"]
         det = s_ss * s_tt - s_st * s_st
         det_ok = jnp.all(det > 0.0)
         det_safe = jnp.where(det > 0.0, det, 1.0)
