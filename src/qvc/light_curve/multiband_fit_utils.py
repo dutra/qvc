@@ -851,17 +851,23 @@ def dho_stationary_variance_factor(tau_fast, tau_slow, *, eps=1e-12):
     return np.ones_like(np.broadcast_arrays(fast, slow)[0], dtype=float)
 
 
-def regularize_cov_from_percentiles(x16, x84, y16, y84, cov_xy, eps=1e-8):
+def regularize_cov_from_percentiles(x16, x84, y16, y84, cov_xy, var_x, var_y, eps=1e-8):
+    """Covariance of (x, y) with percentile widths: variances from the central 68% intervals, correlation from the
+    sample moments (cov_xy / sqrt(var_x var_y), with var_x, var_y the sample variances of the same draws).
+
+    The correlation must come from moments of one kind: dividing the moment covariance by the percentile widths
+    exceeds 1 whenever the tails are heavier than Gaussian (moment sd > 68% half-width), and the clip at 1 - eps
+    then turned well-measured correlations of about 0.9 into an exactly degenerate (s, t) error ellipse."""
     # 1) variance estimates from central 68% interval
     sx = 0.5 * (x84 - x16)
     sy = 0.5 * (y84 - y16)
     vx, vy = max(sx*sx, 0.0), max(sy*sy, 0.0)
     # early exit if any variance is ~0: set cov to 0
-    if vx <= 0 or vy <= 0:
+    if vx <= 0 or vy <= 0 or var_x <= 0 or var_y <= 0:
         return max(vx, eps), max(vy, eps), 0.0
-    # 2) clip covariance to be within [-sqrt(vx*vy), +sqrt(vx*vy)]
-    rho_raw = cov_xy / (sx * sy)
-    rho = max(min(rho_raw, 1.0 - eps), -1.0 + eps)
+    # 2) moment correlation (|rho| <= 1 by Cauchy-Schwarz; the clip only guards an exactly degenerate pair)
+    rho = cov_xy / np.sqrt(var_x * var_y)
+    rho = max(min(rho, 1.0 - eps), -1.0 + eps)
     cov_xy_reg = rho * sx * sy
     return vx, vy, cov_xy_reg
 
@@ -1214,7 +1220,9 @@ def process_samples(
         np.percentile(samples_log_sigma_uv, 84),
         np.percentile(samples_log_tau_uv_rf, 16),
         np.percentile(samples_log_tau_uv_rf, 84),
-        cov_log_sigma_tau
+        cov_log_sigma_tau,
+        cov_matrix[0, 0],
+        cov_matrix[1, 1],
     )
     result['cov_log_sigma_uv_log_tau_uv_rf'] = cov_log_sigma_tau_reg
     print("Regularized covariance: ", cov_log_sigma_tau_reg)
