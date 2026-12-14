@@ -96,7 +96,8 @@ def test_right_subtraction_is_flat(result):
 
 def test_limits_are_tilted_with_the_right_words(result):
     res, _, _ = result
-    c, d = res["panels"]["constant"], res["panels"]["disc"]
+    c, d = res["lines_constant_limit"], res["panels"]["disc"]
+    assert set(res["panels"]) == {"run", "disc"} and "bins" not in c
     assert 0.45 < c["slope"] < 0.65 and c["flat"] is False and c["verdict"] == "tilted: too much removed"
     assert -0.55 < d["slope"] < -0.35 and d["flat"] is False and d["verdict"] == "tilted: too little removed"
 
@@ -113,6 +114,7 @@ def test_outputs_and_log(result):
         assert len(rec["sha256"]) == 64 and rec["size_bytes"] > 0 and rec["mtime"]
     assert saved["second_fit"]["spec_src"] == "new"
     assert any("this run (psf fraction: continuum; fit without component echoes; line light kept: 50%): slope" in line and "flat within" in line for line in logs)
+    assert not any("lines constant" in line or "style file" in line for line in logs)   # no default style: no warning
 
 
 def test_object_selection_and_hdf5_second_fit(tmp_path):
@@ -142,7 +144,7 @@ def test_same_model_is_not_tested(tmp_path, how):
     logs = []
     res = st.run_diagnostic(lc_path, tmp_path / "d", amplitudes=amps_path, second_fit=second, log=logs.append)
     assert res is not None and res["same_model"] is True
-    for P in res["panels"].values():
+    for P in list(res["panels"].values()) + [res["lines_constant_limit"]]:
         assert P["flat"] is None and P["verdict"] == st.NOT_TESTED
         assert P["slope_kind"].startswith("uncorrected")
     saved = json.loads((tmp_path / "d" / "subtraction_test_flat_or_tilted_postcut.json").read_text())
@@ -327,7 +329,7 @@ def test_component_echo_kept_fraction(tmp_path):
                             log=logs.append)
     assert res is not None, logs
     assert res["kept_line_share_median"] == pytest.approx(R_TRUE, abs=1e-9)
-    run, const = res["panels"]["run"], res["panels"]["constant"]
+    run, const = res["panels"]["run"], res["lines_constant_limit"]
     assert abs(run["slope"]) < 0.08 and run["flat"] is True, run      # as the plain run with the right R
     assert const["slope"] > 0.45 and const["flat"] is False             # the lines-constant limit stays tilted
     assert any("line light kept: 50%" in line for line in logs)
@@ -453,3 +455,17 @@ def test_fit_without_echoes_is_labeled(tmp_path):
     res = st.run_diagnostic(lc_path, tmp_path / "e", amplitudes=amps_path, second_fit=f"{second_path}#new",
                             log=logs.append)
     assert res is not None and "without component echoes" not in res["reduction"]
+
+
+def test_style_file_only_when_given(tmp_path):
+    lc_path, amps_path, second_path = write_inputs(tmp_path, n=600)
+    logs = []
+    res = st.run_diagnostic(lc_path, tmp_path / "d", amplitudes=amps_path, second_fit=f"{second_path}#new",
+                            style_path=tmp_path / "no_such.mplstyle", log=logs.append)
+    assert res is not None and res["style_file"] is None
+    assert sum("style file" in line and "WARNING" in line for line in logs) == 1
+    sheet = tmp_path / "s.mplstyle"
+    sheet.write_text("font.size: 9\n")
+    res = st.run_diagnostic(lc_path, tmp_path / "e", amplitudes=amps_path, second_fit=f"{second_path}#new",
+                            style_path=sheet, log=logs.append)
+    assert res["style_file"] == str(sheet.resolve())

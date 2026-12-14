@@ -26,8 +26,9 @@ lib.py):
 * verdict: "flat within 2 sigma" if |slope| < 2 x error, otherwise "tilted: too much removed" (slope > 0) or
   "tilted: too little removed" (slope < 0).
 
-The test is computed for the kept fraction of the run and, on the same rows, for the two limits:
-lines constant (k = f_cont) and lines varying like the disc (k = f_AGN, host only).
+The test is computed for the kept fraction of the run and, on the same rows, for the limit of lines varying
+like the disc (k = f_AGN, host only); both are plotted. The slope with no line light kept (k = f_cont) is only
+recorded as a number (``lines_constant_limit`` in the result), not plotted or logged.
 
 Known properties (measured on synthetic null samples by an independent review; inherited unchanged from the
 reference scripts): the bootstrap error is 5-10% too small (rms pull 1.06-1.10), so the 2-sigma rule calls
@@ -35,7 +36,7 @@ reference scripts): the bootstrap error is 5-10% too small (rms pull 1.06-1.10),
 give a small bias of +0.026 +- 0.006 in the slope under the null.
 
 Inputs (each resolved like the pipeline's data files: QVC_DATA_DIR, the working directory, the repository
-root, the repository data/ folder; the default tables then fall back to their original plots/ locations):
+root, the repository data/ folder):
   light-curve HDF5 of the run: object_id, z, fit_ok, psf_agn_fraction_lc_posterior_<b>, f_AGN_psf_<b>,
       f_cont_psf_<b>. The continuum is an explicit, recorded choice (``continuum``; CLI
       --subtraction-test-continuum): "auto" (default) uses ``*_f_cont_orig_psf_<b>`` when present (written by
@@ -43,7 +44,7 @@ root, the repository data/ folder; the default tables then fall back to their or
       "orig" and "rebuild" (f_AGN - f_line - f_feii - f_bc) force one source. Nothing is rebuilt silently. The
       closure (f_cont + f_line + f_feii + f_bc) / f_AGN is computed per band (median over quasars); if the stored
       continuum is used and any band deviates from 1 by more than CLOSURE_TOL, one warning is printed (the stored
-      continuum may hold the kept flux, so the label and the "lines constant" panel may be wrong) and the label
+      continuum may hold the kept flux, so the label and the kept fractions may be wrong) and the label
       reads "(unverified)". A first spectral fit (--subtraction-test-first-fit) replaces f_AGN and f_cont;
   amplitudes parquet: object_id, band, Fbar, var_obs, nv_cal (cosmology_independent_z_diagnostics/
       independent_check/scripts/b2_amps.py, cloud-cut epochs);
@@ -110,15 +111,11 @@ def _discover_root():
 
 
 REPO_ROOT = _discover_root()
-# Default input tables, relative to the data directory; the original plots/ locations are the last fallback.
+# Default input tables, relative to the data directory (resolved like the pipeline's data files).
 DEFAULT_AMPLITUDES = "subtraction_test/sdss_s82_band_amplitudes.parquet"
-DEFAULT_AMPLITUDES_FALLBACK = ("plots/diagnostics/gold_sample/cosmology_independent_z_diagnostics/"
-                               "independent_check/tables/amps_cc.parquet")
 DEFAULT_SECOND_FIT = "subtraction_test/second_spectral_fit_fractions.parquet#new"
-DEFAULT_SECOND_FIT_FALLBACK = "plots/diagnostics/gold_sample/responsivity_test/fractions.parquet#new"
-DEFAULT_STYLE = "src/style_modern.mplstyle"
 FILE_STEM = "subtraction_test_flat_or_tilted"
-PANELS = ("run", "constant", "disc")
+PANELS = ("run", "disc")            # plotted; the lines-constant limit is recorded as a number only
 
 
 class MissingInput(RuntimeError):
@@ -224,7 +221,7 @@ def light_curve_continuum(h, keys, source="auto", name="light-curve file"):
                 f"in {name} the stored continuum does not close with the components (closure "
                 + ", ".join(f"{b} {v:.3f}" for b, v in c.items())
                 + "; 1 = closes): f_cont_psf_<b> may have been overwritten with the kept flux, so the 'line light "
-                "kept' label and the 'lines constant' panel may be wrong. Give the subtracted spectral fit with "
+                "kept' label and the line-light differences may be wrong. Give the subtracted spectral fit with "
                 "--subtraction-test-first-fit, or choose --subtraction-test-continuum rebuild (or orig)")
     return cont, rec
 
@@ -426,7 +423,7 @@ def read_light_curve_fractions(lc_path, first_fit=None, continuum="auto"):
 def read_amplitudes(path=None):
     """Model-free amplitude (log10 excess rms / mean flux) and relative noise per object x band."""
     if path is None:
-        p = resolve_input(DEFAULT_AMPLITUDES, "per-band amplitudes", (DEFAULT_AMPLITUDES_FALLBACK,))
+        p = resolve_input(DEFAULT_AMPLITUDES, "per-band amplitudes")
     else:
         p = resolve_input(path, "per-band amplitudes")
     A = pd.read_parquet(p, columns=["object_id", "band", "Fbar", "var_obs", "nv_cal"])
@@ -443,13 +440,9 @@ def read_amplitudes(path=None):
 def read_fit_fractions(spec=None, what="second spectral fit"):
     """Per object x band f_AGN and f_cont of a spectral fit (parquet table or HDF5 catalog), and its record."""
     if spec is None:
-        path, src = _split_source(DEFAULT_SECOND_FIT)
-        fpath, fsrc = _split_source(DEFAULT_SECOND_FIT_FALLBACK)
-        p = resolve_input(path, what, (fpath,))
-        src = src if p.name == Path(path).name else fsrc
-    else:
-        path, src = _split_source(spec)
-        p = resolve_input(path, what)
+        spec = DEFAULT_SECOND_FIT
+    path, src = _split_source(spec)
+    p = resolve_input(path, what)
     if p.suffix.lower() in (".parquet", ".pq"):
         f = pd.read_parquet(p)
         if src is not None:
@@ -590,7 +583,7 @@ def mark_same_model(res, reason):
     """Withdraw the verdicts: with one spectral model the slopes are the plain, uncorrected regression."""
     res["same_model"] = True
     res["same_model_reason"] = reason
-    for P in res["panels"].values():
+    for P in list(res["panels"].values()) + [res["lines_constant_limit"]]:
         P["flat"] = None
         P["verdict"] = NOT_TESTED
         P["slope_kind"] = "uncorrected (plain regression)"
@@ -615,14 +608,17 @@ def compute(T, n_boot=N_BOOT, seed=SEED):
     boot_idx = [np.concatenate([rows_of[j] for j in pk]) for pk in picks]
     out = dict(n_quasars=nq, n_pairs=int(len(C)), pairs_per_band_pair={
         "-".join(PAIRS[p]): int((C.pair == p).sum()) for p in range(len(PAIRS))}, panels={}, same_model=False)
-    for key in PANELS:
+    for key in PANELS + ("constant",):
         yd, xh, w, s, corr = iv_parts(C, kept[key])
         B = np.array([iv_parts(C.iloc[ix].reset_index(drop=True), kept[key])[3] for ix in boot_idx])
         se = float(np.std(B))
-        xm, ym, ye, n = binned(yd, xh)
         flat, words = verdict(s, se)
-        out["panels"][key] = dict(slope=s, err=se, flat=flat, verdict=words, slope_kind="instrumental variable",
-                                  bins=dict(x=xm.tolist(), y=ym.tolist(), y_err=ye.tolist(), n=n.tolist()))
+        P = dict(slope=s, err=se, flat=flat, verdict=words, slope_kind="instrumental variable")
+        if key == "constant":       # reference number only (no line light kept); never plotted or logged
+            out["lines_constant_limit"] = P
+            continue
+        xm, ym, ye, n = binned(yd, xh)
+        out["panels"][key] = dict(P, bins=dict(x=xm.tolist(), y=ym.tolist(), y_err=ye.tolist(), n=n.tolist()))
         out["first_second_fit_corr"] = corr
     out["kept_line_share_median"] = kept_share(T)
     if out["first_second_fit_corr"] > INDEPENDENCE_CORR_MAX:
@@ -640,11 +636,14 @@ def _pm(v, e):
 
 
 def _style(style_path):
-    """Style file list for matplotlib.style.context; [] (matplotlib defaults) when the file is absent.
+    """Style file list for matplotlib.style.context; [] (matplotlib defaults) without a style file or when the
+    given file is absent.
 
-    The default style sheets are tracked in the repository's src/ folder: they are looked up next to the package
-    (src/qvc/hubble/../../), then under the repository root, then with the data-path candidates."""
-    name = style_path or DEFAULT_STYLE
+    A relative src/ path is looked up next to the package (src/qvc/hubble/../../), then under the repository
+    root, then with the data-path candidates."""
+    if not style_path:
+        return []
+    name = style_path
     p = Path(os.path.expanduser(str(name)))
     if not p.is_absolute():
         for c in (Path(__file__).resolve().parents[2] / p.name, REPO_ROOT / p):
@@ -659,10 +658,10 @@ def _style(style_path):
 _STYLE_WARNED = set()
 
 
-def warn_missing_style(styles, style_path, log, tag, default=None):
-    """One warning per style file when the sheet is missing and matplotlib defaults are used."""
-    name = str(style_path or default or DEFAULT_STYLE)
-    if not styles and name not in _STYLE_WARNED:
+def warn_missing_style(styles, style_path, log, tag):
+    """One warning per style file when a given sheet is missing and matplotlib defaults are used."""
+    name = str(style_path)
+    if style_path and not styles and name not in _STYLE_WARNED:
         _STYLE_WARNED.add(name)
         log(f"{tag} WARNING: style file {name} not found; matplotlib defaults used")
 
@@ -670,6 +669,7 @@ def warn_missing_style(styles, style_path, log, tag, default=None):
 def plot(result, pdf_path, style_path=None):
     import matplotlib
     import matplotlib.style
+    import matplotlib.ticker
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
 
@@ -679,19 +679,18 @@ def plot(result, pdf_path, style_path=None):
     same = bool(result.get("same_model"))
     titles = {
         "run": "(a) This run" + (f" (line light kept: {share:.0%}{unver})" if np.isfinite(share) else ""),
-        "constant": "(b) If the lines were constant",
-        "disc": "(c) If the lines varied like the disc",
+        "disc": "(b) If the lines varied like the disc",
     }
-    colours = {"run": "#0072B2", "constant": "0.45", "disc": "0.45"}
+    colours = {"run": "#0072B2", "disc": "0.45"}
     # Figure + Agg canvas, no pyplot: never opens a window or changes the caller's backend; the style and rc
     # settings apply only inside these context managers
     with matplotlib.style.context(styles), matplotlib.rc_context({"axes.unicode_minus": True}):
-        fig = Figure(figsize=(3 * 3.3, 4.4))
+        fig = Figure(figsize=(2 * 3.6, 4.6))
         FigureCanvasAgg(fig)
-        axs = fig.subplots(1, 3, sharey=True, sharex=True,
+        axs = fig.subplots(1, len(PANELS), sharey=True, sharex=True,
                                 gridspec_kw=dict(wspace=0.06))
         try:
-            fig.subplots_adjust(left=0.075, right=0.995, bottom=0.13, top=0.77 if same else 0.79)
+            fig.subplots_adjust(left=0.1, right=0.99, bottom=0.13, top=0.74 if same else 0.76)
             allx = np.concatenate([result["panels"][k]["bins"]["x"] for k in PANELS])
             ally = np.concatenate([np.array(result["panels"][k]["bins"]["y"]) + s * np.array(result["panels"][k]["bins"]["y_err"])
                                    for k in PANELS for s in (-1, 1)])
@@ -714,15 +713,16 @@ def plot(result, pdf_path, style_path=None):
                     for sp in ax.spines.values():
                         sp.set_linewidth(1.4)
             axs[0].set_xlim(-xr, xr)
+            axs[0].xaxis.set_major_locator(matplotlib.ticker.MaxNLocator(5, symmetric=True))
             axs[0].set_ylim(-yr, yr)
             axs[0].set_ylabel("Band varies more → (dex)")
-            axs[1].set_xlabel("Band has more line light → (dex)")
+            fig.supxlabel("Band has more line light → (dex)", y=0.02, fontsize=matplotlib.rcParams["axes.labelsize"])
             if same:
                 third = (f"{result['n_quasars']:,} quasars. Not tested: both spectral fits are the same model, so the "
                          "slopes are the uncorrected regression.")
             else:
                 third = (f"{result['n_quasars']:,} quasars, {result['n_pairs']:,} band pairs with two independent "
-                         "spectral fits; x from the second fit; (b), (c): same objects, limiting cases.")
+                         "spectral fits;\nx from the second fit; (b): same objects, limiting case.")
             fig.text(0.5, 0.985,
                      "Check of the constant flux removed from the light curves, without distances: if it is right,\n"
                      "bands with more line light vary as much as bands with less, and the points lie flat (dashed line).\n"
@@ -746,7 +746,8 @@ def run_diagnostic(lc_path, out_dir, object_ids=None, *, amplitudes=None, second
                    continuum="auto", label="postcut", style_path=None, sample_info=None, log=print):
     """Compute, plot and record the test; never raises. Returns the result dict, or None when skipped.
 
-    ``amplitudes`` / ``second_fit`` None means the default tables (data directory, then the plots/ fallback)."""
+    ``amplitudes`` / ``second_fit`` None means the default tables of the data directory; ``style_path`` None means
+    matplotlib defaults."""
     tag = "[subtraction test]"
     try:
         fr, info = read_light_curve_fractions(lc_path, first_fit, continuum)
@@ -782,7 +783,7 @@ def run_diagnostic(lc_path, out_dir, object_ids=None, *, amplitudes=None, second
         P = res["panels"]["run"]
         kind = "uncorrected slope" if res["same_model"] else "slope"
         log(f"{tag} this run ({res['reduction']}): {kind} {P['slope']:+.3f} ± {P['err']:.3f} ({P['verdict']}); "
-            f"lines constant {res['panels']['constant']['slope']:+.2f}, like the disc "
+            f"like the disc "
             f"{res['panels']['disc']['slope']:+.2f}; {res['n_quasars']} quasars, {res['n_pairs']} band pairs "
             f"-> {out_dir / (stem + '.pdf')}")
         return res
