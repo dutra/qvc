@@ -352,3 +352,65 @@ def test_obj_mods_noise_limits(data):
     cfg = G.obj_mods_config(n, u_sbar=np.ones(n))
     th = theta.copy(); th[nl.index("M0_agn")] -= theta[nl.index("alpha_agn")] * phi
     np.testing.assert_allclose(_po(static, nl + cfg["labels"], np.append(theta, q), obj_mods=cfg), _po(static, nl, th), atol=1e-10)
+
+
+def test_response_identity_equals_plain(data):
+    """a = 0, B = I, K = I: the response switch reproduces the plain fit to 1e-10 (float64), also with group alpha and dust."""
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    nl, theta = _node_setup(labels, np.array([0.2, 0.1, 0.05, -0.05, -0.1, -0.2]))
+    n = static["z"].size
+    r = G.response_config(n, x0=(-0.7, 2.3))
+    assert np.max(np.abs(_po(static, nl, theta) - _po(static, nl, theta, response=r))) < 1e-10
+    cfg, u, g = _mods_case(static, ga=True, gi=True)
+    ext = np.array([{"alpha_agn_g1": theta[nl.index("alpha_agn")] + 1.5, "eiv_dM0_g1": 0.1}[l] for l in cfg["labels"]])
+    a = _po(static, nl + cfg["labels"], np.concatenate([theta, ext]), obj_mods=cfg)
+    b = _po(static, nl + cfg["labels"], np.concatenate([theta, ext]), obj_mods=cfg, response=r)
+    assert np.max(np.abs(a - b)) < 1e-10
+
+
+def test_response_exact_limits(data):
+    """Constant offsets = shifted s_obs, t_obs; constant K = scaled measurement covariance; nonzero response changes ln p."""
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    nl, theta = _node_setup(labels, np.array([0.2, 0.1, 0.05, -0.05, -0.1, -0.2]))
+    n = static["z"].size
+    st = dict(static); st["s_obs"] = static["s_obs"] - 0.07; st["t_obs"] = static["t_obs"] + 0.12
+    np.testing.assert_allclose(_po(static, nl, theta, response=G.response_config(n, a_s=0.07, a_t=-0.12)), _po(st, nl, theta),
+                               atol=1e-10)
+    st = dict(static); st["var_s"] = static["var_s"] * 1.3 ** 2; st["var_t"] = static["var_t"] * 0.8 ** 2
+    st["cov_st"] = static["cov_st"] * 1.3 * 0.8
+    np.testing.assert_allclose(_po(static, nl, theta, response=G.response_config(n, k_s=1.3, k_t=0.8)), _po(st, nl, theta),
+                               atol=1e-10)
+    rng = np.random.default_rng(3)
+    r = G.response_config(n, B_ss=0.8 + 0.1 * rng.normal(size=n), B_st=0.1, B_ts=-0.05, B_tt=0.9, x0=(-0.7, 2.3))
+    assert np.max(np.abs(_po(static, nl, theta) - _po(static, nl, theta, response=r))) > 1e-4
+    with pytest.raises(ValueError):
+        G.response_config(n, k_s=0.0)
+
+
+def test_response_moments_match_direct_integration():
+    """Off-diagonal example: N2(x_obs; m_x, S) from response_moments equals the direct 2-D integral
+    int N2(x; xbar, P) N2(x_obs; x0 + a + B (x - x0), K C K^T) dx (tensor Gauss-Hermite, 80 x 80, in the eigenbasis of P)."""
+    xbar = np.array([-0.55, 2.6]); P = np.array([[0.06, -0.025], [-0.025, 0.09]])
+    C = np.array([[0.02, 0.008], [0.008, 0.05]]); x0 = (-0.7, 2.3)
+    r = dict(x0=x0, a_s=np.array([0.04]), a_t=np.array([-0.1]), B_ss=np.array([0.82]), B_st=np.array([0.15]),
+             B_ts=np.array([-0.2]), B_tt=np.array([1.1]), k_s=np.array([1.2]), k_t=np.array([0.9]))
+    xobs = np.array([-0.4, 2.45])
+    ms, mt, Sss, Stt, Sst = G.response_moments(np.array([xbar[0]]), np.array([xbar[1]]), np.array([P[0, 0]]), np.array([P[1, 1]]),
+                                               np.array([P[0, 1]]), np.array([C[0, 0]]), np.array([C[1, 1]]), np.array([C[0, 1]]), r)
+    S = np.array([[Sss[0], Sst[0]], [Sst[0], Stt[0]]]); m = np.array([ms[0], mt[0]])
+
+    def n2(x, mu, cov):
+        d = x - mu; ic = np.linalg.inv(cov)
+        return np.exp(-0.5 * np.einsum("...i,ij,...j", d, ic, d)) / (2 * np.pi * np.sqrt(np.linalg.det(cov)))
+    closed = n2(xobs, m, S)
+    gx, gw = np.polynomial.hermite_e.hermegauss(80); gw = gw / gw.sum()
+    ev, V = np.linalg.eigh(P)
+    Z = np.stack(np.meshgrid(gx, gx, indexing="ij"), -1).reshape(-1, 2)
+    X = xbar + (Z * np.sqrt(ev)) @ V.T
+    W = np.outer(gw, gw).ravel()
+    Bm = np.array([[0.82, 0.15], [-0.2, 1.1]]); K = np.diag([1.2, 0.9])
+    mean_obs = np.array(x0) + np.array([0.04, -0.1]) + (X - np.array(x0)) @ Bm.T
+    direct = np.sum(W * n2(xobs, mean_obs, K @ C @ K.T))
+    assert abs(np.log(closed) - np.log(direct)) < 1e-10

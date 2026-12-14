@@ -48,6 +48,12 @@ Further diagnostic switches (all off by default; off = unchanged code path):
   C_i -> C_i exp(2 kappa u_cov,i); mean s gains phi u_sbar,i. a, b, h, gamma, delta, r, kappa, phi have centered Gaussian priors, sampled through uniform quantile labels
   (``eiv_mod_a_q`` ...; value = sd sqrt(2) erfinv(2 q - 1); q = 0.5 is exactly zero). Not with the selection term.
 
+* ``response=`` (:func:`response_config`): exact Gaussian measurement response of the light-curve summaries,
+  x_obs | x ~ N2[x0 + a + B (x - x0), K C K^T] with x = (s, t), per-object a (2), B (2 x 2), K = diag(k_s, k_t) and the
+  frozen pivot x0; with x | L ~ N2(xbar(L), Sigma_pop) the node density is N2(x_obs; x0 + a + B (xbar - x0),
+  B Sigma_pop B^T + k^2 K C K^T) (C in recovered coordinates, not multiplied by B). Identity (a = 0, B = I, K = I) is the plain
+  fit. Fixed per-object arrays (calibration means or one calibration draw); not with the selection term.
+
 ``BatchedLogL.batch(thetas)`` evaluates a (B, ndim) array of parameter points (vmap, optionally in chunks with
 ``jax.lax.map(batch_size=...)``). Parameters not sampled (H0, and eiv_tau_z when QVC_EIV_TAU_Z_FIXED is set) are
 passed in ``fixed``. Prior bounds are not checked here; see ``unit_cube_loglike``.
@@ -198,6 +204,39 @@ def obj_mods_config(n_obj, group=None, group_alpha=False, group_intercept=False,
                 s_quad=bool(s_quad), **arr)
 
 
+RESPONSE_KEYS = ("a_s", "a_t", "B_ss", "B_st", "B_ts", "B_tt", "k_s", "k_t")
+
+
+def response_config(n_obj, a_s=0.0, a_t=0.0, B_ss=1.0, B_st=0.0, B_ts=0.0, B_tt=1.0, k_s=1.0, k_t=1.0, x0=(0.0, 0.0)):
+    """Per-object measurement response (scalars are broadcast): offsets a, response matrix B, error scales K = diag(k_s, k_t),
+    pivot x0 = (s0, t0) in the coordinates of s_obs, t_obs."""
+    out = dict(x0=(float(x0[0]), float(x0[1])))
+    for k, v in zip(RESPONSE_KEYS, (a_s, a_t, B_ss, B_st, B_ts, B_tt, k_s, k_t)):
+        v = np.broadcast_to(np.asarray(v, dtype=float), (int(n_obj),)).copy()
+        if not np.all(np.isfinite(v)):
+            raise ValueError(f"response {k} must be finite")
+        out[k] = v
+    if np.any(out["k_s"] <= 0) or np.any(out["k_t"] <= 0):
+        raise ValueError("response k_s, k_t must be positive")
+    return out
+
+
+def response_moments(sbar, tbar, P_ss, P_tt, P_st, C_ss, C_tt, C_st, r):
+    """Mean and covariance of x_obs = x0 + a + B (x - x0) + e, x ~ N2((sbar, tbar), P), e ~ N2(0, K C K^T); arrays broadcast
+    (per-object entries of r and of the covariances along the first axis; extra node axis allowed on sbar, tbar)."""
+    s0, t0 = r["x0"]
+    col = lambda x: x[:, None] if (np.ndim(x) == 1 and np.ndim(sbar) == 2) else x  # noqa: E731
+    bss, bst, bts, btt = (r[k] for k in ("B_ss", "B_st", "B_ts", "B_tt"))
+    ds, dt = sbar - s0, tbar - t0
+    ms = s0 + col(r["a_s"]) + col(bss) * ds + col(bst) * dt
+    mt = t0 + col(r["a_t"]) + col(bts) * ds + col(btt) * dt
+    ks, kt = r["k_s"], r["k_t"]
+    S_ss = bss * bss * P_ss + 2.0 * bss * bst * P_st + bst * bst * P_tt + ks * ks * C_ss
+    S_tt = bts * bts * P_ss + 2.0 * bts * btt * P_st + btt * btt * P_tt + kt * kt * C_tt
+    S_st = bss * bts * P_ss + (bss * btt + bst * bts) * P_st + bst * btt * P_tt + ks * kt * C_st
+    return ms, mt, S_ss, S_tt, S_st
+
+
 def gauss_from_quantile(q, sd, xp=np):
     """Centered Gaussian value with standard deviation sd at prior quantile q (q = 0.5 gives exactly 0)."""
     erfinv = jax.scipy.special.erfinv if xp is jnp else __import__("scipy.special", fromlist=["erfinv"]).erfinv
@@ -235,7 +274,8 @@ def _grid_cast(grid, dtype):
 class BatchedLogL:
     def __init__(self, static, cosmo_model, labels, fixed=None, *, early_de_guard=False, precision="f64",
                  chunk=None, selection=None, sel_gh=None, sel_lmode="moment", sel_quad=None, sel_numerator=None,
-                 sel_block=None, distance_nodes=None, dust_coef=None, tau_matt=None, robust=None, obj_mods=None):
+                 sel_block=None, distance_nodes=None, dust_coef=None, tau_matt=None, robust=None, obj_mods=None,
+                 response=None):
         if precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}")
         self.ref = J.EivJaxLikelihood(static, cosmo_model, early_de_guard=early_de_guard)
@@ -290,6 +330,14 @@ class BatchedLogL:
                     if np.asarray(self.mods[k]).size != self.n_obj:
                         raise ValueError("obj_mods arrays must match the sample")
                     self.mods[k] = jnp.asarray(self.mods[k], dtype=vd)
+        self.resp = None
+        if response is not None:
+            if selection is not None:
+                raise ValueError("response is not implemented with the selection term")
+            if any(np.asarray(response[k]).size != self.n_obj for k in RESPONSE_KEYS):
+                raise ValueError("response arrays must match the sample")
+            self.resp = {k: jnp.asarray(response[k], dtype=bd) for k in RESPONSE_KEYS}
+            self.resp["x0"] = tuple(float(v) for v in response["x0"])
         self.dnodes = None
         if distance_nodes is not None:
             cfg = dict(distance_nodes)
@@ -469,9 +517,15 @@ class BatchedLogL:
         if "kappa" in mv:
             kc = k2_b * jnp.exp(2.0 * mv["kappa"] * self.mods["u_cov"]).astype(bd)
         ratio = beta_b / alpha_b
-        s_ss = ratio * ratio * st2_b + eta2_b + kc * b["var_s"]
-        s_tt = st2_b + kc * b["var_t"]
-        s_st = -ratio * st2_b + kc * b["cov_st"]
+        if self.resp is None:
+            s_ss = ratio * ratio * st2_b + eta2_b + kc * b["var_s"]
+            s_tt = st2_b + kc * b["var_t"]
+            s_st = -ratio * st2_b + kc * b["cov_st"]
+        else:
+            P_ss = ratio * ratio * st2_b + eta2_b
+            sbar, tbar, s_ss, s_tt, s_st = response_moments(
+                sbar, tbar, P_ss, st2_b + 0.0 * P_ss, -ratio * st2_b + 0.0 * P_ss, kc * b["var_s"], kc * b["var_t"],
+                kc * b["cov_st"], self.resp)
         det = s_ss * s_tt - s_st * s_st
         det_ok = jnp.all(det > 0.0)
         det_safe = jnp.where(det > 0.0, det, 1.0)
