@@ -24,7 +24,16 @@ class BinnedChiSquaredResult:
 
 
 def gap_aligned_bins(times, bin_width=365.0, gap_threshold=180.0):
-    """Build annual bins, restarting after the first large seasonal gap."""
+    """Build annual bins, restarting after the first large seasonal gap.
+
+    The bins of the first cluster start half a bin before its first epoch and
+    those after the first gap larger than ``gap_threshold`` half a bin before
+    the first epoch after it. If that restart edge would fall at or before the
+    last epoch of the first cluster (a gap shorter than half a bin), it is put
+    at the middle of the gap instead, so that the edges always increase and
+    no epoch of the first cluster moves into the next bin. Otherwise the edges
+    are unchanged.
+    """
 
     times = np.sort(np.asarray(times, dtype=float))
     if len(times) == 0:
@@ -41,6 +50,8 @@ def gap_aligned_bins(times, bin_width=365.0, gap_threshold=180.0):
             bin_edges.append(start_time)
             start_time += bin_width
         start_time = times[large_gaps[0] + 1] - bin_width / 2.0
+        if start_time <= first_cluster_end:
+            start_time = 0.5 * (first_cluster_end + times[large_gaps[0] + 1])
     else:
         start_time = times[0] - bin_width / 2.0
 
