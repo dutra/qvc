@@ -302,6 +302,9 @@ def test_selection_term_smooth_for_degenerate_objects(setup, lmode):
 
 
 def test_f64_and_mixed_agree_for_degenerate_objects(setup):
+    """Guards the mixed-precision path of the whitened rule (node arrays in float32, per-object algebra in float64)
+    for degenerate covariances: within 2e-3 of float64 per object. It does not discriminate against the previous rule,
+    which also passes on this mock (its spikes depended on the compiled context of the full likelihood)."""
     labels, theta, _, deg, sel = setup
     out = {}
     for prec in ("f64", "mixed"):
@@ -310,3 +313,25 @@ def test_f64_and_mixed_agree_for_degenerate_objects(setup):
         out[prec] = _sel_term(L, L0, theta)
     np.testing.assert_allclose(out["mixed"], out["f64"], rtol=0, atol=2e-3)
 
+
+
+@pytest.mark.parametrize("c", [(0.09 ** 2, 0.21 ** 2, 0.09 * 0.21),  # exactly singular
+                               (0.09 ** 2, 0.21 ** 2, 0.09 * 0.21 * (1 + 1e-9)),  # slightly indefinite
+                               (0.0, 0.21 ** 2, 0.0)])  # no s variance
+def test_finite_value_and_gradient_at_singular_covariance(c):
+    """Singular, slightly indefinite or zero-variance covariance: finite value and finite gradient with respect to
+    the mean and the covariance (reverse mode), and the value equals the one-dimensional integral."""
+    f, ds, dt = _bilinear_probit()
+    m = (-0.05, 0.04)
+
+    def val(p):
+        return _lnI(E._adaptive_gh_log, f, ds, dt, (p[0], p[1]), (p[2], p[3], p[4]))
+    p = jnp.asarray([m[0], m[1], c[0], c[1], c[2]])
+    v, g = jax.value_and_grad(val)(p)
+    assert np.isfinite(float(v)) and float(v) <= 0.0
+    assert np.all(np.isfinite(np.asarray(g))), np.asarray(g)
+    sa, sb = np.sqrt(c[0]), (c[2] / np.sqrt(c[0]) if c[0] > 0 else np.sqrt(c[1]))
+    u = np.linspace(-9, 9, 4001)
+    w = np.exp(-0.5 * u * u) / np.sqrt(2 * np.pi) * (u[1] - u[0])
+    ref = np.log(np.sum(w * np.exp(np.asarray(f(jnp.asarray(m[0] + sa * u), jnp.asarray(m[1] + sb * u))))))
+    assert abs(float(v) - ref) < 2e-3

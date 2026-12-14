@@ -788,6 +788,23 @@ def eiv_intrinsic_x_cov(params):
     return ratio * ratio * st2 + eta2, st2, -ratio * st2
 
 
+def _safe_sqrt(xp, a):
+    """sqrt(max(a, 0)) with a finite gradient at a <= 0 (double where: the same value as sqrt where a > 0, 0 elsewhere,
+    and no inf * 0 on the backward pass of reverse-mode autodiff)."""
+    pos = a > 0.0
+    return xp.where(pos, xp.sqrt(xp.where(pos, a, 1.0)), 0.0)
+
+
+def _chol2(xp, c_ss, c_tt, c_st):
+    """Lower Cholesky factor (l11, l21, l22) of [[c_ss, c_st], [c_st, c_tt]], finite (values and gradients) for a
+    singular or slightly indefinite matrix and for c_ss = 0 (then l21 = 0 and l22 = sqrt(c_tt))."""
+    l11 = _safe_sqrt(xp, c_ss)
+    ok = l11 > 0.0
+    l21 = xp.where(ok, c_st / xp.where(ok, l11, 1.0), 0.0)
+    l22 = _safe_sqrt(xp, c_tt - l21 * l21)
+    return l11, l21, l22
+
+
 def _adaptive_gh_log(xp, f, ms, mt, c_ss, c_tt, c_st, g, lnw, hs, ht, n_iter=None, start=None, nd=None, multistart=None):
     """ln int exp(f(x)) N(x; m, C) dx by adaptive Gauss-Hermite (shared by numpy and JAX; xp = numpy or jax.numpy).
 
@@ -808,9 +825,7 @@ def _adaptive_gh_log(xp, f, ms, mt, c_ss, c_tt, c_st, g, lnw, hs, ht, n_iter=Non
     multistart = EIV_SELECTION_MULTISTART if multistart is None else multistart
     zero = 0.0 * ms
     c_ss, c_tt, c_st = c_ss + zero, c_tt + zero, c_st + zero
-    l11 = xp.sqrt(c_ss)
-    l21 = c_st / l11
-    l22 = xp.sqrt(xp.maximum(c_tt - l21 * l21, 0.0))
+    l11, l21, l22 = _chol2(xp, c_ss, c_tt, c_st)
 
     def to_x(u1, u2):
         return ms + l11 * u1, mt + l21 * u1 + l22 * u2
@@ -860,8 +875,8 @@ def _adaptive_gh_log(xp, f, ms, mt, c_ss, c_tt, c_st, g, lnw, hs, ht, n_iter=Non
         u1, u2 = zero, zero
     if start is not None:  # one more candidate, e.g. the object's own (s_obs, t_obs), which lies where P is not small
         ds_, dt_ = start[0] + zero - ms, start[1] + zero - mt
-        e1 = ds_ / l11
-        ok = l22 > 0.0
+        ok = (l11 > 0.0) & (l22 > 0.0)
+        e1 = ds_ / xp.where(ok, l11, 1.0)
         e2 = (dt_ - l21 * e1) / xp.where(ok, l22, 1.0)
         F_e = xp.where(ok, F(e1, xp.where(ok, e2, 0.0)), -xp.inf)
         use = F_e > F(u1, u2)
@@ -888,9 +903,7 @@ def _adaptive_gh_log(xp, f, ms, mt, c_ss, c_tt, c_st, g, lnw, hs, ht, n_iter=Non
     a11, a22, a12 = 1.0 - k11, 1.0 - k22, -k12
     da = a11 * a22 - a12 * a12
     S11, S22, S12 = a22 / da, a11 / da, -a12 / da  # quadrature covariance in u (eigenvalues in (0, 1])
-    q11 = xp.sqrt(S11)
-    q21 = S12 / q11
-    q22 = xp.sqrt(xp.maximum(S22 - q21 * q21, 0.0))
+    q11, q21, q22 = _chol2(xp, S11, S22, S12)
     # nodes u = u* + Q g, x = m + L u: x = x* + (L Q) g with L Q lower triangular
     xs0, xt0 = to_x(u1, u2)
     r11, r21, r22 = l11 * q11, l21 * q11 + l22 * q21, l22 * q22
@@ -922,9 +935,7 @@ def _gh_2d_log(mean_s, mean_t, c_ss, c_tt, c_st, sel, n_gh, quad=None, start=Non
         a = _adaptive_gh_log(np, f, np.asarray(mean_s, float), np.asarray(mean_t, float), np.asarray(c_ss, float),
                              np.asarray(c_tt, float), np.asarray(c_st, float), g, lnw, sel["ds"], sel["dt"], start=start)
     elif quad == "plain":
-        l11 = np.sqrt(c_ss)
-        l21 = c_st / l11
-        l22 = np.sqrt(np.maximum(c_tt - l21 * l21, 0.0))
+        l11, l21, l22 = _chol2(np, np.asarray(c_ss, float), np.asarray(c_tt, float), np.asarray(c_st, float))
         ex = (Ellipsis, None, None)
         s = mean_s[ex] + np.asarray(l11)[ex] * g[:, None]
         t = mean_t[ex] + np.asarray(l21)[ex] * g[:, None] + np.asarray(l22)[ex] * g[None, :]
