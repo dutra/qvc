@@ -9,6 +9,7 @@ from qvc.hubble.hubble_eiv_lf import (
     EIV_LOG_F_PRIOR,
     eiv_hyper_priors,
     eiv_is_active,
+    eiv_log_f_prior,
 )
 
 AGN_ALPHA_LAMBDA_PARAM = "gamma_alpha_lambda"
@@ -43,12 +44,20 @@ AGN_PIVOT_RULES = (AGN_PIVOT_RULE, AGN_UNROUNDED_PIVOT_RULE, AGN_FIXED_PIVOT_RUL
 WA_OFFCENTER_PRIOR_PROFILE = "wa_offcenter"
 CENTERED_LCDM_PRIOR_PROFILE = "centered_lcdm"
 CENTERED_LCDM_OM01_PRIOR_PROFILE = "centered_lcdm_om01"
+# Same as centered_lcdm_om01 except wa: the DESI dark-energy prior, w0 in [-3, 1] and wa in [-3, 2]
+# (DESI Collaboration 2025, DR2 Results II, arXiv:2503.14738, Sec. VII; DR1 Table 2). Off by default.
+CENTERED_LCDM_OM01_DESI_WA_PRIOR_PROFILE = "centered_lcdm_om01_desi_wa"
+DESI_WA_PRIOR_BOUNDS = (-3.0, 2.0)
 DEFAULT_PRIOR_PROFILE = CENTERED_LCDM_PRIOR_PROFILE
 PRIOR_PROFILE_CHOICES = (
     WA_OFFCENTER_PRIOR_PROFILE,
     CENTERED_LCDM_PRIOR_PROFILE,
     CENTERED_LCDM_OM01_PRIOR_PROFILE,
+    CENTERED_LCDM_OM01_DESI_WA_PRIOR_PROFILE,
 )
+# profiles that use the centered bounds below, and those with Om0 in [0, 1]
+CENTERED_PRIOR_PROFILES = (CENTERED_LCDM_PRIOR_PROFILE, CENTERED_LCDM_OM01_PRIOR_PROFILE, CENTERED_LCDM_OM01_DESI_WA_PRIOR_PROFILE)
+OM01_PRIOR_PROFILES = (CENTERED_LCDM_OM01_PRIOR_PROFILE, CENTERED_LCDM_OM01_DESI_WA_PRIOR_PROFILE)
 CENTERED_LCDM_PRIOR_BOUNDS = {
     "M0_agn": (-26.0, -18.0),
     "w0": (-3.0, 1.0),
@@ -1366,9 +1375,16 @@ def get_model_params(
     prior_profile=DEFAULT_PRIOR_PROFILE,
     eiv_mode="none",
     eiv_free_error_scale=False,
+    eiv_sigma_m_fixed=None,
+    eiv_sigma_m_max=None,
 ):
     prior_profile = normalize_prior_profile(prior_profile)
     eiv_active = eiv_is_active(eiv_mode)
+    if not eiv_active and (eiv_sigma_m_fixed is not None or eiv_sigma_m_max is not None):
+        raise ValueError(
+            "eiv_sigma_m_fixed / eiv_sigma_m_max set the latent-lf magnitude scatter and "
+            "require eiv_mode='latent-lf'."
+        )
     if eiv_active and only_sna:
         raise ValueError("The latent-lf errors-in-variables mode requires AGN data.")
     if only_sna and only_agn:
@@ -1394,7 +1410,7 @@ def get_model_params(
         (
             "M0_agn",
             CENTERED_LCDM_PRIOR_BOUNDS["M0_agn"]
-            if prior_profile in (CENTERED_LCDM_PRIOR_PROFILE, CENTERED_LCDM_OM01_PRIOR_PROFILE)
+            if prior_profile in CENTERED_PRIOR_PROFILES
             else (-26.0, -18.0),
         ),
         ("alpha_agn", (-20,  20.0)),
@@ -1430,7 +1446,7 @@ def get_model_params(
 
         ("H0",       PLANCK_H0_PRIOR if use_planck_h0_prior else (60.0, 80.0)),
         ("Om0", PLANCK_OM0_PRIOR if use_planck_om_prior else
-         (0.0, 1.0) if prior_profile == CENTERED_LCDM_OM01_PRIOR_PROFILE else (0.2, 0.8)),
+         (0.0, 1.0) if prior_profile in OM01_PRIOR_PROFILES else (0.2, 0.8)),
         
     ])
     if not use_alpha_lambda_term:
@@ -1462,7 +1478,7 @@ def get_model_params(
             (
                 "w0",
                 CENTERED_LCDM_PRIOR_BOUNDS["w0"]
-                if prior_profile in (CENTERED_LCDM_PRIOR_PROFILE, CENTERED_LCDM_OM01_PRIOR_PROFILE)
+                if prior_profile in CENTERED_PRIOR_PROFILES
                 else (-3.0, 1.0),
             )
         ])
@@ -1471,13 +1487,15 @@ def get_model_params(
             (
                 "w0",
                 CENTERED_LCDM_PRIOR_BOUNDS["w0"]
-                if prior_profile in (CENTERED_LCDM_PRIOR_PROFILE, CENTERED_LCDM_OM01_PRIOR_PROFILE)
+                if prior_profile in CENTERED_PRIOR_PROFILES
                 else (-3.0, 1.0),
             ),
             (
                 "wa",
-                CENTERED_LCDM_PRIOR_BOUNDS["wa"]
-                if prior_profile in (CENTERED_LCDM_PRIOR_PROFILE, CENTERED_LCDM_OM01_PRIOR_PROFILE)
+                DESI_WA_PRIOR_BOUNDS
+                if prior_profile == CENTERED_LCDM_OM01_DESI_WA_PRIOR_PROFILE
+                else CENTERED_LCDM_PRIOR_BOUNDS["wa"]
+                if prior_profile in CENTERED_PRIOR_PROFILES
                 else (-30, 1),
             ),
         ])
@@ -1495,7 +1513,9 @@ def get_model_params(
         # the population/scatter hyperparameters are appended after all
         # standard parameters so that dropping the trailing columns recovers
         # the standard parameter vector.
-        priors["log_f"] = EIV_LOG_F_PRIOR
+        priors["log_f"] = eiv_log_f_prior(
+            sigma_m_fixed=eiv_sigma_m_fixed, sigma_m_max=eiv_sigma_m_max
+        )
         priors |= OrderedDict(eiv_hyper_priors(free_error_scale=eiv_free_error_scale))
 
     model_labels = list(priors.keys())

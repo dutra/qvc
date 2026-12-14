@@ -94,10 +94,14 @@ from qvc.hubble.hubble_utils import (
 )
 from qvc.hubble.hubble_eiv_lf import (
     EIV_DEFAULT_LF_MODEL,
+    EIV_MODE_LATENT_LF,
     EIV_MODE_NONE,
     EIV_MODES,
+    EIV_TAU_Z_FIXED,
+    EIV_ERR_SCALE_FIXED,
     build_eiv_lf_table,
     eiv_is_active,
+    eiv_log_f_prior,
     normalize_eiv_mode,
 )
 from qvc.hubble.hubble_likelihood import (
@@ -3234,6 +3238,8 @@ def _run_fit_stage(
     eiv_mode=EIV_MODE_NONE,
     eiv_free_error_scale=False,
     eiv_lf_model=None,
+    eiv_sigma_m_fixed=None,
+    eiv_sigma_m_max=None,
 ):
     use_planck_h0_prior = use_planck_h0_prior or disable_ceph_dist_calibration
     (
@@ -3297,6 +3303,8 @@ def _run_fit_stage(
         eiv_mode=eiv_mode,
         eiv_free_error_scale=eiv_free_error_scale,
         eiv_lf_model=eiv_lf_model,
+        eiv_sigma_m_fixed=eiv_sigma_m_fixed,
+        eiv_sigma_m_max=eiv_sigma_m_max,
     )
     display_results_summary(
         flat_samples,
@@ -3487,6 +3495,288 @@ def generate_fresh_completeness_sim_file(
     )
     return str(output_path)
 
+# Compact dynesty blobs (off by default): with QVC_HUBBLE_COMPACT_BLOBS=1 the sampler stores, per saved point, only the
+# rows (dmi, sd(L | m)) of the latent-lf blob as float32, instead of (ones, dmi, sd(L | m)) as float64 (a third of the
+# memory). Only for --eiv-mode latent-lf, where row 0 is identically 1. Unset, empty or 0 keeps the default behavior.
+def _compact_blobs_from_env():
+    raw = os.environ.get("QVC_HUBBLE_COMPACT_BLOBS", "").strip()
+    if raw in ("", "0"):
+        return False
+    if raw == "1":
+        return True
+    raise ValueError(f"QVC_HUBBLE_COMPACT_BLOBS must be unset, 0 or 1, got {raw!r}.")
+
+
+class _CompactBlobLoglike:
+    """Picklable dynesty log-likelihood wrapper: (logl, blob) -> (logl, blob[1:] as float32)."""
+
+    def __init__(self, func):
+        self.func = func
+
+    def __call__(self, theta, **kwargs):
+        logl, blob = self.func(theta, **kwargs)
+        return logl, np.asarray(blob)[1:].astype(np.float32)
+
+
+# Per-quasar blobs recomputed after sampling (off by default). QVC_HUBBLE_BLOBS selects how the per-object values of the
+# likelihood blob (integrals, dmi, sd(L | m)) reach the post-sampling summaries:
+#   unset, empty or "stored": default, dynesty stores the full blob with every saved point (unchanged behavior);
+#   "recompute": dynesty stores NO blob (log-likelihood only, the same values); after sampling the blob function is
+#                re-evaluated, through a worker pool, once at each distinct posterior point that the summaries use (the
+#                equal-weight resampled rows and the highest-weight row), and the summaries (median, 16/84 percentiles,
+#                highest-weight row) are reduced from those values by column chunks, with the same numpy calls on the
+#                same values as the stored path;
+#   "verify":    stores the blobs as by default AND recomputes them, reports whether the two sets of summaries are
+#                bitwise identical, writes both next to the checkpoint (<checkpoint>.blobs_verify.npz) and continues with
+#                the stored values (for checking the recompute path on a real run).
+BLOBS_MODE_STORED = "stored"
+BLOBS_MODE_RECOMPUTE = "recompute"
+BLOBS_MODE_VERIFY = "verify"
+# Recomputed per-object rows are held in memory up to this size, above it in a temporary file next to the checkpoint.
+_RECOMPUTE_IN_MEMORY_MAX_BYTES = 2 * 1024 ** 3
+# Size of one column chunk (equal-weight rows x objects, float64) during the reduction.
+_RECOMPUTE_CHUNK_BYTES = 256 * 1024 ** 2
+
+
+def _blobs_mode_from_env():
+    raw = os.environ.get("QVC_HUBBLE_BLOBS", "").strip()
+    if raw in ("", BLOBS_MODE_STORED):
+        return BLOBS_MODE_STORED
+    if raw in (BLOBS_MODE_RECOMPUTE, BLOBS_MODE_VERIFY):
+        return raw
+    raise ValueError(f"QVC_HUBBLE_BLOBS must be unset, 'stored', 'recompute' or 'verify', got {raw!r}.")
+
+
+class _LoglOnlyLoglike:
+    """Picklable dynesty log-likelihood wrapper: (logl, blob) -> logl, unchanged (for blob=False)."""
+
+    def __init__(self, func):
+        self.func = func
+
+    def __call__(self, theta, **kwargs):
+        return self.func(theta, **kwargs)[0]
+
+
+_RECOMPUTE_WORKER_STATE = {}
+
+
+def _recompute_worker_init(func, kwargs):
+    _RECOMPUTE_WORKER_STATE["func"] = func
+    _RECOMPUTE_WORKER_STATE["kwargs"] = kwargs
+
+
+def _recompute_worker_eval(item):
+    k, theta = item
+    func = _RECOMPUTE_WORKER_STATE["func"]
+    logl, blob = func(theta, **_RECOMPUTE_WORKER_STATE["kwargs"])
+    return k, logl, np.asarray(blob, dtype=float)
+
+
+def _serial_recompute_iter(func, kwargs, items):
+    for k, theta in items:
+        logl, blob = func(theta, **kwargs)
+        yield k, logl, np.asarray(blob, dtype=float)
+
+
+def recompute_blob_summaries(
+    samples,
+    logl,
+    flat_idx,
+    idx_max_weight,
+    *,
+    loglike_func,
+    logl_kwargs,
+    completeness,
+    num_cores=1,
+    store_dir=None,
+    in_memory_max_bytes=_RECOMPUTE_IN_MEMORY_MAX_BYTES,
+    chunk_bytes=_RECOMPUTE_CHUNK_BYTES,
+):
+    """Per-object blob summaries recomputed from posterior points, without the (samples x objects) blob array.
+
+    Returns (integrals_max_w, dmi_max_w, dmi_posterior_median, dmi_posterior_sigma,
+    dmi_selection_sigma_posterior_median, info): the same arrays the stored-blob path takes from results.blob, i.e.
+    integrals and dmi of the highest-weight row idx_max_weight, and the median and half 16-84 width of dmi and the
+    median of sd(L | m) (row 2, only with completeness) over the equal-weight rows flat_idx.
+    loglike_func(theta, **logl_kwargs) must return (logl, blob) with blob of shape (n_rows, N). With num_cores > 1 the
+    evaluations run in a spawn pool that receives loglike_func and logl_kwargs once per worker.
+    """
+    import tempfile
+
+    t_start = perf_counter()
+    flat_idx = np.asarray(flat_idx)
+    idx_max_weight = int(idx_max_weight)
+    uniq, inv = np.unique(flat_idx, return_inverse=True)
+    inv = np.asarray(inv).reshape(-1)
+    hit = int(np.searchsorted(uniq, idx_max_weight))
+    if hit < uniq.size and uniq[hit] == idx_max_weight:
+        eval_idx, k_max = uniq, hit
+    else:
+        eval_idx, k_max = np.append(uniq, idx_max_weight), int(uniq.size)
+    n_eval = int(eval_idx.size)
+    thetas = np.asarray(samples)[eval_idx]
+    logl = np.asarray(logl)
+    n_proc = max(1, int(num_cores))
+    print(
+        f"[blobs recompute] START {n_eval} distinct posterior points (of {flat_idx.size} equal-weight rows and the "
+        f"highest-weight row) on {n_proc} process(es)",
+        flush=True,
+    )
+
+    items = ((k, thetas[k]) for k in range(n_eval))
+    stores = None
+    tmpdir = None
+    integrals_max_w = None
+    logl_mismatch = []
+    n_rows_needed = None
+    n_obj = None
+    pool = None
+    try:
+        if n_proc > 1:
+            pool = multiprocessing.get_context("spawn").Pool(
+                processes=n_proc,
+                initializer=_recompute_worker_init,
+                initargs=(loglike_func, logl_kwargs),
+            )
+            chunksize = max(1, min(16, n_eval // (4 * n_proc)))
+            results_iter = pool.imap_unordered(_recompute_worker_eval, items, chunksize=chunksize)
+        else:
+            results_iter = _serial_recompute_iter(loglike_func, logl_kwargs, items)
+        last_progress = perf_counter()
+        for n_done, (k, logl_k, blob) in enumerate(results_iter, start=1):
+            if stores is None:
+                n_obj = int(blob.shape[-1])
+                need_selection = bool(completeness and blob.ndim == 2 and blob.shape[0] >= 3)
+                n_rows_needed = 2 if need_selection else 1
+                nbytes = n_eval * n_obj * 8 * n_rows_needed
+                if nbytes > int(in_memory_max_bytes):
+                    tmpdir = tempfile.TemporaryDirectory(prefix="qvc_blobs_recompute_", dir=store_dir)
+                    stores = [
+                        np.lib.format.open_memmap(
+                            os.path.join(tmpdir.name, f"row{r}.npy"), mode="w+", dtype=float, shape=(n_eval, n_obj)
+                        )
+                        for r in range(1, n_rows_needed + 1)
+                    ]
+                    where = f"temporary files in {tmpdir.name}"
+                else:
+                    stores = [np.empty((n_eval, n_obj), dtype=float) for _ in range(n_rows_needed)]
+                    where = "memory"
+                print(
+                    f"[blobs recompute] holding {n_rows_needed} row(s) x {n_eval} points x {n_obj} objects float64 "
+                    f"({nbytes / 1024 ** 3:.2f} GiB) in {where}",
+                    flush=True,
+                )
+            if not np.isfinite(logl_k):
+                raise RuntimeError(
+                    f"[blobs recompute] the likelihood is not finite at posterior row {int(eval_idx[k])}; "
+                    "its blob would be a placeholder."
+                )
+            if not (logl_k == logl[eval_idx[k]]):
+                logl_mismatch.append(float(logl_k) - float(logl[eval_idx[k]]))
+            for r, store in enumerate(stores, start=1):
+                store[k] = blob[r]
+            if k == k_max:
+                integrals_max_w = np.array(blob[0], dtype=float)
+            now = perf_counter()
+            if n_done == n_eval or now - last_progress >= 30.0:
+                print(f"[blobs recompute] {n_done}/{n_eval} points; elapsed {now - t_start:.1f} s", flush=True)
+                last_progress = now
+    finally:
+        if pool is not None:
+            pool.close()
+            pool.join()
+    t_eval = perf_counter() - t_start
+
+    dmi_store = stores[0]
+    dmi_max_w = np.array(dmi_store[k_max], dtype=float)
+    dmi_posterior_median = np.empty(n_obj, dtype=float)
+    dmi_posterior_sigma = np.empty(n_obj, dtype=float)
+    dmi_selection_sigma_posterior_median = np.empty(n_obj, dtype=float) if n_rows_needed == 2 else None
+    step = max(1, int(chunk_bytes) // (8 * max(1, flat_idx.size)))
+    for c0 in range(0, n_obj, step):
+        c1 = min(n_obj, c0 + step)
+        vals = np.asarray(dmi_store[:, c0:c1])[inv]
+        dmi_posterior_median[c0:c1] = np.median(vals, axis=0)
+        dmi_posterior_sigma[c0:c1] = 0.5 * (
+            np.percentile(vals, 84, axis=0)
+            - np.percentile(vals, 16, axis=0)
+        )
+        if dmi_selection_sigma_posterior_median is not None:
+            sel = np.asarray(stores[1][:, c0:c1])[inv]
+            dmi_selection_sigma_posterior_median[c0:c1] = np.median(sel, axis=0)
+    del stores, dmi_store
+    if tmpdir is not None:
+        tmpdir.cleanup()
+    t_total = perf_counter() - t_start
+    if logl_mismatch:
+        print(
+            f"[blobs recompute] WARNING: {len(logl_mismatch)}/{n_eval} recomputed log-likelihoods differ from the "
+            f"sampler's (max |diff| {np.max(np.abs(logl_mismatch)):.3e}); the per-object values may differ too.",
+            flush=True,
+        )
+    else:
+        print(f"[blobs recompute] all {n_eval} recomputed log-likelihoods equal the sampler's bit for bit", flush=True)
+    print(
+        f"[blobs recompute] DONE in {t_total:.1f} s (evaluations {t_eval:.1f} s, reduction {t_total - t_eval:.1f} s)",
+        flush=True,
+    )
+    info = dict(n_eval=n_eval, n_logl_mismatch=len(logl_mismatch), seconds_total=t_total, seconds_evaluations=t_eval)
+    return (
+        integrals_max_w,
+        dmi_max_w,
+        dmi_posterior_median,
+        dmi_posterior_sigma,
+        dmi_selection_sigma_posterior_median,
+        info,
+    )
+
+
+_BLOB_SUMMARY_NAMES = (
+    "integrals_max_w",
+    "dmi_max_w",
+    "dmi_posterior_median",
+    "dmi_posterior_sigma",
+    "dmi_selection_sigma_posterior_median",
+)
+
+
+def _report_blobs_verify(checkpoint_file, *, stored, recomputed):
+    """QVC_HUBBLE_BLOBS=verify: compare stored-blob and recomputed summaries, save both next to the checkpoint."""
+    payload = {}
+    all_identical = True
+    for name, a, b in zip(_BLOB_SUMMARY_NAMES, stored, recomputed):
+        if a is None or b is None:
+            same = a is None and b is None
+            print(
+                f"[blobs verify] {name}: stored {'None' if a is None else 'array'}, "
+                f"recomputed {'None' if b is None else 'array'} -> {'same' if same else 'DIFFERENT'}",
+                flush=True,
+            )
+            all_identical &= same
+            continue
+        a = np.asarray(a, dtype=float)
+        b = np.asarray(b, dtype=float)
+        identical = a.shape == b.shape and a.tobytes() == b.tobytes()
+        if a.shape == b.shape:
+            diff = np.abs(a - b)
+            rel = diff / np.maximum(np.abs(a), np.finfo(float).tiny)
+            max_diff, max_rel = float(np.nanmax(diff, initial=0.0)), float(np.nanmax(rel, initial=0.0))
+        else:
+            max_diff = max_rel = np.inf
+        print(
+            f"[blobs verify] {name}: bitwise identical {identical}; max |diff| {max_diff:.3e}; "
+            f"max relative diff {max_rel:.3e}",
+            flush=True,
+        )
+        all_identical &= identical
+        payload[f"stored_{name}"] = a
+        payload[f"recomputed_{name}"] = b
+    out = f"{checkpoint_file}.blobs_verify.npz"
+    np.savez(out, all_identical=bool(all_identical), **payload)
+    print(f"[blobs verify] all summaries bitwise identical: {bool(all_identical)}; both sets saved to {out}", flush=True)
+    return bool(all_identical)
+
+
 def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_LogdetCov,
                       *,
                       agn_pivot_context,
@@ -3529,9 +3819,28 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                       eiv_mode=EIV_MODE_NONE,
                       eiv_free_error_scale=False,
                       eiv_lf_model=None,
+                      eiv_sigma_m_fixed=None,
+                      eiv_sigma_m_max=None,
                       ):
     eiv_mode = normalize_eiv_mode(eiv_mode)
     eiv_active = eiv_is_active(eiv_mode)
+    compact_blobs = _compact_blobs_from_env()
+    if compact_blobs:
+        if normalize_eiv_mode(eiv_mode) != EIV_MODE_LATENT_LF:
+            raise ValueError("QVC_HUBBLE_COMPACT_BLOBS=1 requires --eiv-mode latent-lf (row 0 of the blob is then identically 1).")
+        print("[compact blobs] on: dynesty stores (dmi, sd(L | m)) per saved point as float32; integrals = 1 (latent-lf).")
+    blobs_mode = _blobs_mode_from_env()
+    if blobs_mode != BLOBS_MODE_STORED:
+        if compact_blobs:
+            raise ValueError("QVC_HUBBLE_BLOBS=recompute or verify cannot be combined with QVC_HUBBLE_COMPACT_BLOBS=1.")
+        print(
+            f"[blobs] QVC_HUBBLE_BLOBS={blobs_mode}: "
+            + (
+                "dynesty stores no per-object blob; the per-object summaries are recomputed after sampling."
+                if blobs_mode == BLOBS_MODE_RECOMPUTE
+                else "dynesty stores the blobs and the per-object summaries are also recomputed and compared."
+            )
+        )
     if eiv_active and (only_sna or df_calibrators is not None):
         raise NotImplementedError(
             "--eiv-mode latent-lf requires AGN data and does not support --agn_calibrators."
@@ -3684,7 +3993,41 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
         use_redshift_log_f_term=use_redshift_log_f_term,
         eiv_mode=eiv_mode,
         eiv_free_error_scale=eiv_free_error_scale,
+        eiv_sigma_m_fixed=eiv_sigma_m_fixed,
+        eiv_sigma_m_max=eiv_sigma_m_max,
     )
+    # Optional latent-lf sigma_M settings, passed on (and recorded) only when
+    # set; their bounds are part of prior_bounds_json, which a resume checks.
+    eiv_sigma_m_settings = {
+        key: float(value)
+        for key, value in (
+            ("eiv_sigma_m_fixed", eiv_sigma_m_fixed),
+            ("eiv_sigma_m_max", eiv_sigma_m_max),
+        )
+        if value is not None
+    }
+    if EIV_ERR_SCALE_FIXED is not None:
+        if not eiv_active:
+            raise ValueError("QVC_EIV_ERR_SCALE_FIXED requires --eiv-mode latent-lf.")
+        if eiv_free_error_scale:
+            raise ValueError("QVC_EIV_ERR_SCALE_FIXED cannot be combined with --eiv-free-error-scale.")
+        print(
+            f"[EIV] light-curve error scale fixed at k = {EIV_ERR_SCALE_FIXED:g} (QVC_EIV_ERR_SCALE_FIXED; "
+            "covariance x k^2); not a sampled parameter",
+            flush=True,
+        )
+    if eiv_active and EIV_TAU_Z_FIXED is not None:
+        print(
+            f"[EIV] eiv_tau_z fixed at {EIV_TAU_Z_FIXED:g} (QVC_EIV_TAU_Z_FIXED); "
+            "removed from the sampled parameters",
+            flush=True,
+        )
+    if eiv_sigma_m_settings:
+        print(
+            "[EIV] sigma_M = exp(log_f): "
+            + ", ".join(f"{key}={value:g} mag" for key, value in eiv_sigma_m_settings.items())
+            + f"; log_f bounds {tuple(priors['log_f'])}."
+        )
     prior_bounds_json = canonical_prior_bounds_json(priors)
     n_standard_params = len(
         get_model_params(
@@ -3898,6 +4241,8 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
         else _build_checkpoint_paths(prefix, cosmo_model, only_sna=only_sna, only_agn=only_agn)["single"]
     )
     print(f"Checkpoint file: {checkpoint_file}")
+    if not resume:
+        _refuse_eiv_sigma_m_overwrite(checkpoint_file, eiv_sigma_m_settings)
     n_sne = len(pantheon_data["zHD"]) if "zHD" in pantheon_data else 0
     if only_agn:
         print(f"Starting AGN-only Hubble Fit with {len(agn_data['z'])} AGNs; SN likelihood disabled.")
@@ -4032,6 +4377,13 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                 raise RuntimeError(
                     f"Checkpoint '{checkpoint_file}' eiv_free_error_scale={stored_free} differs from this run."
                 )
+            stored_sigma_m = _stored_eiv_sigma_m_settings(r)
+            if stored_sigma_m != eiv_sigma_m_settings:
+                raise RuntimeError(
+                    f"Checkpoint '{checkpoint_file}' was written with sigma_M settings "
+                    f"{stored_sigma_m or 'none (free)'}; this run uses "
+                    f"{eiv_sigma_m_settings or 'none (free)'}."
+                )
             _LAST_EIV_POSTERIOR.update(
                 checkpoint_file=str(checkpoint_file),
                 hyper_labels=[
@@ -4107,6 +4459,7 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                 logl_kwargs.update(
                     eiv_mode=eiv_mode,
                     eiv_free_error_scale=bool(eiv_free_error_scale),
+                    **eiv_sigma_m_settings,
                 )
             ptform_kwargs = dict(priors=priors, model_labels=model_labels)
             loglike_func = (
@@ -4114,8 +4467,15 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                 if agn_calibrators_data is not None and not only_sna
                 else log_likelihood
             )
-            sampler = DynamicNestedSampler(
-                loglike_func,
+            if compact_blobs:
+                loglike_func = _CompactBlobLoglike(loglike_func)
+            sampler_loglike_func = (
+                _LoglOnlyLoglike(loglike_func) if blobs_mode == BLOBS_MODE_RECOMPUTE else loglike_func
+            )
+            # QVC_HUBBLE_SAMPLER=nuts selects the NUTS adapter (qvc.hubble.hubble_nuts); unset: dynesty, unchanged
+            from qvc.hubble.hubble_nuts import sampler_class_from_env
+            sampler = sampler_class_from_env(DynamicNestedSampler)(
+                sampler_loglike_func,
                 prior_transform_dynesty,
                 ndim,
                 logl_kwargs=logl_kwargs,
@@ -4126,7 +4486,7 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                 pool=pool,
                 queue_size=num_cores,
                 rstate=np.random.default_rng(rng_seed),
-                blob=True
+                blob=(blobs_mode != BLOBS_MODE_RECOMPUTE)
             )
             warm_start = warm_start_flat_samples is not None
             speed_settings = get_dynesty_speed_settings(speed, ndim, warm_start=warm_start)
@@ -4141,7 +4501,7 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                     priors=priors,
                     model_labels=model_labels,
                     nlive=speed_settings["nlive_init"],
-                    loglike_func=loglike_func,
+                    loglike_func=sampler_loglike_func,
                     logl_kwargs=logl_kwargs,
                 )
             else:
@@ -4176,6 +4536,7 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                 use_redshift_log_f_term=use_redshift_log_f_term,
             )
         logZ, logZerr = results.logz[-1], results.logzerr[-1]
+        logZ, logZerr = getattr(sampler, "evidence_override", (logZ, logZerr))  # NUTS: no evidence (NaN)
         print(f"\nBayesian evidence logZ = {logZ:.2f} ± {logZerr:.2f}")
         if logZerr > 1:
             print("Warning: logZ error is large, consider increasing nlive or maxiter.")
@@ -4184,7 +4545,7 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
         samples = results.samples                               # (nsamp, ndim)
         logl    = results.logl                                  # (nsamp,)
         weights = np.exp(results.logwt - results.logz[-1])      # (nsamp,)
-        blobs   = results.blob                                 # (nsamp, nobj) if blob=True
+        blobs   = results.blob if blobs_mode != BLOBS_MODE_RECOMPUTE else None  # (nsamp, nobj) if blob=True
 
         # Keep equal-weight resampling
         idx = np.arange(weights.size)
@@ -4197,7 +4558,7 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                 rstate=np.random.default_rng(int(rng_seed) + 1),
             )
         flat_samples = samples[flat_idx]
-        flat_blobs   = blobs[flat_idx]
+        flat_blobs   = blobs[flat_idx] if blobs is not None else None
         eiv_hyper_labels_run = list(model_labels[n_standard_params:])
         eiv_hyper_samples = flat_samples[:, n_standard_params:]
         if eiv_active:
@@ -4219,22 +4580,59 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
         #     return None, flat_samples, model_labels, None, logZ, logZerr
 
         # --- safety checks ---
-        if blobs is None:
+        if blobs is None and blobs_mode != BLOBS_MODE_RECOMPUTE:
             raise RuntimeError("results.blobs is None. Did you run with blob=True and return (logl, blob)?")
     
         # ===== Highest posterior weight (MAP-ish) sample =====
         idx_max_weight = np.argmax(weights)
-        integrals_max_w = blobs[idx_max_weight,:][0]  # this is integrals for that sample, shape: (nobj,)
-        dmi_max_w = blobs[idx_max_weight,:][1]  # this is dmi for that sample, shape: (nobj,)
-        dmi_posterior_median = np.median(flat_blobs[:, 1, :], axis=0)
-        dmi_posterior_sigma = 0.5 * (
-            np.percentile(flat_blobs[:, 1, :], 84, axis=0)
-            - np.percentile(flat_blobs[:, 1, :], 16, axis=0)
-        )
-        if completeness and flat_blobs.ndim == 3 and flat_blobs.shape[1] >= 3:
-            dmi_selection_sigma_posterior_median = np.median(flat_blobs[:, 2, :], axis=0)
+        if blobs_mode != BLOBS_MODE_STORED:
+            recomputed_blob_summaries = recompute_blob_summaries(
+                samples,
+                logl,
+                flat_idx,
+                idx_max_weight,
+                loglike_func=loglike_func,
+                logl_kwargs=logl_kwargs,
+                completeness=completeness,
+                num_cores=num_cores,
+                store_dir=os.path.dirname(os.path.abspath(checkpoint_file)),
+            )
+        if blobs_mode == BLOBS_MODE_RECOMPUTE:
+            (
+                integrals_max_w,
+                dmi_max_w,
+                dmi_posterior_median,
+                dmi_posterior_sigma,
+                dmi_selection_sigma_posterior_median,
+                _,
+            ) = recomputed_blob_summaries
+        elif not compact_blobs:
+            integrals_max_w = blobs[idx_max_weight,:][0]  # this is integrals for that sample, shape: (nobj,)
+            dmi_max_w = blobs[idx_max_weight,:][1]  # this is dmi for that sample, shape: (nobj,)
+            dmi_posterior_median = np.median(flat_blobs[:, 1, :], axis=0)
+            dmi_posterior_sigma = 0.5 * (
+                np.percentile(flat_blobs[:, 1, :], 84, axis=0)
+                - np.percentile(flat_blobs[:, 1, :], 16, axis=0)
+            )
+            if completeness and flat_blobs.ndim == 3 and flat_blobs.shape[1] >= 3:
+                dmi_selection_sigma_posterior_median = np.median(flat_blobs[:, 2, :], axis=0)
+            else:
+                dmi_selection_sigma_posterior_median = None
         else:
-            dmi_selection_sigma_posterior_median = None
+            # compact layout: rows (dmi, sd(L | m)) in float32; the latent-lf integrals row is identically 1
+            dmi_flat = np.asarray(flat_blobs[:, 0, :], dtype=float)
+            integrals_max_w = np.ones(blobs.shape[-1], dtype=float)
+            dmi_max_w = np.asarray(blobs[idx_max_weight, 0, :], dtype=float)
+            dmi_posterior_median = np.median(dmi_flat, axis=0)
+            dmi_posterior_sigma = 0.5 * (
+                np.percentile(dmi_flat, 84, axis=0)
+                - np.percentile(dmi_flat, 16, axis=0)
+            )
+            del dmi_flat
+            if completeness and flat_blobs.ndim == 3 and flat_blobs.shape[1] >= 2:
+                dmi_selection_sigma_posterior_median = np.median(np.asarray(flat_blobs[:, 1, :], dtype=float), axis=0)
+            else:
+                dmi_selection_sigma_posterior_median = None
         
         print("\nHighest-weight (posterior) sample:")
         print("  idx:", idx_max_weight)
@@ -4250,11 +4648,23 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
         neff = (weights.sum()**2) / (weights**2).sum()
         print("\nDynesty results stats:")
         print("  samples shape:", samples.shape)
-        print("  blobs shape:", blobs.shape)
+        print("  blobs shape:", None if blobs is None else blobs.shape)
         print("  weights max:", float(weights.max()))
         print("  effective samples (ESS):", float(neff))
         print("  resampled samples shape:", flat_samples.shape)
-        print("  resampled blobs shape:", flat_blobs.shape)
+        print("  resampled blobs shape:", None if flat_blobs is None else flat_blobs.shape)
+        if blobs_mode == BLOBS_MODE_VERIFY:
+            _report_blobs_verify(
+                checkpoint_file,
+                stored=(
+                    integrals_max_w,
+                    dmi_max_w,
+                    dmi_posterior_median,
+                    dmi_posterior_sigma,
+                    dmi_selection_sigma_posterior_median,
+                ),
+                recomputed=recomputed_blob_summaries[:5],
+            )
         
         print("1 sigma scatter on HD (magnitudes)")
         median_params = dict(zip(model_labels, median_samples))
@@ -4359,6 +4769,9 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
             checkpoint_payload.update(
                 eiv_mode=eiv_mode,
                 eiv_free_error_scale=bool(eiv_free_error_scale),
+                **eiv_sigma_m_settings,
+                **({} if EIV_TAU_Z_FIXED is None else {"eiv_tau_z_fixed": float(EIV_TAU_Z_FIXED)}),
+                **({} if EIV_ERR_SCALE_FIXED is None else {"eiv_err_scale_fixed": float(EIV_ERR_SCALE_FIXED)}),
                 eiv_hyper_labels=np.asarray(eiv_hyper_labels_run, dtype=str),
                 eiv_hyper_samples=np.asarray(eiv_hyper_samples, dtype=float),
                 eiv_full_prior_bounds_json=prior_bounds_json,
@@ -4367,6 +4780,7 @@ def run_mcmc_pipeline(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_
                     "eiv_mode=none runs"
                 ),
             )
+        checkpoint_payload.update(getattr(sampler, "checkpoint_extra", {}))  # NUTS chains and diagnostics; dynesty: none
         save_chains(checkpoint_file, **checkpoint_payload)
 
         # Bin dmi in redshift
@@ -4477,6 +4891,43 @@ EIV_SKIPPED_FORWARD_PRODUCTS = (
     "L2500/M2500 predicted-vs-actual, sigma-tau and residual diagnostics built on forward-model errors and dmi",
     "alpha_OX residual panels and debias-impact / redshift-bin summaries",
 )
+
+
+EIV_SIGMA_M_CHECKPOINT_KEYS = ("eiv_sigma_m_fixed", "eiv_sigma_m_max")
+
+
+def _stored_eiv_sigma_m_settings(results):
+    """The latent-lf sigma_M settings a checkpoint was written with ({} = free)."""
+    return {
+        key: float(np.asarray(results[key]).reshape(()))
+        for key in EIV_SIGMA_M_CHECKPOINT_KEYS
+        if key in results
+    }
+
+
+def _refuse_eiv_sigma_m_overwrite(checkpoint_file, eiv_sigma_m_settings):
+    """Refuse a fresh run that would overwrite a checkpoint of another sigma_M setting.
+
+    The checkpoint path depends only on --prefix and the model, so a run
+    without --resume replaces whatever is there. Checkpoints written without
+    the sigma_M options (all earlier ones) never hold the keys, so runs with
+    the options off behave as before over them.
+    """
+    if not os.path.exists(checkpoint_file):
+        return
+    try:
+        with h5py.File(checkpoint_file, "r") as handle:
+            stored = _stored_eiv_sigma_m_settings(
+                {key: handle[key][()] for key in EIV_SIGMA_M_CHECKPOINT_KEYS if key in handle}
+            )
+    except OSError:
+        return
+    if stored != dict(eiv_sigma_m_settings):
+        raise RuntimeError(
+            f"Checkpoint '{checkpoint_file}' holds a completed run with sigma_M settings "
+            f"{stored or 'none (free)'}; this run uses {dict(eiv_sigma_m_settings) or 'none (free)'} "
+            "and would overwrite it. Use a different --prefix, or remove that checkpoint."
+        )
 
 
 def _run_single_eiv_plots(
@@ -4591,7 +5042,9 @@ def run_single(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_LogdetC
                agn_xray_counts=None,
                eiv_mode=EIV_MODE_NONE,
                eiv_free_error_scale=False,
-               eiv_lf_model=None):
+               eiv_lf_model=None,
+               eiv_sigma_m_fixed=None,
+               eiv_sigma_m_max=None):
     if eiv_lf_model is None:
         eiv_lf_model = completeness_lf_model
     if only_sna:
@@ -5016,6 +5469,8 @@ def run_single(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_LogdetC
                 eiv_mode=eiv_mode,
                 eiv_free_error_scale=eiv_free_error_scale,
                 eiv_lf_model=eiv_lf_model,
+                eiv_sigma_m_fixed=eiv_sigma_m_fixed,
+                eiv_sigma_m_max=eiv_sigma_m_max,
             )
             posterior_sample_indices_pass1 = (
                 _completeness_replay_sample_indices(
@@ -5390,6 +5845,8 @@ def run_single(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_LogdetC
         eiv_mode=eiv_mode,
         eiv_free_error_scale=eiv_free_error_scale,
         eiv_lf_model=eiv_lf_model,
+        eiv_sigma_m_fixed=eiv_sigma_m_fixed,
+        eiv_sigma_m_max=eiv_sigma_m_max,
     )
     if apply_two_pass_sigma_clip:
         _write_stage_checkpoint(
@@ -6842,6 +7299,10 @@ def render_hubble_mode_table(args):
             if args.fit_redshift_log_f_term
             else "constant log_f"
         )
+        if getattr(args, "eiv_sigma_m_fixed", None) is not None:
+            intrinsic_scatter += f"; latent-lf sigma_M fixed at {args.eiv_sigma_m_fixed:g} mag"
+        elif getattr(args, "eiv_sigma_m_max", None) is not None:
+            intrinsic_scatter += f"; latent-lf sigma_M <= {args.eiv_sigma_m_max:g} mag"
         pivot_rule = (
             "exact log-space medians"
             if getattr(args, "disable_pivot_rounding", False)
@@ -7225,6 +7686,34 @@ if __name__ == "__main__":
         help="With --eiv-mode latent-lf, sample a global scale of the light-curve covariance.",
     )
     parser.add_argument(
+        "--eiv-sigma-m-fixed",
+        type=float,
+        default=None,
+        metavar="MAG",
+        help=(
+            "With --eiv-mode latent-lf, fix the magnitude scatter at fixed regressors "
+            "sigma_M = exp(log_f) at this value (mag): log_f stays in the parameter "
+            "vector with a point prior at ln MAG, as H0 does with --fixed_h0, so "
+            "every sample and optimiser step has that value. Default: free in "
+            "[0.01, 1.5] mag. The data cannot separate sigma_M from the regressor "
+            "scatter eta, so this fixes the split. MAG must lie in [0.01, 1.5]. "
+            "A run without --resume refuses to overwrite a checkpoint written "
+            "with other sigma_M settings under the same --prefix."
+        ),
+    )
+    parser.add_argument(
+        "--eiv-sigma-m-max",
+        type=float,
+        default=None,
+        metavar="MAG",
+        help=(
+            "With --eiv-mode latent-lf, upper bound on sigma_M (mag): log_f is sampled "
+            "in [ln 0.01, ln MAG] instead of [ln 0.01, ln 1.5]. MAG must lie in "
+            "(0.01, 1.5]. Combined with --eiv-sigma-m-fixed, the fixed value must "
+            "not exceed it."
+        ),
+    )
+    parser.add_argument(
         "--fit_alpha_lambda_term",
         action="store_true",
         default=False,
@@ -7426,6 +7915,15 @@ if __name__ == "__main__":
             "backend, --light-curve-uncertainty-mode covariance, "
             "--selection-attenuation-mode fixed-offset, completeness enabled "
             "(no --disable_completeness), AGN data and no --agn_calibrators."
+        )
+    if args.eiv_sigma_m_fixed is not None or args.eiv_sigma_m_max is not None:
+        if not eiv_is_active(args.eiv_mode):
+            raise ValueError(
+                "--eiv-sigma-m-fixed / --eiv-sigma-m-max require --eiv-mode latent-lf."
+            )
+        # Validates the values and their consistency before any data is loaded.
+        eiv_log_f_prior(
+            sigma_m_fixed=args.eiv_sigma_m_fixed, sigma_m_max=args.eiv_sigma_m_max
         )
     if args.use_jax and args.light_curve_uncertainty_mode != "covariance":
         raise NotImplementedError(
@@ -7826,7 +8324,9 @@ if __name__ == "__main__":
                 df_agn_completeness_parent=df_agn_completeness_parent,
                 agn_pivot_context=agn_pivot_context,
                 eiv_mode=args.eiv_mode,
-                eiv_free_error_scale=args.eiv_free_error_scale)
+                eiv_free_error_scale=args.eiv_free_error_scale,
+                eiv_sigma_m_fixed=args.eiv_sigma_m_fixed,
+                eiv_sigma_m_max=args.eiv_sigma_m_max)
             samples_joint, model_labels, dm_interp, logZ_joint, logZerr_joint, debiased_residuals, age, age_err = r
             cosmo_models_dict[cosmo_model] = summarize_single_cosmo_result(
                 samples_joint,
