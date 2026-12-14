@@ -25,6 +25,20 @@ REPO = Path(__file__).resolve().parents[1]
 RA = {"A": 10.5, "B": 359.0}
 
 
+def _fake_read_parquet(frames):
+    """pd.read_parquet stand-in over in-memory frames, applying the ("column", "in", values) row
+    filters that concat_light_curves passes when it reads only the requested objects."""
+
+    def read(path, filters=None):
+        frame = frames[str(path).rsplit("/", 1)[-1]].copy()
+        for column, op, values in filters or ():
+            assert op == "in", op
+            frame = frame[frame[column].isin(values)]
+        return frame
+
+    return read
+
+
 def _cells():
     return pd.DataFrame(
         {
@@ -127,7 +141,7 @@ def _fake_inputs(monkeypatch):
         return path
 
     monkeypatch.setattr(multiband_generate_lc, "resolve_qvc_data_path", fake_resolve)
-    monkeypatch.setattr(multiband_generate_lc.pd, "read_parquet", lambda path: frames[str(path).rsplit("/", 1)[-1]].copy())
+    monkeypatch.setattr(multiband_generate_lc.pd, "read_parquet", _fake_read_parquet(frames))
 
 
 def _assert_same(a, b):
@@ -328,7 +342,7 @@ def _install(monkeypatch, sdss_rows, *, ps1_rows=(), ztf_rows=()):
         return path
 
     monkeypatch.setattr(multiband_generate_lc, "resolve_qvc_data_path", fake_resolve)
-    monkeypatch.setattr(multiband_generate_lc.pd, "read_parquet", lambda path: frames[str(path).rsplit("/", 1)[-1]].copy())
+    monkeypatch.setattr(multiband_generate_lc.pd, "read_parquet", _fake_read_parquet(frames))
 
 
 CLOUDY_NIGHT = 51001
