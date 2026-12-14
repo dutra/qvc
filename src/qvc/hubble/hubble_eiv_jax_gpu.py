@@ -447,8 +447,10 @@ class BatchedLogL:
         v1 = a1 + fu * (b1 - a1)
         return v0 + self.b["row_f"][:, None] * (v1 - v0)
 
-    def per_object(self, theta):
-        """Per-object ln p (dtype bd) and the validity flag, for one parameter point theta (ndim,)."""
+    def node_terms(self, theta):
+        """Per-object, per-node terms of the likelihood at theta: lnprior (N, nodes; unnormalized ln of h_ij), the conditional
+        mean (sbar, tbar) of the observed (s, t) and its covariance (s_ss, s_tt, s_st per object), after every switch, plus
+        what the selection term needs. Used by per_object and by catalog-level simulations."""
         vd, bd = self.vd, self.bd
         p = self._params(theta.astype(vd))
         mu, sigma_lens, sigma_mu_z = self._distance_terms(p)
@@ -526,6 +528,18 @@ class BatchedLogL:
             sbar, tbar, s_ss, s_tt, s_st = response_moments(
                 sbar, tbar, P_ss, st2_b + 0.0 * P_ss, -ratio * st2_b + 0.0 * P_ss, kc * b["var_s"], kc * b["var_t"],
                 kc * b["cov_st"], self.resp)
+        return dict(lnprior=lnprior, sbar=sbar, tbar=tbar, s_ss=s_ss, s_tt=s_tt, s_st=s_st, offs=offs, cM=cM, cP=cP,
+                    alpha=alpha, alpha_b=alpha_b, beta_b=beta_b, tau0_b=tau0_b, tau_l_b=tau_l_b, tau_z_b=tau_z_b, st2_b=st2_b,
+                    eta2_b=eta2_b, k2_b=k2_b, p=p)
+
+    def per_object(self, theta):
+        """Per-object ln p (dtype bd) and the validity flag, for one parameter point theta (ndim,)."""
+        t = self.node_terms(theta)
+        lnprior, sbar, tbar, s_ss, s_tt, s_st = (t[k] for k in ("lnprior", "sbar", "tbar", "s_ss", "s_tt", "s_st"))
+        offs, cM, cP, alpha, p = t["offs"], t["cM"], t["cP"], t["alpha"], t["p"]
+        alpha_b, beta_b, tau0_b, tau_l_b, tau_z_b, st2_b, eta2_b, k2_b = (t[k] for k in (
+            "alpha_b", "beta_b", "tau0_b", "tau_l_b", "tau_z_b", "st2_b", "eta2_b", "k2_b"))
+        b = self.b
         det = s_ss * s_tt - s_st * s_st
         det_ok = jnp.all(det > 0.0)
         det_safe = jnp.where(det > 0.0, det, 1.0)
