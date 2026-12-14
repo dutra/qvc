@@ -789,8 +789,6 @@ def eiv_intrinsic_x_cov(params):
 
 
 def _adaptive_gh_log(xp, f, ms, mt, c_ss, c_tt, c_st, g, lnw, hs, ht, n_iter=None, start=None, nd=None, multistart=None):
-    n_iter = EIV_SELECTION_NEWTON if n_iter is None else n_iter
-    multistart = EIV_SELECTION_MULTISTART if multistart is None else multistart
     """ln int exp(f(x)) N(x; m, C) dx by adaptive Gauss-Hermite (shared by numpy and JAX; xp = numpy or jax.numpy).
 
     The mode x* of f(x) + ln N(x; m, C) is found by Newton iterations from m with the Hessian of f from central
@@ -798,13 +796,32 @@ def _adaptive_gh_log(xp, f, ms, mt, c_ss, c_tt, c_st, g, lnw, hs, ht, n_iter=Non
     applied on N(x; x*, S), S = (C^-1 - H)^-1, to the ratio exp(f) N(x; m, C) / N(x; x*, S).  With f constant this
     reduces to plain Gauss-Hermite on N(m, C); it stays accurate when m lies deep in the low-P tail, where most of the
     integral comes from the far tail of N(m, C).
+
+    All of the algebra is done in the whitened coordinates u of x = m + L u (L the lower Cholesky factor of C), where
+    the Gaussian is N(0, I), the Newton matrix is I - L^T H L (>= I) and the quadrature covariance (I - L^T H L)^-1
+    has eigenvalues in (0, 1]. C^-1 and det C never appear, so a nearly singular C (an (s, t) error ellipse with
+    correlation close to +-1) is as well conditioned as any other; a singular C reduces to the one-dimensional
+    integral along its line. In exact arithmetic this is the same rule as in x (same Newton path, same nodes
+    x* + chol(S) g, same weights).
     """
+    n_iter = EIV_SELECTION_NEWTON if n_iter is None else n_iter
+    multistart = EIV_SELECTION_MULTISTART if multistart is None else multistart
     zero = 0.0 * ms
     c_ss, c_tt, c_st = c_ss + zero, c_tt + zero, c_st + zero
-    det = c_ss * c_tt - c_st * c_st
-    p_ss, p_tt, p_st = c_tt / det, c_ss / det, -c_st / det
+    l11 = xp.sqrt(c_ss)
+    l21 = c_st / l11
+    l22 = xp.sqrt(xp.maximum(c_tt - l21 * l21, 0.0))
 
-    def derivs(s, t):
+    def to_x(u1, u2):
+        return ms + l11 * u1, mt + l21 * u1 + l22 * u2
+
+    def F(u1, u2):  # f(x(u)) + ln N(u; 0, I) up to a constant
+        s, t = to_x(u1, u2)
+        return f(s, t) - 0.5 * (u1 * u1 + u2 * u2)
+
+    def derivs(u1, u2):
+        """Gradient and clipped (negative semi-definite) Hessian of f at x(u) by central differences in x, mapped to u."""
+        s, t = to_x(u1, u2)
         f0 = f(s, t)
         fsp, fsm, ftp, ftm = f(s + hs, t), f(s - hs, t), f(s, t + ht), f(s, t - ht)
         fpp, fpm, fmp, fmm = f(s + hs, t + ht), f(s + hs, t - ht), f(s - hs, t + ht), f(s - hs, t - ht)
@@ -814,92 +831,84 @@ def _adaptive_gh_log(xp, f, ms, mt, c_ss, c_tt, c_st, g, lnw, hs, ht, n_iter=Non
         htt = xp.minimum((ftp - 2.0 * f0 + ftm) / (ht * ht), 0.0)
         lim = xp.sqrt(hss * htt)
         hst = xp.clip((fpp - fpm - fmp + fmm) / (4.0 * hs * ht), -lim, lim)
-        return gs, gt, hss, htt, hst
+        # L^T g and L^T H L (L = [[l11, 0], [l21, l22]])
+        g1, g2 = l11 * gs + l21 * gt, l22 * gt
+        k11 = l11 * l11 * hss + 2.0 * l11 * l21 * hst + l21 * l21 * htt
+        k12 = l22 * (l11 * hst + l21 * htt)
+        k22 = l22 * l22 * htt
+        return g1, g2, k11, k12, k22
 
-    # start: the best of m and the n x n Gauss-Hermite nodes of N(m, C) (spread to about +-4.5 sd for n = 9) by
-    # F(x) = f(x) - (x - m) C^-1 (x - m) / 2; this finds the mode when f is flat around m (a plateau of ln P) and
-    # the bulk of P x N lies further out, where Newton steps from m alone would not move
-    l11 = xp.sqrt(c_ss)
-    l21 = c_st / l11
-    l22 = xp.sqrt(xp.maximum(c_tt - l21 * l21, 0.0))
     ex = (Ellipsis, None, None)
     # node-level arrays (n x n per object) optionally in a lower dtype nd (GPU float32); per-object algebra stays
     cv = (lambda a: a) if nd is None else (lambda a: a.astype(nd))
     gn, lnwn = cv(g), cv(lnw)
+    # start: the best of m and the n x n Gauss-Hermite nodes of N(m, C) (u = node, spread to about +-4.5 sd for
+    # n = 9) by F; this finds the mode when f is flat around m (a plateau of ln P) and the bulk of P x N lies
+    # further out, where Newton steps from m alone would not move
     if multistart:
         cs = cv(ms)[ex] + cv(l11)[ex] * gn[:, None] + 0.0 * gn[None, :]
         ct = cv(mt)[ex] + cv(l21)[ex] * gn[:, None] + cv(l22)[ex] * gn[None, :]
         cf = f(cs, ct) - 0.5 * (gn[:, None] ** 2 + gn[None, :] ** 2)
         cf = cf.reshape(cf.shape[:-2] + (-1,))
-        k = xp.argmax(cf, axis=-1)[..., None]
-        best = xp.take_along_axis(cf, k, axis=-1)[..., 0]
-        s0 = xp.take_along_axis(cs.reshape(cf.shape), k, axis=-1)[..., 0]
-        t0 = xp.take_along_axis(ct.reshape(cf.shape), k, axis=-1)[..., 0]
+        k = xp.argmax(cf, axis=-1)
+        best = xp.take_along_axis(cf, k[..., None], axis=-1)[..., 0]
+        n = g.shape[0]
         f_m = f(ms + zero, mt + zero)
         use = best > f_m
-        s, t = xp.where(use, s0, ms + zero), xp.where(use, t0, mt + zero)
+        u1, u2 = xp.where(use, g[k // n], zero), xp.where(use, g[k % n], zero)
     else:
-        s, t = ms + zero, mt + zero
+        u1, u2 = zero, zero
     if start is not None:  # one more candidate, e.g. the object's own (s_obs, t_obs), which lies where P is not small
-        es, et = start[0] + zero, start[1] + zero
-        def F0(a, b):
-            da_, db_ = a - ms, b - mt
-            return f(a, b) - 0.5 * (p_ss * da_ * da_ + 2.0 * p_st * da_ * db_ + p_tt * db_ * db_)
-        use = F0(es, et) > F0(s, t)
-        s, t = xp.where(use, es, s), xp.where(use, et, t)
+        ds_, dt_ = start[0] + zero - ms, start[1] + zero - mt
+        e1 = ds_ / l11
+        ok = l22 > 0.0
+        e2 = (dt_ - l21 * e1) / xp.where(ok, l22, 1.0)
+        F_e = xp.where(ok, F(e1, xp.where(ok, e2, 0.0)), -xp.inf)
+        use = F_e > F(u1, u2)
+        u1, u2 = xp.where(use, e1, u1), xp.where(use, xp.where(ok, e2, 0.0), u2)
     for _ in range(int(n_iter)):
-        gs, gt, hss, htt, hst = derivs(s, t)
-        a_ss, a_tt, a_st = p_ss - hss, p_tt - htt, p_st - hst
-        ds_, dt_ = s - ms, t - mt
-        Gs = gs - (p_ss * ds_ + p_st * dt_)
-        Gt = gt - (p_st * ds_ + p_tt * dt_)
-        da = a_ss * a_tt - a_st * a_st
-        us = (a_tt * Gs - a_st * Gt) / da
-        ut = (-a_st * Gs + a_ss * Gt) / da
-        # Newton step with a backtracking choice among step fractions 1, 1/2, 1/4, 1/8 (and 0): the best value of
-        # F(x) = f(x) - (x - m) C^-1 (x - m) / 2.  Unbounded length: where ln P is linear the mode is reached at once.
-        def F(a, b):
-            da_, db_ = a - ms, b - mt
-            return f(a, b) - 0.5 * (p_ss * da_ * da_ + 2.0 * p_st * da_ * db_ + p_tt * db_ * db_)
-        best_s, best_t, best_f = s, t, F(s, t)
+        g1, g2, k11, k12, k22 = derivs(u1, u2)
+        a11, a22, a12 = 1.0 - k11, 1.0 - k22, -k12  # I - L^T H L (positive definite, >= I)
+        G1, G2 = g1 - u1, g2 - u2
+        da = a11 * a22 - a12 * a12
+        v1 = (a22 * G1 - a12 * G2) / da
+        v2 = (-a12 * G1 + a11 * G2) / da
+        # Newton step with a backtracking choice among step fractions 1, 1/2, 1/4 (and 0): the best value of F.
+        # Unbounded length: where ln P is linear the mode is reached at once.
+        best_1, best_2, best_f = u1, u2, F(u1, u2)
         for frac in (1.0, 0.5, 0.25):
-            cs, ct = s + frac * us, t + frac * ut
-            cf = F(cs, ct)
-            better = cf > best_f
-            best_s = xp.where(better, cs, best_s)
-            best_t = xp.where(better, ct, best_t)
-            best_f = xp.where(better, cf, best_f)
-        s, t = best_s, best_t
-    _, _, hss, htt, hst = derivs(s, t)
-    a_ss, a_tt, a_st = p_ss - hss, p_tt - htt, p_st - hst
-    da = a_ss * a_tt - a_st * a_st
-    S_ss, S_tt, S_st = a_tt / da, a_ss / da, -a_st / da
-    l11 = xp.sqrt(S_ss)
-    l21 = S_st / l11
-    l22 = xp.sqrt(xp.maximum(S_tt - l21 * l21, 0.0))
-    ex = (Ellipsis, None, None)
-    xs = cv(s)[ex] + cv(l11)[ex] * gn[:, None]
-    xt = cv(t)[ex] + cv(l21)[ex] * gn[:, None] + cv(l22)[ex] * gn[None, :]
-    # (x - m)^T C^-1 (x - m) at x = x* + L_S g, expanded per object (float64) so that the node-level part is well
-    # conditioned in float32: q0 + 2 v.g + g^T M g, d0 = x* - m, v = L_S^T C^-1 d0, M = L_S^T C^-1 L_S
-    d0s, d0t = s - ms, t - mt
-    w_s = p_ss * d0s + p_st * d0t
-    w_t = p_st * d0s + p_tt * d0t
-    q0 = d0s * w_s + d0t * w_t
-    v1 = l11 * w_s + l21 * w_t
-    v2 = l22 * w_t
-    pl1_s, pl1_t = p_ss * l11 + p_st * l21, p_st * l11 + p_tt * l21  # C^-1 L_S[:, 0]
-    pl2_s, pl2_t = p_st * l22, p_tt * l22  # C^-1 L_S[:, 1]
-    M11 = l11 * pl1_s + l21 * pl1_t
-    M12 = l11 * pl2_s + l21 * pl2_t
-    M22 = l22 * pl2_t
-    const = -0.5 * q0 - 0.5 * xp.log(det) - 0.5 * xp.log(da)
+            c1, c2 = u1 + frac * v1, u2 + frac * v2
+            cf_ = F(c1, c2)
+            better = cf_ > best_f
+            best_1 = xp.where(better, c1, best_1)
+            best_2 = xp.where(better, c2, best_2)
+            best_f = xp.where(better, cf_, best_f)
+        u1, u2 = best_1, best_2
+    _, _, k11, k12, k22 = derivs(u1, u2)
+    a11, a22, a12 = 1.0 - k11, 1.0 - k22, -k12
+    da = a11 * a22 - a12 * a12
+    S11, S22, S12 = a22 / da, a11 / da, -a12 / da  # quadrature covariance in u (eigenvalues in (0, 1])
+    q11 = xp.sqrt(S11)
+    q21 = S12 / q11
+    q22 = xp.sqrt(xp.maximum(S22 - q21 * q21, 0.0))
+    # nodes u = u* + Q g, x = m + L u: x = x* + (L Q) g with L Q lower triangular
+    xs0, xt0 = to_x(u1, u2)
+    r11, r21, r22 = l11 * q11, l21 * q11 + l22 * q21, l22 * q22
+    xs = cv(xs0)[ex] + cv(r11)[ex] * gn[:, None]
+    xt = cv(xt0)[ex] + cv(r21)[ex] * gn[:, None] + cv(r22)[ex] * gn[None, :]
+    # ln N(u; 0, I) - ln N(u; u*, S_u) = -|u|^2 / 2 + |g|^2 / 2 + ln det Q, |u|^2 = |u*|^2 + 2 (Q^T u*).g + g^T Q^T Q g,
+    # expanded per object (float64) so that the node-level part is well conditioned in float32
+    w1 = q11 * u1 + q21 * u2
+    w2 = q22 * u2
+    M11 = q11 * q11 + q21 * q21
+    M12 = q21 * q22
+    M22 = q22 * q22
+    const = -0.5 * (u1 * u1 + u2 * u2) + xp.log(q11) + xp.log(q22)
     ga, gb = gn[:, None], gn[None, :]
-    quad = (2.0 * (cv(v1)[ex] * ga + cv(v2)[ex] * gb) + cv(M11)[ex] * ga * ga + 2.0 * cv(M12)[ex] * ga * gb
+    quad = (2.0 * (cv(w1)[ex] * ga + cv(w2)[ex] * gb) + cv(M11)[ex] * ga * ga + 2.0 * cv(M12)[ex] * ga * gb
             + cv(M22)[ex] * gb * gb)
     ln_ratio = cv(const)[ex] - 0.5 * quad + 0.5 * (ga ** 2 + gb ** 2)
-    g, lnw = gn, lnwn
-    return f(xs, xt) + ln_ratio + lnw[:, None] + lnw[None, :]
+    return f(xs, xt) + ln_ratio + lnwn[:, None] + lnwn[None, :]
 
 
 def _gh_2d_log(mean_s, mean_t, c_ss, c_tt, c_st, sel, n_gh, quad=None, start=None):
@@ -924,7 +933,8 @@ def _gh_2d_log(mean_s, mean_t, c_ss, c_tt, c_st, sel, n_gh, quad=None, start=Non
         raise ValueError(f"quad must be 'adaptive' or 'plain', got {quad!r}.")
     flat = a.reshape(a.shape[:-2] + (-1,))
     m = np.max(flat, axis=-1)
-    return m + np.log(np.sum(np.exp(flat - m[..., None]), axis=-1))
+    # P <= 1, so the integral is at most 1: a positive value can only be quadrature error
+    return np.minimum(m + np.log(np.sum(np.exp(flat - m[..., None]), axis=-1)), 0.0)
 
 
 def eiv_selection_log_prob(
@@ -990,22 +1000,28 @@ def eiv_selection_log_prob(
 
 def _sel_posterior_affine(xp, sig, cm, xo_s, xo_t):
     """S = (Sigma^-1 + C^-1)^-1, A = S Sigma^-1 and b = S C^-1 x_obs (2 x 2 algebra by hand; xp = numpy or jax.numpy).
-    sig = (S_ss, S_tt, S_st) of Sigma (scalars), cm = (C_ss, C_tt, C_st) per object."""
+    sig = (S_ss, S_tt, S_st) of Sigma (scalars), cm = (C_ss, C_tt, C_st) per object.
+
+    Computed through T = Sigma + C, which is well conditioned: A = C T^-1, b = Sigma T^-1 x_obs, S = C T^-1 Sigma
+    (symmetrized). C^-1 is never formed, so a measurement covariance with (s, t) correlation close to +-1, or exactly
+    singular, needs no special treatment."""
     s_ss, s_tt, s_st = sig
     c_ss, c_tt, c_st = cm
-    ds = s_ss * s_tt - s_st * s_st
-    i_ss, i_tt, i_st = s_tt / ds, s_ss / ds, -s_st / ds  # Sigma^-1
-    dc = c_ss * c_tt - c_st * c_st
-    j_ss, j_tt, j_st = c_tt / dc, c_ss / dc, -c_st / dc  # C^-1
-    p_ss, p_tt, p_st = i_ss + j_ss, i_tt + j_tt, i_st + j_st
-    dp = p_ss * p_tt - p_st * p_st
-    S_ss, S_tt, S_st = p_tt / dp, p_ss / dp, -p_st / dp
-    A11 = S_ss * i_ss + S_st * i_st
-    A12 = S_ss * i_st + S_st * i_tt
-    A21 = S_st * i_ss + S_tt * i_st
-    A22 = S_st * i_st + S_tt * i_tt
-    us, ut = j_ss * xo_s + j_st * xo_t, j_st * xo_s + j_tt * xo_t
-    return (S_ss, S_tt, S_st), (A11, A12, A21, A22), (S_ss * us + S_st * ut, S_st * us + S_tt * ut)
+    t_ss, t_tt, t_st = s_ss + c_ss, s_tt + c_tt, s_st + c_st
+    dt = t_ss * t_tt - t_st * t_st
+    i_ss, i_tt, i_st = t_tt / dt, t_ss / dt, -t_st / dt  # T^-1
+    A11 = c_ss * i_ss + c_st * i_st  # C T^-1
+    A12 = c_ss * i_st + c_st * i_tt
+    A21 = c_st * i_ss + c_tt * i_st
+    A22 = c_st * i_st + c_tt * i_tt
+    B11 = s_ss * i_ss + s_st * i_st  # Sigma T^-1 = I - C T^-1
+    B12 = s_ss * i_st + s_st * i_tt
+    B21 = s_st * i_ss + s_tt * i_st
+    B22 = s_st * i_st + s_tt * i_tt
+    S_ss = A11 * s_ss + A12 * s_st  # C T^-1 Sigma
+    S_tt = A21 * s_st + A22 * s_tt
+    S_st = 0.5 * ((A11 * s_st + A12 * s_tt) + (A21 * s_ss + A22 * s_st))
+    return (S_ss, S_tt, S_st), (A11, A12, A21, A22), (B11 * xo_s + B12 * xo_t, B21 * xo_s + B22 * xo_t)
 
 
 def eiv_selection_log_num(

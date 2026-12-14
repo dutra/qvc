@@ -623,7 +623,8 @@ class BatchedLogL:
             a = E._adaptive_gh_log(jnp, self._sel_interp, ms, mt, c_ss + zero, c_tt + zero, c_st + zero, g,
                                    q["lnw1"], q["ds"], q["dt"], start=start,
                                    nd=None if self.bd == jnp.float64 else self.bd)
-            return logsumexp(a.reshape(a.shape[:-2] + (-1,)), axis=-1)
+            # P <= 1, so the integral is at most 1: a positive value can only be quadrature error
+            return jnp.minimum(logsumexp(a.reshape(a.shape[:-2] + (-1,)), axis=-1), 0.0)
         l11 = jnp.sqrt(c_ss)
         l21 = c_st / l11
         l22 = jnp.sqrt(jnp.maximum(c_tt - l21 * l21, 0.0))
@@ -631,7 +632,7 @@ class BatchedLogL:
         s = ms[ex] + jnp.asarray(l11)[ex] * g[:, None]
         t = mt[ex] + jnp.asarray(l21)[ex] * g[:, None] + jnp.asarray(l22)[ex] * g[None, :]
         a = self._sel_interp(s, t) + q["lnw2"]
-        return logsumexp(a.reshape(a.shape[:-2] + (-1,)), axis=-1)
+        return jnp.minimum(logsumexp(a.reshape(a.shape[:-2] + (-1,)), axis=-1), 0.0)
 
     def _log_p_sel(self, lnprior, offs, cM, cP, alpha, beta, tau0, tau_l, tau_z, st2, eta2):
         """Per-object ln P(sel | m, z) (as hubble_eiv_lf.eiv_selection_log_prob), bulk dtype.

@@ -88,6 +88,15 @@ def _analytic(p, inp, lmode):
     return log_ndtr((A * sm + B * tm - C) / np.sqrt(W * W + var))
 
 
+
+def _sel_term(p, sel, inp, *, n_gh, l_mode, quad=None):
+    """Per-object selection factor of the numpy pipeline, ln numerator - ln P(sel | m, z), for the configured numerator
+    (default: selection on the true (s, t))."""
+    out = -E.eiv_selection_log_prob(p, sel=sel, n_gh=n_gh, l_mode=l_mode, quad=quad, **inp)
+    if E.EIV_SELECTION_NUMERATOR == "true-x":
+        out = out + E.eiv_selection_log_num(p, sel=sel, n_gh=n_gh, l_mode=l_mode, quad=quad, **inp)
+    return out
+
 def test_switch_off_is_default_and_unchanged(setup):
     labels, theta, static = setup
     assert E.EIV_SELECTION_TABLE is None or os.environ.get(E.EIV_SELECTION_ENV)
@@ -148,10 +157,11 @@ def test_jax_matches_numpy_40_points(tmp_path, data, setup):
         fm = jax.jit(Lm.single)
         for x in pts:
             p, inp = _inputs(data, x, labels)
-            want = E.eiv_selection_log_prob(p, sel=sel, n_gh=7, l_mode=lm, **inp)
-            got = np.asarray(f0(x)[0]) - np.asarray(fj(x)[0])
-            # distance recipes differ (grid vs exact) at the 1e-7 mag level
-            np.testing.assert_allclose(got, want, rtol=0, atol=2e-6)
+            want = _sel_term(p, sel, inp, n_gh=7, l_mode=lm)
+            got = np.asarray(fj(x)[0]) - np.asarray(f0(x)[0])
+            # distance recipes differ (grid vs exact) at the 1e-7 mag level; the numerator (through the latent-L
+            # posterior weights) carries that difference at up to a few 1e-6
+            np.testing.assert_allclose(got, want, rtol=0, atol=1e-5)
             assert abs(float(fm(x)) - float(jax.jit(Lj.single)(x))) < 5e-3
 
 
@@ -168,8 +178,8 @@ def test_numpy_pipeline_switch(tmp_path, data, setup, monkeypatch):
     monkeypatch.setattr(E, "EIV_SELECTION_TABLE", str(path))
     on, _ = E.eiv_lf_agn_loglike(p, data, **kw)
     sel = E.load_selection_table(path, data["object_id"])
-    want = off - np.sum(E.eiv_selection_log_prob(p, sel=sel, **inp))
-    assert abs(on - want) < 1e-9 and on > off
+    want = off + np.sum(_sel_term(p, sel, inp, n_gh=E.EIV_SELECTION_GH, l_mode="nodes"))
+    assert abs(on - want) < 1e-9 and on != off
 
 
 def test_table_validation(tmp_path, data):
@@ -201,8 +211,8 @@ def test_extrapolation_beyond_grid(tmp_path, data, setup):
         L0 = G.BatchedLogL(static, MODEL, labels, precision="f64")
         x = theta.copy(); x[labels.index(E.EIV_TAU0_PARAM)] = -1.9  # population pushed off the grid
         p, inp = _inputs(data, x, labels)
-        want = E.eiv_selection_log_prob(p, sel=ext, n_gh=7, l_mode=lm, **inp)
-        got = np.asarray(L0.per_object(x)[0]) - np.asarray(Lj.per_object(x)[0])
+        want = _sel_term(p, ext, inp, n_gh=7, l_mode=lm)
+        got = np.asarray(Lj.per_object(x)[0]) - np.asarray(L0.per_object(x)[0])
         np.testing.assert_allclose(got, want, rtol=1e-6, atol=2e-6)  # ln P down to -70 here
 
 
@@ -222,8 +232,9 @@ def test_tail_adaptive_vs_plain(tmp_path, data, setup):
     ad = E.eiv_selection_log_prob(p, sel=sel, n_gh=9, l_mode="nodes", quad="adaptive", **inp)
     pl = E.eiv_selection_log_prob(p, sel=sel, n_gh=9, l_mode="nodes", quad="plain", **inp)
     assert np.max(np.abs(ad - want)) < 0.01 and np.max(np.abs(pl - want)) > 0.2
+    want = _sel_term(p, sel, inp, n_gh=9, l_mode="nodes", quad="adaptive")
     for prec, tol in (("f64", 1e-6), ("mixed", 2e-3)):
         Lj = G.BatchedLogL(static, MODEL, labels, precision=prec, selection=sel, sel_lmode="nodes", sel_gh=9)
         L0 = G.BatchedLogL(static, MODEL, labels, precision=prec)
-        got = np.asarray(L0.per_object(x)[0], float) - np.asarray(Lj.per_object(x)[0], float)
-        np.testing.assert_allclose(got, ad, rtol=tol, atol=tol)
+        got = np.asarray(Lj.per_object(x)[0], float) - np.asarray(L0.per_object(x)[0], float)
+        np.testing.assert_allclose(got, want, rtol=tol, atol=tol)
