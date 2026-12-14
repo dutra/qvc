@@ -851,13 +851,25 @@ def dho_stationary_variance_factor(tau_fast, tau_slow, *, eps=1e-12):
     return np.ones_like(np.broadcast_arrays(fast, slow)[0], dtype=float)
 
 
+def finite_draw_pairs(x, y):
+    """The draw pairs (x_i, y_i) with both values finite, as two float arrays."""
+    x, y = np.asarray(x, dtype=float).ravel(), np.asarray(y, dtype=float).ravel()
+    keep = np.isfinite(x) & np.isfinite(y)
+    return x[keep], y[keep]
+
+
 def gaussian_rank_correlation(x, y):
     """Correlation of (x, y) from ranks: Spearman r_s converted to the Pearson correlation of a Gaussian pair,
     2 sin(pi r_s / 6). Robust to heavy tails and outliers, and consistent with widths from percentiles (both
-    describe the Gaussian core of the draws)."""
+    describe the Gaussian core of the draws).
+
+    Only draw pairs with both values finite enter; with fewer than four such pairs the correlation is 0."""
     from scipy.stats import rankdata
 
-    rx, ry = rankdata(np.asarray(x, dtype=float)), rankdata(np.asarray(y, dtype=float))
+    x, y = finite_draw_pairs(x, y)
+    if x.size < 4:
+        return 0.0
+    rx, ry = rankdata(x), rankdata(y)
     if np.std(rx) <= 0 or np.std(ry) <= 0:
         return 0.0
     r_s = float(np.corrcoef(rx, ry)[0, 1])
@@ -881,6 +893,19 @@ def regularize_cov_from_percentiles(x16, x84, y16, y84, rho, eps=1e-8):
     rho = max(min(float(rho), 1.0 - eps), -1.0 + eps)
     cov_xy_reg = rho * sx * sy
     return vx, vy, cov_xy_reg
+
+
+def percentile_rank_cov(x, y, eps=1e-8):
+    """(var x, var y, cov xy) of posterior draws: :func:`regularize_cov_from_percentiles` with the widths and the
+    rank correlation taken from the same finite draw pairs (a non-finite value drops its pair). Without any finite
+    pair all three are NaN."""
+    x, y = finite_draw_pairs(x, y)
+    if x.size == 0:
+        return np.nan, np.nan, np.nan
+    x16, x84 = np.percentile(x, [16, 84])
+    y16, y84 = np.percentile(y, [16, 84])
+    return regularize_cov_from_percentiles(x16, x84, y16, y84, gaussian_rank_correlation(x, y), eps=eps)
+
 
 def psd_cov_from_samples(X, Y, eps=1e-12, shrink_rho=0.0):
     X = np.asarray(X); Y = np.asarray(Y)
@@ -1224,13 +1249,7 @@ def process_samples(
 
     samples_log_sigma_uv = log_sigma_uv / np.log(10)
 
-    vx, vy, cov_log_sigma_tau_reg = regularize_cov_from_percentiles(
-        np.percentile(samples_log_sigma_uv, 16),
-        np.percentile(samples_log_sigma_uv, 84),
-        np.percentile(samples_log_tau_uv_rf, 16),
-        np.percentile(samples_log_tau_uv_rf, 84),
-        gaussian_rank_correlation(samples_log_sigma_uv, samples_log_tau_uv_rf),
-    )
+    vx, vy, cov_log_sigma_tau_reg = percentile_rank_cov(samples_log_sigma_uv, samples_log_tau_uv_rf)
     result['cov_log_sigma_uv_log_tau_uv_rf'] = cov_log_sigma_tau_reg
     print("Regularized covariance: ", cov_log_sigma_tau_reg)
 

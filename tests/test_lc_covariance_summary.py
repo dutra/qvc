@@ -3,7 +3,11 @@
 
 import numpy as np
 
-from qvc.light_curve.multiband_fit_utils import gaussian_rank_correlation, regularize_cov_from_percentiles
+from qvc.light_curve.multiband_fit_utils import (
+    gaussian_rank_correlation,
+    percentile_rank_cov,
+    regularize_cov_from_percentiles,
+)
 
 EPS = 1e-8
 
@@ -66,3 +70,28 @@ def test_degenerate_inputs():
     v = _summary(np.arange(100.0), 2.0 * np.arange(100.0))  # exactly monotone draws: r_s = 1, clipped
     assert abs(_corr(v)) < 1.0 and _pd(v)
     assert gaussian_rank_correlation(np.ones(10), np.arange(10.0)) == 0.0
+
+
+def test_non_finite_draws_drop_their_pair():
+    """A NaN or inf in either draw drops only that pair: same summary as the finite pairs alone, no NaN."""
+    rng = np.random.default_rng(3)
+    z = rng.multivariate_normal([0, 0], [[0.04, 0.03], [0.03, 0.09]], 4000)
+    x, y = z[:, 0].copy(), z[:, 1].copy()
+    x[:7] = np.nan
+    y[7:10] = np.inf
+    x[10] = -np.inf
+    keep = np.isfinite(x) & np.isfinite(y)
+    v = percentile_rank_cov(x, y, eps=EPS)
+    assert np.all(np.isfinite(v)) and _pd(v)
+    np.testing.assert_allclose(v, _summary(x[keep], y[keep]), rtol=0, atol=0)
+    assert gaussian_rank_correlation(x, y) == gaussian_rank_correlation(x[keep], y[keep])
+
+
+def test_too_few_finite_pairs():
+    x = np.array([0.0, 1.0, 2.0, np.nan, 4.0, 5.0])
+    y = np.array([0.0, 1.0, np.nan, 3.0, 4.0, np.nan])
+    assert gaussian_rank_correlation(x, y) == 0.0          # three finite pairs
+    v = percentile_rank_cov(x, y, eps=EPS)
+    assert np.isfinite(v[0]) and np.isfinite(v[1]) and v[2] == 0.0
+    assert gaussian_rank_correlation(x[[0, 1, 4, 5]], 2 * x[[0, 1, 4, 5]]) != 0.0   # four pairs: computed
+    assert np.all(np.isnan(percentile_rank_cov([np.nan, 1.0], [2.0, np.inf])))
