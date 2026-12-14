@@ -112,7 +112,7 @@ def test_outputs_and_log(result):
         rec = saved[key]
         assert len(rec["sha256"]) == 64 and rec["size_bytes"] > 0 and rec["mtime"]
     assert saved["second_fit"]["spec_src"] == "new"
-    assert any("this run (psf fraction: continuum; line light kept: 50%): slope" in line and "flat within" in line for line in logs)
+    assert any("this run (psf fraction: continuum; fit without component echoes; line light kept: 50%): slope" in line and "flat within" in line for line in logs)
 
 
 def test_object_selection_and_hdf5_second_fit(tmp_path):
@@ -284,23 +284,24 @@ def write_echo_inputs(tmp_path, n=2000, resp=None, drop=(), normalization="conti
     components with ECHO_SHARE and the responsivities ECHO_R average to R_TRUE, so the kept fraction
     f_cont + sum_c R_c f_c equals the one of the plain synthetic run (where the noisy first fit gives
     f_cont > f_AGN, the components are negative and, as in the light-curve fit, count as zero).
-    ``line_factor`` ({band: log10 factor}) is written as delta_log_amp_line_<b> and scales the line echoes."""
+    ``line_factor`` ({band: log10 factor}, default 0 in every band) is written as delta_log_amp_line_<b> and scales
+    the line echoes; the light-curve summaries of echo fits always store it."""
     lc_path, amps_path, second_path = write_inputs(tmp_path, n=n)
     resp = dict(ECHO_R, **(resp or {}))
+    line_factor = line_factor or {b: 0.0 for b in st.BANDS}
     with h5py.File(lc_path, "a") as h:
         m = len(h["z"])
         expect = {}
         for b in st.BANDS:
             cont = h[f"f_cont_psf_{b}"][()]
             rest = np.clip(h[f"f_AGN_psf_{b}"][()] - cont, 0, None)
-            scale = {c: 10.0 ** line_factor[b] if (line_factor and c in LINE_GROUPS) else 1.0 for c in ECHO_SHARE}
+            scale = {c: 10.0 ** line_factor[b] if c in LINE_GROUPS else 1.0 for c in ECHO_SHARE}
             expect[b] = cont + sum(resp[c] * ECHO_SHARE[c] * rest * scale[c] for c in ECHO_SHARE)
             h[f"psf_agn_fraction_lc_posterior_{b}"][...] = cont
             for c in ECHO_SHARE:
                 h[f"f_{c}_psf_{b}"] = ECHO_SHARE[c] * (h[f"f_AGN_psf_{b}"][()] - cont)
             h[f"f_line_psf_{b}"] = sum(ECHO_SHARE[g] for g in LINE_GROUPS) * (h[f"f_AGN_psf_{b}"][()] - cont)
-            if line_factor:
-                h[f"delta_log_amp_line_{b}"] = np.full(m, line_factor[b])
+            h[f"delta_log_amp_line_{b}"] = np.full(m, line_factor[b])
         for c in ECHO_SHARE:
             name = c if c in st.ECHO_SHARED else f"line_{c}"
             h[f"resp_{name}"] = np.full(m, resp[c], float)
@@ -320,7 +321,7 @@ def test_component_echo_kept_fraction(tmp_path):
     T, info = st.read_light_curve_fractions(lc_path)
     for b in st.BANDS:
         np.testing.assert_allclose(kept(T, b), expect[b], rtol=1e-12)
-    assert info["component_echo"]["warnings"] == [] and info["component_echo"]["line_band_factor"] is None
+    assert info["component_echo"]["warnings"] == [] and info["component_echo"]["bands_without_line_factor"] == []
     logs = []
     res = st.run_diagnostic(lc_path, tmp_path / "diag", amplitudes=amps_path, second_fit=f"{second_path}#new",
                             log=logs.append)
@@ -367,7 +368,8 @@ def test_no_echo_kept_fraction_unchanged(tmp_path):
 
 def test_component_echo_row_level_problems(tmp_path):
     """A non-finite responsivity drops only that object's bands (counted and logged); an empty component_echo
-    entry (merged catalogs) is decided by the object's responsivities; kept > f_AGN is warned about."""
+    entry (merged catalogs) counts as echoes when the file holds responsivities, so an object with an empty entry
+    and no finite responsivity is left out, never read as keeping no line light; kept > f_AGN is warned about."""
     lc_path, amps_path, second_path, expect = write_echo_inputs(tmp_path)
     with h5py.File(lc_path, "a") as h:
         r = h["resp_line_civ"][()]
@@ -375,7 +377,7 @@ def test_component_echo_row_level_problems(tmp_path):
         h["resp_line_civ"][...] = r
         ce = h["component_echo"][()]
         ce[5:10] = b""                              # empty, but finite responsivities: echoes
-        ce[10:15] = b""                             # empty and no finite responsivity: no echoes
+        ce[10:15] = b""                             # empty and no finite responsivity: not readable, left out
         h["component_echo"][...] = ce
         for c in ("resp_feii", "resp_bc") + tuple(f"resp_line_{g}" for g in LINE_GROUPS):
             v = h[c][()]
@@ -384,14 +386,13 @@ def test_component_echo_row_level_problems(tmp_path):
         h["resp_bc"][20] = 50.0                     # makes the kept fraction exceed f_AGN
     T, info = st.read_light_curve_fractions(lc_path)
     rec = info["component_echo"]
-    assert rec["n_values_dropped"] == 5 * len(st.BANDS)
+    assert rec["n_values_dropped"] == 10 * len(st.BANDS)
     assert rec["n_above_f_agn"] >= 1 and len(rec["warnings"]) == 2
     for b in st.BANDS:
         k = kept(T, b)
         assert np.isnan(k[:5]).all()
         np.testing.assert_allclose(k[5:10], expect[b][5:10], rtol=1e-12)
-        with h5py.File(lc_path, "r") as h:
-            np.testing.assert_array_equal(k[10:15], h[f"psf_agn_fraction_lc_posterior_{b}"][10:15])
+        assert np.isnan(k[10:15]).all()
         np.testing.assert_allclose(k[21:], expect[b][21:], rtol=1e-12)
     logs = []
     res = st.run_diagnostic(lc_path, tmp_path / "diag", amplitudes=amps_path, second_fit=f"{second_path}#new",
@@ -401,15 +402,54 @@ def test_component_echo_row_level_problems(tmp_path):
     assert any("above f_AGN" in line for line in logs)
 
 
-@pytest.mark.parametrize("case", ["no_resp", "no_fraction", "all_nonfinite", "agn_normalization"])
+@pytest.mark.parametrize("case", ["no_resp", "no_fraction", "all_nonfinite", "agn_normalization", "no_line_factor",
+                                  "empty_entries_all_nonfinite", "no_entry_column_all_nonfinite"])
 def test_component_echo_without_responsivities_is_not_computable(tmp_path, case):
-    drop = {"no_resp": ("resp_feii",), "no_fraction": ("f_bc_psf_g",)}.get(case, ())
+    drop = {"no_resp": ("resp_feii",), "no_fraction": ("f_bc_psf_g",),
+            "no_line_factor": tuple(f"delta_log_amp_line_{b}" for b in st.BANDS),
+            "no_entry_column_all_nonfinite": ("component_echo",)}.get(case, ())
+    nonfinite = case in ("all_nonfinite", "empty_entries_all_nonfinite", "no_entry_column_all_nonfinite")
     lc_path, amps_path, second_path, _ = write_echo_inputs(
-        tmp_path, n=300, drop=drop, resp=dict(civ=np.nan) if case == "all_nonfinite" else None,
-        normalization="agn" if case == "agn_normalization" else "continuum")
+        tmp_path, n=300, drop=drop,
+        resp={c: np.nan for c in ECHO_SHARE} if nonfinite and case != "all_nonfinite" else
+        (dict(civ=np.nan) if case == "all_nonfinite" else None),
+        normalization={"agn_normalization": "agn", "empty_entries_all_nonfinite": ""}.get(case, "continuum"))
     with pytest.raises(st.MissingInput, match="not computable"):
         st.read_light_curve_fractions(lc_path)
     logs = []
     assert st.run_diagnostic(lc_path, tmp_path / "out", amplitudes=amps_path, second_fit=f"{second_path}#new",
                              log=logs.append) is None
     assert len(logs) == 1 and "not computable" in logs[0] and "kept: 0%" not in logs[0]
+
+
+def test_component_echo_some_bands_without_line_factor(tmp_path):
+    """Line factors missing in some bands: those bands are left out for the objects with echoes, with a warning
+    naming the bands; the other bands are unchanged."""
+    lc_path, amps_path, second_path, expect = write_echo_inputs(tmp_path, drop=("delta_log_amp_line_u",
+                                                                                "delta_log_amp_line_i"))
+    T, info = st.read_light_curve_fractions(lc_path)
+    rec = info["component_echo"]
+    assert rec["bands_without_line_factor"] == ["u", "i"]
+    assert any("band(s) u, i" in w for w in rec["warnings"])
+    for b in st.BANDS:
+        if b in ("u", "i"):
+            assert np.isnan(kept(T, b)).all()
+        else:
+            np.testing.assert_allclose(kept(T, b), expect[b], rtol=1e-12)
+    logs = []
+    st.run_diagnostic(lc_path, tmp_path / "diag", amplitudes=amps_path, second_fit=f"{second_path}#new",
+                      log=logs.append)
+    assert any("band(s) u, i" in line and "WARNING" in line for line in logs)
+
+
+def test_fit_without_echoes_is_labeled(tmp_path):
+    lc_path, amps_path, second_path = write_inputs(tmp_path, n=800)
+    logs = []
+    res = st.run_diagnostic(lc_path, tmp_path / "d", amplitudes=amps_path, second_fit=f"{second_path}#new",
+                            log=logs.append)
+    assert res is not None and "fit without component echoes" in res["reduction"]
+    (tmp_path / "echo").mkdir()
+    lc_path, amps_path, second_path, _ = write_echo_inputs(tmp_path / "echo", n=800)
+    res = st.run_diagnostic(lc_path, tmp_path / "e", amplitudes=amps_path, second_fit=f"{second_path}#new",
+                            log=logs.append)
+    assert res is not None and "without component echoes" not in res["reduction"]

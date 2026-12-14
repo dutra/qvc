@@ -252,22 +252,24 @@ def add_component_echo(h, keys, keep, name="light-curve file"):
     one per line group), Fe II and the Balmer continuum, each with its own per-object responsivity R_c; the line
     echo of band b is also scaled by the fitted factor 10**delta_log_amp_line_<b> when the file stores it. The kept
     fraction is then f_cont,b + sum_c R_c f_c,b (f_c,b clipped at 0, as in the fit). An object has echoes when its
-    ``component_echo`` entry is neither "none" nor empty; with an empty entry or without that column, when any of
-    its responsivities is finite. Only the continuum normalization is supported.
+    ``component_echo`` entry is neither "none" nor empty; with an empty entry or without that column, when the file
+    holds any responsivity column (an object whose responsivities are then all non-finite cannot be read, and is
+    left out like any other non-finite value). Only a file with neither a component_echo entry other than "none"
+    or empty nor any responsivity column is a fit without echoes (None). Only the continuum normalization is
+    supported.
 
-    Missing columns, another normalization, or no usable value left raise MissingInput (the test is then skipped
-    with a warning), so a run with echoes is never read as keeping no line light. A fitted object with a non-finite
+    Missing columns (responsivities, component fractions, or the line factors delta_log_amp_line_<b> of every
+    band), another normalization, or no usable value left raise MissingInput (the test is then skipped with a
+    warning), so a run with echoes is never read as keeping no line light. A fitted object with a non-finite
     responsivity, fraction or line factor gets a non-finite kept fraction in that band (its band pairs are left
-    out), and kept fractions the echoes push above f_AGN or 1 are counted; both go into the record's warnings."""
+    out); bands without a line-factor column are left out for every object with echoes; kept fractions the
+    echoes push above f_AGN or 1 are counted. All of these go into the record's warnings."""
     n = len(h["z"])
     norm = (np.char.strip(np.asarray(h["component_echo"][()]).astype(str)) if "component_echo" in keys
             else np.full(n, ""))
     names = ECHO_SHARED + tuple(f"line_{g}" for g in ECHO_LINE_GROUPS) + ("line",)
     have = {c: r for c in names if (r := _echo_responsivity(h, keys, c)) is not None}
-    any_finite = np.zeros(n, bool)
-    for r in have.values():
-        any_finite |= np.isfinite(r)
-    on = np.where(norm == "", any_finite, norm != "none")
+    on = np.where(norm == "", bool(have), norm != "none")
     if not on.any():
         return None
     other = sorted(set(norm[on]) - {"", "continuum"})
@@ -285,14 +287,20 @@ def add_component_echo(h, keys, keep, name="light-curve file"):
         raise MissingInput(f"{name} records component echoes, but these columns are missing: "
                            f"{', '.join(absent[:6])}{' ...' if len(absent) > 6 else ''}; kept fraction not computable")
     check = on & (np.asarray(h["fit_ok"][()], bool) if "fit_ok" in keys else True)
-    factor_cols = [f"delta_log_amp_line_{b}" for b in BANDS]
-    use_factor = all(k in keys for k in factor_cols)
-    rec = dict(responsivities=[f"resp_{c}" for c, _ in comps],
-               line_band_factor="10**delta_log_amp_line_<b>" if use_factor else None,
-               n_objects=int(check.sum()), n_values_dropped=0, n_above_f_agn=0, n_above_one=0, warnings=[])
+    no_factor = [b for b in BANDS if f"delta_log_amp_line_{b}" not in keys]
+    if len(no_factor) == len(BANDS):
+        raise MissingInput(f"{name} records component echoes, but the line factors delta_log_amp_line_<b> are "
+                           "missing in every band; kept fraction not computable")
+    rec = dict(responsivities=[f"resp_{c}" for c, _ in comps], line_band_factor="10**delta_log_amp_line_<b>",
+               bands_without_line_factor=no_factor, n_objects=int(check.sum()), n_values_dropped=0,
+               n_above_f_agn=0, n_above_one=0, warnings=[])
+    if no_factor:
+        rec["warnings"].append(f"{name}: no line factor delta_log_amp_line_<b> for band(s) {', '.join(no_factor)}; "
+                               "those bands are left out for the objects with component echoes")
     usable = 0
     for b in BANDS:
-        scale = 10.0 ** np.asarray(h[f"delta_log_amp_line_{b}"][()], float) if use_factor else 1.0
+        scale = (np.full(n, np.nan) if b in no_factor
+                 else 10.0 ** np.asarray(h[f"delta_log_amp_line_{b}"][()], float))
         tot = np.zeros(n)
         for c, f in comps:
             term = have[c] * np.clip(np.asarray(h[f"f_{f}_psf_{b}"][()], float), 0.0, None)
@@ -301,7 +309,8 @@ def add_component_echo(h, keys, keep, name="light-curve file"):
         keep[b] = base + np.where(on, tot, 0.0)
         ok = check & np.isfinite(keep[b])
         usable += int(ok.sum())
-        rec["n_values_dropped"] += int((check & ~np.isfinite(tot)).sum())
+        if b not in no_factor:
+            rec["n_values_dropped"] += int((check & ~np.isfinite(tot)).sum())
         with np.errstate(invalid="ignore"):     # counted only where the echoes push the kept fraction over
             if f"f_AGN_psf_{b}" in keys:
                 agn = np.asarray(h[f"f_AGN_psf_{b}"][()], float)
@@ -347,6 +356,8 @@ def kept_share(T):
 def reduction_label(info, share):
     """One short line naming the reduction: the psf-fraction option recorded in the file and the share kept."""
     parts = [f"psf fraction: {info['psf_fraction']}" if info.get("psf_fraction") else "psf fraction not recorded"]
+    if info.get("component_echo") is None:
+        parts.append("fit without component echoes")
     if np.isfinite(share):
         unverified = bool((info.get("continuum") or {}).get("warning"))
         parts.append(f"line light kept: {share:.0%}" + (" (unverified)" if unverified else ""))
