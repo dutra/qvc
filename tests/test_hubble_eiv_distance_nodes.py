@@ -246,3 +246,84 @@ def test_shift_of_m_and_psi_coordinate_absorbed(data):
         a = _po(static, nl, theta, **kw)
         b = _po(sh, nl, t2, **kw)
         assert np.max(np.abs(a - b)) < 1e-8, kw
+
+
+# ---- round 2: independent distance bins and per-object modifiers (diagnostic switches) ----
+EDGES = (0.44, 0.55, 0.65, 0.75, 0.85, 1.00, 1.25, 1.75, 2.25, 2.75, 3.16)
+
+
+def test_bins_config_offsets_and_env(data, monkeypatch):
+    cb = G.distance_bins_config(EDGES)
+    assert cb["fixed_index"] == 6 and len(cb["labels"]) == 9 and cb["labels"][0] == "dmu_bin0p44_0p55"
+    z = np.array([0.44, 0.549, 0.55, 1.5, 3.16, 2.9])
+    k, f = G.distance_nodes_interp(z, cb)
+    assert k.tolist() == [0, 0, 1, 6, 9, 9] and np.all(f == 0)
+    monkeypatch.setenv("QVC_EIV_DISTANCE_BINS", ",".join(map(str, EDGES)))
+    assert G.distance_nodes_from_env()["labels"] == cb["labels"]
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    nl = [l for l in labels if l not in ("Om0", "H0")] + cb["labels"]
+    vals = np.linspace(-0.3, 0.3, 9)
+    theta = np.array([dict(zip(cb["labels"], vals)).get(l, TRUTH.get(l)) for l in nl], dtype=float)
+    N = G.BatchedLogL(static, "FlatLambdaCDM", nl, {"H0": 73.6}, distance_nodes=cb)
+    mu, _, _ = N._distance_terms(N._params(jax.numpy.asarray(theta)))
+    ref_mu, _, _ = N.ref.distance_terms({"Om0": 0.3, "H0": 73.6})
+    kk, _ = G.distance_nodes_interp(static["z"], cb)
+    np.testing.assert_allclose(np.asarray(mu), np.asarray(ref_mu) + np.insert(vals, 6, 0.0)[kk], atol=1e-10)
+    # zero bins = production at the reference
+    theta0 = np.array([0.0 if l in cb["labels"] else TRUTH[l] for l in nl])
+    theta_p = np.asarray(_theta(TRUTH, {"H0": 73.6, "Om0": 0.3}, labels), dtype=float)
+    a = np.asarray(G.BatchedLogL(static, "FlatLambdaCDM", labels).per_object(jax.numpy.asarray(theta_p))[0])
+    b = np.asarray(N.per_object(jax.numpy.asarray(theta0))[0])
+    assert np.max(np.abs(a - b)) < 1e-10
+
+
+def _mods_case(static, **kw):
+    n = static["z"].size
+    rng = np.random.default_rng(5)
+    u = rng.normal(0, 1, n)
+    g = (np.arange(n) % 3 == 0).astype(float)
+    return G.obj_mods_config(n, group=g, u_alpha=u if kw.get("a") else None, u_beta=u if kw.get("b") else None,
+                             u_eta=u if kw.get("h") else None, x_m0=u if kw.get("d") else None, s_quad=kw.get("s", False),
+                             group_alpha=kw.get("ga", False), group_intercept=kw.get("gi", False)), u, g
+
+
+@pytest.mark.parametrize("kw", [dict(ga=True), dict(gi=True), dict(ga=True, gi=True), dict(a=True), dict(b=True), dict(h=True),
+                                dict(s=True), dict(d=True)])
+def test_obj_mods_zero_coefficients_equal_plain(data, kw):
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    nl, theta = _node_setup(labels, np.array([0.2, 0.1, 0.05, -0.05, -0.1, -0.2]))
+    cfg, u, g = _mods_case(static, **kw)
+    zero = {"alpha_agn_g1": theta[nl.index("alpha_agn")], "eiv_dM0_g1": 0.0}
+    ext = np.array([zero.get(l, 0.5) for l in cfg["labels"]])
+    a = _po(static, nl, theta)
+    b = _po(static, nl + cfg["labels"], np.concatenate([theta, ext]), obj_mods=cfg)
+    assert np.max(np.abs(a - b)) < 1e-10
+    # a nonzero coefficient changes the likelihood
+    ext2 = np.array([{"alpha_agn_g1": theta[nl.index("alpha_agn")] + 1.0, "eiv_dM0_g1": 0.2}.get(l, 0.8) for l in cfg["labels"]])
+    c = _po(static, nl + cfg["labels"], np.concatenate([theta, ext2]), obj_mods=cfg)
+    assert np.max(np.abs(a - c)) > 1e-4
+
+
+def test_obj_mods_exact_limits(data):
+    """Group alpha for every object = plain fit at that alpha; delta x with constant x = M0 shift; beta + b u with constant u."""
+    labels = _labels()
+    static = J.eiv_static_inputs(data, _pivot_context().values)
+    nl, theta = _node_setup(labels, np.array([0.2, 0.1, 0.05, -0.05, -0.1, -0.2]))
+    n = static["z"].size
+    cfg = G.obj_mods_config(n, group=np.ones(n), group_alpha=True, group_intercept=True)
+    th2 = theta.copy(); th2[nl.index("alpha_agn")] = 12.5; th2[nl.index("M0_agn")] += 0.3
+    b = _po(static, nl + cfg["labels"], np.concatenate([theta, [12.5, 0.3]]), obj_mods=cfg)
+    np.testing.assert_allclose(b, _po(static, nl, th2), atol=1e-10)
+    q = 0.7
+    val = float(G.gauss_from_quantile(q, 0.3))
+    cfg = G.obj_mods_config(n, x_m0=np.ones(n))
+    th3 = theta.copy(); th3[nl.index("M0_agn")] += val
+    np.testing.assert_allclose(_po(static, nl + cfg["labels"], np.append(theta, q), obj_mods=cfg), _po(static, nl, th3), atol=1e-10)
+    cfg = G.obj_mods_config(n, u_beta=np.ones(n))
+    th4 = theta.copy(); th4[nl.index("beta_agn")] += float(G.gauss_from_quantile(q, 1.0))
+    np.testing.assert_allclose(_po(static, nl + cfg["labels"], np.append(theta, q), obj_mods=cfg), _po(static, nl, th4), atol=1e-10)
+    assert abs(float(G.gauss_from_quantile(0.5, 0.2))) < 1e-15
+    with pytest.raises(ValueError):
+        G.obj_mods_config(n)

@@ -37,6 +37,15 @@ Further diagnostic switches (all off by default; off = unchanged code path):
   attenuated magnitude instead of the latent luminosity); the s | L, t relation is unchanged. Not with the selection term.
 * ``robust=`` (dict with ``q`` per object and ``scale``): magnitude variance v_i + lambda^2 q_i with lambda ~ HalfNormal(scale),
   sampled through the label ``eiv_rob_u`` uniform on [0, 1] (lambda = scale sqrt(2) erfinv(u): exact prior, ln Z unchanged).
+* Distance bins (:func:`distance_bins_config`, env ``QVC_EIV_DISTANCE_BINS`` = comma-separated edges): D(z) piecewise constant,
+  one independent offset per bin relative to mu_ref (mu_ref still varies inside a bin), the bin containing z_fixed held at 0;
+  labels ``dmu_bin0p44_0p55`` ...; used through ``distance_nodes=`` exactly like the nodes.
+* ``obj_mods=`` (:func:`obj_mods_config`): per-object slope, intercept and scatter modifiers, all propagated through the
+  conditional mean and covariance of s | L, t (including beta / alpha):
+  a second group with its own alpha (``alpha_agn_g1``) and / or its own intercept offset (``eiv_dM0_g1``);
+  alpha_i = alpha exp(a u_i), beta_i = beta + b u_i, eta_i = eta exp(h u_i); mean s gains gamma ((L - L_pivot) / 2)^2;
+  M0_i = M0 + delta x_i. a, b, h, gamma, delta have centered Gaussian priors, sampled through uniform quantile labels
+  (``eiv_mod_a_q`` ...; value = sd sqrt(2) erfinv(2 q - 1); q = 0.5 is exactly zero). Not with the selection term.
 
 ``BatchedLogL.batch(thetas)`` evaluates a (B, ndim) array of parameter points (vmap, optionally in chunks with
 ``jax.lax.map(batch_size=...)``). Parameters not sampled (H0, and eiv_tau_z when QVC_EIV_TAU_Z_FIXED is set) are
@@ -91,16 +100,44 @@ def distance_nodes_config(z_nodes=DISTANCE_NODES_DEFAULT_Z, z_fixed=DISTANCE_NOD
                 h0_ref=float(DISTANCE_NODES_REF["H0"] if h0_ref is None else h0_ref), prior_halfwidth=hw)
 
 
+def distance_bins_config(edges, z_fixed=DISTANCE_NODES_DEFAULT_FIXED_Z, om0_ref=None, h0_ref=None,
+                         prior_halfwidth=DISTANCE_NODES_PRIOR_HALFWIDTH):
+    """Settings of the independent-bin version: bin edges (increasing), one offset per bin relative to mu_ref, the bin that
+    contains z_fixed held at 0 (the last bin includes its upper edge). Same reference and prior as the nodes."""
+    e = np.asarray(edges, dtype=float)
+    if e.ndim != 1 or e.size < 3 or np.any(np.diff(e) <= 0.0) or e[0] < 0.0:
+        raise ValueError(f"bin edges must be increasing and non-negative, got {edges!r}")
+    kfix = int(np.clip(np.searchsorted(e, float(z_fixed), side="right") - 1, 0, e.size - 2))
+    if not (e[0] <= float(z_fixed) <= e[-1]):
+        raise ValueError(f"z_fixed = {z_fixed} outside the bins")
+    lab = lambda v: f"{float(v):.2f}".replace(".", "p")  # noqa: E731
+    labels_all = [f"dmu_bin{lab(e[i])}_{lab(e[i + 1])}" for i in range(e.size - 1)]
+    free = [l for i, l in enumerate(labels_all) if i != kfix]
+    hw = float(prior_halfwidth)
+    return dict(mode="bins", z_nodes=e.tolist(), edges=e.tolist(), fixed_index=kfix, z_fixed=float(z_fixed), labels_all=labels_all,
+                labels=free, bounds={l: (-hw, hw) for l in free},
+                om0_ref=float(DISTANCE_NODES_REF["Om0"] if om0_ref is None else om0_ref),
+                h0_ref=float(DISTANCE_NODES_REF["H0"] if h0_ref is None else h0_ref), prior_halfwidth=hw)
+
+
 def distance_nodes_from_env():
     """Config of QVC_EIV_DISTANCE_NODES (None when unset or empty). Value "1" = the default node grid, otherwise a
     comma-separated list of node redshifts. QVC_EIV_DISTANCE_NODES_FIXED (default 1.50), QVC_EIV_DISTANCE_NODES_REF_OM0
-    (0.3), QVC_EIV_DISTANCE_NODES_REF_H0 (73.6) and QVC_EIV_DISTANCE_NODES_PRIOR (1.5 mag) change the other settings."""
+    (0.3), QVC_EIV_DISTANCE_NODES_REF_H0 (73.6) and QVC_EIV_DISTANCE_NODES_PRIOR (1.5 mag) change the other settings.
+    QVC_EIV_DISTANCE_BINS (comma-separated bin edges) selects the independent-bin version instead (same other settings)."""
     import os as _os
     raw = _os.environ.get(DISTANCE_NODES_ENV, "").strip()
+    rawb = _os.environ.get("QVC_EIV_DISTANCE_BINS", "").strip()
+    env = lambda k, d: float(_os.environ.get(k, "").strip() or d)  # noqa: E731
+    if rawb:
+        return distance_bins_config(tuple(float(v) for v in rawb.split(",")),
+                                    env("QVC_EIV_DISTANCE_NODES_FIXED", DISTANCE_NODES_DEFAULT_FIXED_Z),
+                                    env("QVC_EIV_DISTANCE_NODES_REF_OM0", DISTANCE_NODES_REF["Om0"]),
+                                    env("QVC_EIV_DISTANCE_NODES_REF_H0", DISTANCE_NODES_REF["H0"]),
+                                    env("QVC_EIV_DISTANCE_NODES_PRIOR", DISTANCE_NODES_PRIOR_HALFWIDTH))
     if not raw or raw == "0":
         return None
     zn = DISTANCE_NODES_DEFAULT_Z if raw == "1" else tuple(float(v) for v in raw.split(","))
-    env = lambda k, d: float(_os.environ.get(k, "").strip() or d)  # noqa: E731
     return distance_nodes_config(zn, env("QVC_EIV_DISTANCE_NODES_FIXED", DISTANCE_NODES_DEFAULT_FIXED_Z),
                                  env("QVC_EIV_DISTANCE_NODES_REF_OM0", DISTANCE_NODES_REF["Om0"]),
                                  env("QVC_EIV_DISTANCE_NODES_REF_H0", DISTANCE_NODES_REF["H0"]),
@@ -120,13 +157,61 @@ def dust_coef_config(A, A_center=None, group=None):
     return dict(A=A, A_center=Ac, group=g, labels=labels, bounds={l: (-0.5, 1.5) for l in labels})
 
 
+OBJ_MODS_PRIOR_SD = dict(a=0.20, b=1.0, h=0.20, gamma=0.03, delta=0.30)
+
+
+def obj_mods_config(n_obj, group=None, group_alpha=False, group_intercept=False, u_alpha=None, u_beta=None, u_eta=None,
+                    s_quad=False, x_m0=None, prior_sd=None, alpha_bounds=(5.0, 20.0)):
+    """Per-object modifier switch (see the module docstring). group: 0/1 per object (1 = the second group); u_*: one
+    predictor per object for alpha (exp), beta (linear), eta (exp); x_m0: predictor added to the intercept (delta x);
+    s_quad: gamma ((L - L_pivot) / 2)^2 in the mean of s. Labels and prior bounds are returned with the arrays."""
+    sd = dict(OBJ_MODS_PRIOR_SD); sd.update(prior_sd or {})
+    labels, bounds, arr = [], {}, {}
+
+    def vec(x, name):
+        x = np.asarray(x, dtype=float)
+        if x.shape != (int(n_obj),) or not np.all(np.isfinite(x)):
+            raise ValueError(f"obj_mods {name} must be finite with one value per object")
+        return x
+    if group_alpha or group_intercept:
+        if group is None:
+            raise ValueError("group_alpha / group_intercept need group")
+        g = vec(group, "group")
+        if not np.all((g == 0) | (g == 1)):
+            raise ValueError("group must be 0 or 1")
+        arr["g1"] = g
+        if group_alpha:
+            labels.append("alpha_agn_g1"); bounds["alpha_agn_g1"] = tuple(float(v) for v in alpha_bounds)
+        if group_intercept:
+            labels.append("eiv_dM0_g1"); bounds["eiv_dM0_g1"] = (-1.0, 1.0)
+    for key, x, lab in (("u_alpha", u_alpha, "a"), ("u_beta", u_beta, "b"), ("u_eta", u_eta, "h"), ("x_m0", x_m0, "delta")):
+        if x is not None:
+            arr[key] = vec(x, key); labels.append(f"eiv_mod_{lab}_q"); bounds[f"eiv_mod_{lab}_q"] = (0.0, 1.0)
+    if s_quad:
+        labels.append("eiv_mod_gamma_q"); bounds["eiv_mod_gamma_q"] = (0.0, 1.0)
+    if not labels:
+        raise ValueError("obj_mods_config: nothing switched on")
+    return dict(labels=labels, bounds=bounds, prior_sd=sd, group_alpha=bool(group_alpha), group_intercept=bool(group_intercept),
+                s_quad=bool(s_quad), **arr)
+
+
+def gauss_from_quantile(q, sd, xp=np):
+    """Centered Gaussian value with standard deviation sd at prior quantile q (q = 0.5 gives exactly 0)."""
+    erfinv = jax.scipy.special.erfinv if xp is jnp else __import__("scipy.special", fromlist=["erfinv"]).erfinv
+    q = xp.clip(q, 1e-12, 1.0 - 1e-12)
+    return sd * np.sqrt(2.0) * erfinv(2.0 * q - 1.0)
+
+
 def distance_nodes_interp(z, cfg):
     """(interval index k, fraction f) of each redshift for D(z) = (1 - f) D[k] + f D[k + 1], linear in ln(1 + z).
-    Redshifts outside the node range are refused (no extrapolation)."""
+    Redshifts outside the node range are refused (no extrapolation). Bins mode: (bin index, 0)."""
     z = np.asarray(z, dtype=float)
     zn = np.asarray(cfg["z_nodes"], dtype=float)
     if np.any(z < zn[0] - 1e-9) or np.any(z > zn[-1] + 1e-9):
         raise ValueError(f"redshifts outside the node range [{zn[0]}, {zn[-1]}]: min {z.min()}, max {z.max()}")
+    if cfg.get("mode") == "bins":
+        k = np.clip(np.searchsorted(zn, z, side="right") - 1, 0, zn.size - 2)
+        return k.astype(np.int64), np.zeros(z.size)
     x, xn = np.log1p(np.clip(z, zn[0], zn[-1])), np.log1p(zn)
     k = np.clip(np.searchsorted(xn, x, side="right") - 1, 0, zn.size - 2)
     f = (x - xn[k]) / (xn[k + 1] - xn[k])
@@ -147,7 +232,7 @@ def _grid_cast(grid, dtype):
 class BatchedLogL:
     def __init__(self, static, cosmo_model, labels, fixed=None, *, early_de_guard=False, precision="f64",
                  chunk=None, selection=None, sel_gh=None, sel_lmode="moment", sel_quad=None, sel_numerator=None,
-                 sel_block=None, distance_nodes=None, dust_coef=None, tau_matt=None, robust=None):
+                 sel_block=None, distance_nodes=None, dust_coef=None, tau_matt=None, robust=None, obj_mods=None):
         if precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}")
         self.ref = J.EivJaxLikelihood(static, cosmo_model, early_de_guard=early_de_guard)
@@ -189,6 +274,19 @@ class BatchedLogL:
         self.robust = None
         if robust is not None:
             self.robust = dict(q=jnp.asarray(robust["q"], dtype=vd), scale=float(robust["scale"]))
+        self.mods = None
+        if obj_mods is not None:
+            if selection is not None:
+                raise ValueError("obj_mods is not implemented with the selection term")
+            missing = [l for l in obj_mods["labels"] if l not in self.labels and l not in self.fixed]
+            if missing:
+                raise ValueError(f"obj_mods labels neither sampled nor fixed: {missing}")
+            self.mods = dict(obj_mods)
+            for k in ("g1", "u_alpha", "u_beta", "u_eta", "x_m0"):
+                if k in self.mods:
+                    if np.asarray(self.mods[k]).size != self.n_obj:
+                        raise ValueError("obj_mods arrays must match the sample")
+                    self.mods[k] = jnp.asarray(self.mods[k], dtype=vd)
         self.dnodes = None
         if distance_nodes is not None:
             cfg = dict(distance_nodes)
@@ -252,7 +350,19 @@ class BatchedLogL:
         """D(z_i) per object (distance-node mode only)."""
         dn = self.dnodes
         d = self.node_values(p)
+        if dn["cfg"].get("mode") == "bins":
+            return d[dn["k"]]
         return (1.0 - dn["f"]) * d[dn["k"]] + dn["f"] * d[dn["k"] + 1]
+
+    def mod_values(self, p):
+        """Physical values of the obj_mods coefficients (a, b, h, gamma, delta; absent ones omitted)."""
+        md = self.mods
+        out = {}
+        for lab in ("a", "b", "h", "gamma", "delta"):
+            key = f"eiv_mod_{lab}_q"
+            if key in md["labels"]:
+                out[lab] = gauss_from_quantile(jnp.asarray(p[key], dtype=self.vd), md["prior_sd"][lab], xp=jnp)
+        return out
 
     def _distance_terms(self, p):
         if self.dnodes is not None:
@@ -293,6 +403,22 @@ class BatchedLogL:
         mu, sigma_lens, sigma_mu_z = self._distance_terms(p)
         M0, alpha, beta = p["M0_agn"], p["alpha_agn"], p["beta_agn"]
         eta2 = jnp.exp(2.0 * p[E.EIV_LOG_ETA_PARAM])
+        gamma = None
+        if self.mods is not None:  # per-object alpha, beta, eta, M0 (vectors); scalars stay scalars when unused
+            md, mv = self.mods, self.mod_values(p)
+            if md["group_alpha"]:
+                alpha = alpha + (jnp.asarray(p["alpha_agn_g1"], dtype=vd) - alpha) * md["g1"]
+            if md["group_intercept"]:
+                M0 = M0 + jnp.asarray(p["eiv_dM0_g1"], dtype=vd) * md["g1"]
+            if "a" in mv:
+                alpha = alpha * jnp.exp(mv["a"] * md["u_alpha"])
+            if "b" in mv:
+                beta = beta + mv["b"] * md["u_beta"]
+            if "h" in mv:
+                eta2 = eta2 * jnp.exp(2.0 * mv["h"] * md["u_eta"])
+            if "delta" in mv:
+                M0 = M0 + mv["delta"] * md["x_m0"]
+            gamma = mv.get("gamma")
         st2 = jnp.exp(2.0 * p[E.EIV_LOG_TAU_STD_PARAM])
         k2 = self.ref._k2(p)
         tau0 = p[E.EIV_TAU0_PARAM]
@@ -326,7 +452,10 @@ class BatchedLogL:
             tbar = tau0_b + tau_l_b * (cP[:, None] + offs) + (tau_z_b * b["zeta"])[:, None]
         else:
             tbar = (tau0_b + tau_l_b * self.tau_matt + tau_z_b * b["zeta"])[:, None] + 0.0 * offs
-        sbar = (cM[:, None] + offs - beta_b * tbar) / alpha_b
+        col = lambda x: x[:, None] if jnp.ndim(x) == 1 else x  # noqa: E731
+        sbar = (cM[:, None] + offs - col(beta_b) * tbar) / col(alpha_b)
+        if gamma is not None:
+            sbar = sbar + jnp.asarray(gamma, dtype=bd) * (0.5 * (cP[:, None] + offs)) ** 2
         ratio = beta_b / alpha_b
         s_ss = ratio * ratio * st2_b + eta2_b + k2_b * b["var_s"]
         s_tt = st2_b + k2_b * b["var_t"]
@@ -342,7 +471,7 @@ class BatchedLogL:
         if self.sel is not None:
             ll = ll + self._sel_blocked(lnprior, lnx, offs, cM, cP, alpha_b, beta_b, tau0_b, tau_l_b, tau_z_b, st2_b,
                                         eta2_b, k2_b)
-        valid = det_ok & jnp.isfinite(alpha) & (jnp.abs(alpha) >= 1e-3)
+        valid = det_ok & jnp.all(jnp.isfinite(alpha)) & jnp.all(jnp.abs(alpha) >= 1e-3)
         if self.cosmo_model == "Flatw0waCDM" and self.early_de_guard:
             valid = valid & (p["w0"] + p["wa"] < 0.0)
         return ll, valid
