@@ -851,23 +851,34 @@ def dho_stationary_variance_factor(tau_fast, tau_slow, *, eps=1e-12):
     return np.ones_like(np.broadcast_arrays(fast, slow)[0], dtype=float)
 
 
-def regularize_cov_from_percentiles(x16, x84, y16, y84, cov_xy, var_x, var_y, eps=1e-8):
-    """Covariance of (x, y) with percentile widths: variances from the central 68% intervals, correlation from the
-    sample moments (cov_xy / sqrt(var_x var_y), with var_x, var_y the sample variances of the same draws).
+def gaussian_rank_correlation(x, y):
+    """Correlation of (x, y) from ranks: Spearman r_s converted to the Pearson correlation of a Gaussian pair,
+    2 sin(pi r_s / 6). Robust to heavy tails and outliers, and consistent with widths from percentiles (both
+    describe the Gaussian core of the draws)."""
+    from scipy.stats import rankdata
 
-    The correlation must come from moments of one kind: dividing the moment covariance by the percentile widths
-    exceeds 1 whenever the tails are heavier than Gaussian (moment sd > 68% half-width), and the clip at 1 - eps
-    then turned well-measured correlations of about 0.9 into an exactly degenerate (s, t) error ellipse."""
+    rx, ry = rankdata(np.asarray(x, dtype=float)), rankdata(np.asarray(y, dtype=float))
+    if np.std(rx) <= 0 or np.std(ry) <= 0:
+        return 0.0
+    r_s = float(np.corrcoef(rx, ry)[0, 1])
+    return float(2.0 * np.sin(np.pi * r_s / 6.0))
+
+
+def regularize_cov_from_percentiles(x16, x84, y16, y84, rho, eps=1e-8):
+    """Covariance of (x, y) with variances from the central 68% intervals and the correlation rho (from
+    :func:`gaussian_rank_correlation` of the same draws).
+
+    The correlation used to be the moment covariance divided by the percentile widths; that ratio exceeds 1 whenever
+    the tails are heavier than Gaussian, and the clip at 1 - eps then turned well-measured correlations of about 0.9
+    into an exactly degenerate (s, t) error ellipse. The clip now only guards exactly monotone draws (r_s = +-1)."""
     # 1) variance estimates from central 68% interval
     sx = 0.5 * (x84 - x16)
     sy = 0.5 * (y84 - y16)
     vx, vy = max(sx*sx, 0.0), max(sy*sy, 0.0)
     # early exit if any variance is ~0: set cov to 0
-    if vx <= 0 or vy <= 0 or var_x <= 0 or var_y <= 0:
+    if vx <= 0 or vy <= 0:
         return max(vx, eps), max(vy, eps), 0.0
-    # 2) moment correlation (|rho| <= 1 by Cauchy-Schwarz; the clip only guards an exactly degenerate pair)
-    rho = cov_xy / np.sqrt(var_x * var_y)
-    rho = max(min(rho, 1.0 - eps), -1.0 + eps)
+    rho = max(min(float(rho), 1.0 - eps), -1.0 + eps)
     cov_xy_reg = rho * sx * sy
     return vx, vy, cov_xy_reg
 
@@ -1212,17 +1223,13 @@ def process_samples(
                 result[f"log_lag_bc_{band}_RF_err"] = err
 
     samples_log_sigma_uv = log_sigma_uv / np.log(10)
-    cov_matrix = np.cov(samples_log_sigma_uv, samples_log_tau_uv_rf)
-    cov_log_sigma_tau = cov_matrix[0, 1]
-    
+
     vx, vy, cov_log_sigma_tau_reg = regularize_cov_from_percentiles(
         np.percentile(samples_log_sigma_uv, 16),
         np.percentile(samples_log_sigma_uv, 84),
         np.percentile(samples_log_tau_uv_rf, 16),
         np.percentile(samples_log_tau_uv_rf, 84),
-        cov_log_sigma_tau,
-        cov_matrix[0, 0],
-        cov_matrix[1, 1],
+        gaussian_rank_correlation(samples_log_sigma_uv, samples_log_tau_uv_rf),
     )
     result['cov_log_sigma_uv_log_tau_uv_rf'] = cov_log_sigma_tau_reg
     print("Regularized covariance: ", cov_log_sigma_tau_reg)

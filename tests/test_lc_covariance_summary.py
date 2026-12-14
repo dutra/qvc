@@ -1,43 +1,68 @@
-"""(log sigma, log tau) covariance summary of the light-curve posterior: percentile widths with the moment correlation."""
+"""(log sigma, log tau) covariance summary of the light-curve posterior: percentile widths with a rank-based
+(Gaussian-consistent) correlation."""
 
 import numpy as np
 
-from qvc.light_curve.multiband_fit_utils import regularize_cov_from_percentiles
+from qvc.light_curve.multiband_fit_utils import gaussian_rank_correlation, regularize_cov_from_percentiles
+
+EPS = 1e-8
 
 
 def _summary(x, y):
-    c = np.cov(x, y)
     return regularize_cov_from_percentiles(np.percentile(x, 16), np.percentile(x, 84), np.percentile(y, 16),
-                                           np.percentile(y, 84), c[0, 1], c[0, 0], c[1, 1])
+                                           np.percentile(y, 84), gaussian_rank_correlation(x, y), eps=EPS)
 
 
-def test_heavy_tails_keep_the_correlation():
-    """Student-t draws (moment sd above the 68% half-width) with correlation 0.9: the summary keeps about 0.9
-    instead of reaching the 1 - eps cap (moment covariance over percentile widths would exceed 1)."""
+def _corr(v):
+    vx, vy, cxy = v
+    return cxy / np.sqrt(vx * vy)
+
+
+def _pd(v):
+    vx, vy, cxy = v
+    return vx > 0 and vy > 0 and vx * vy - cxy * cxy > 0
+
+
+def test_gaussian_draws_unchanged_within_noise():
+    rng = np.random.default_rng(1)
+    for rho in (-0.5, 0.0, 0.6, 0.9):
+        z = rng.multivariate_normal([0, 0], [[0.04, rho * 0.06], [rho * 0.06, 0.09]], 20000)
+        v = _summary(z[:, 0], z[:, 1])
+        assert abs(_corr(v) - rho) < 0.02 and _pd(v)
+        assert abs(v[0] - 0.04) < 0.003 and abs(v[1] - 0.09) < 0.006
+
+
+def test_heavy_tails_stay_inside_without_clipping():
+    """Student-t draws with correlation 0.9: about 0.9, strictly inside (-1, 1) (the moment covariance over the
+    percentile widths would exceed 1 here)."""
     rng = np.random.default_rng(0)
     n, rho = 4000, 0.9
     z = rng.multivariate_normal([0, 0], [[1, rho], [rho, 1]], n)
-    w = np.sqrt(3.0 / rng.chisquare(3.0, n))  # t with 3 dof: heavy tails
+    w = np.sqrt(3.0 / rng.chisquare(3.0, n))
     x, y = 0.2 * z[:, 0] * w, 0.5 * z[:, 1] * w
-    c = np.cov(x, y)
     sx = 0.5 * (np.percentile(x, 84) - np.percentile(x, 16))
     sy = 0.5 * (np.percentile(y, 84) - np.percentile(y, 16))
-    assert c[0, 1] / (sx * sy) > 1.0  # the inconsistent ratio would have been capped
-    vx, vy, cxy = _summary(x, y)
-    r = cxy / np.sqrt(vx * vy)
-    assert abs(r - rho) < 0.03
-    np.testing.assert_allclose([vx, vy], [sx * sx, sy * sy])
+    assert np.cov(x, y)[0, 1] / (sx * sy) > 1.0
+    r = gaussian_rank_correlation(x, y)
+    assert abs(r - rho) < 0.03 and abs(r) < 1.0 - 1e-3
+    v = _summary(x, y)
+    assert abs(_corr(v) - r) < 1e-12 and _pd(v)
 
 
-def test_gaussian_draws_unchanged_scale():
-    rng = np.random.default_rng(1)
-    z = rng.multivariate_normal([0, 0], [[0.04, -0.03], [-0.03, 0.09]], 20000)
-    vx, vy, cxy = _summary(z[:, 0], z[:, 1])
-    assert abs(cxy / np.sqrt(vx * vy) - (-0.5)) < 0.02
-    assert abs(vx - 0.04) < 0.003 and abs(vy - 0.09) < 0.006
+def test_outliers_do_not_create_correlation():
+    """Uncorrelated bulk plus 1% strongly correlated outliers: the moment correlation is large, the rank-based one
+    stays near 0."""
+    rng = np.random.default_rng(2)
+    x, y = rng.normal(0, 1, 2000), rng.normal(0, 1, 2000)
+    k = 20
+    x[:k] = y[:k] = rng.normal(0, 30, k)
+    assert np.corrcoef(x, y)[0, 1] > 0.3
+    v = _summary(x, y)
+    assert abs(_corr(v)) < 0.08 and _pd(v)
 
 
 def test_degenerate_inputs():
-    assert regularize_cov_from_percentiles(0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 1.0)[2] == 0.0
-    vx, vy, cxy = _summary(np.arange(100.0), 2.0 * np.arange(100.0))  # exactly collinear draws
-    assert abs(cxy / np.sqrt(vx * vy)) < 1.0
+    assert regularize_cov_from_percentiles(0.0, 0.0, -1.0, 1.0, 0.5)[2] == 0.0
+    v = _summary(np.arange(100.0), 2.0 * np.arange(100.0))  # exactly monotone draws: r_s = 1, clipped
+    assert abs(_corr(v)) < 1.0 and _pd(v)
+    assert gaussian_rank_correlation(np.ones(10), np.arange(10.0)) == 0.0
