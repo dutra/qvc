@@ -1652,6 +1652,103 @@ def test_sdss_psf_host_fraction_uses_prediction_only_typical_fwhm():
     assert "component_host_fraction" not in prediction
 
 
+def _host_fraction_prediction(host_scale_arcsec):
+    host_scale_arcsec = np.asarray(host_scale_arcsec, dtype=float)
+    n_draws = host_scale_arcsec.size
+    return {
+        "rest_wave": np.array([2000.0, 3000.0]),
+        "host_total_rest_sed": np.tile([1.0, 3.0], (n_draws, 1)),
+        "dust_rest_sed": np.tile([0.2, 0.4], (n_draws, 1)),
+        "agn_rest_sed": np.tile([4.0, 6.0], (n_draws, 1)),
+        "log_host_capture_scale_arcsec_fit": np.log(host_scale_arcsec),
+    }
+
+
+def test_psf_host_fraction_circular_law_is_bit_identical_to_old_formula():
+    host_scale = np.array([0.3, 1.0, 2.0, 5.0])
+    prediction = _host_fraction_prediction(host_scale)
+    effective_radius = (
+        np.sqrt(2.0) * joint.SDSS_TYPICAL_PSF_FWHM_ARCSEC / 2.354820045
+    )
+    old_capture = effective_radius**2 / (
+        effective_radius**2 + np.exp(np.log(host_scale)) ** 2
+    )
+    host, agn = 2.3, 5.0
+    old_fraction = old_capture * host / (agn + old_capture * host)
+
+    class OldConfig:
+        class galaxy:
+            pass
+
+    for law in (joint.psf_host_response_of(OldConfig()), "circular"):
+        assert law == "circular"
+        result = joint.add_sdss_psf_host_fraction_prediction(
+            prediction, psf_host_response=law
+        )
+        np.testing.assert_array_equal(
+            result["component_host_capture_fraction"][:, 0], old_capture
+        )
+        np.testing.assert_array_equal(
+            result["component_host_fraction"][:, 0], old_fraction
+        )
+
+
+def test_psf_host_fraction_gaussian_fit_law_uses_gaussian_response():
+    from jaxsedfit.model import aperture
+    from scipy.special import exp1
+
+    if not hasattr(aperture, "_gaussian_psf_fit_capture_fraction"):
+        pytest.skip("JAXSEDFit lacks the gaussian_fit PSF host response.")
+    host_scale = np.array([0.3, 1.0, 2.0, 5.0])
+    result = joint.add_sdss_psf_host_fraction_prediction(
+        _host_fraction_prediction(host_scale), psf_host_response="gaussian_fit"
+    )
+    sigma = joint.SDSS_TYPICAL_PSF_FWHM_ARCSEC / 2.354820045
+    a = host_scale**2 / (4.0 * sigma**2)
+    # Gaussian PSF-fit response P(a) = 1 - a exp(a) E1(a), evaluated with scipy.
+    capture = 1.0 - a * np.exp(a) * exp1(a)
+    host, agn = 2.3, 5.0
+    expected = capture * host / (agn + capture * host)
+    np.testing.assert_allclose(
+        result["component_host_capture_fraction"][:, 0], capture, rtol=1e-10
+    )
+    np.testing.assert_allclose(
+        result["component_host_fraction"][:, 0], expected, rtol=1e-10
+    )
+
+
+def test_psf_host_fraction_gaussian_fit_vs_circular_extended_and_compact():
+    from jaxsedfit.model import aperture
+
+    if not hasattr(aperture, "_gaussian_psf_fit_capture_fraction"):
+        pytest.skip("JAXSEDFit lacks the gaussian_fit PSF host response.")
+    fwhm = joint.SDSS_TYPICAL_PSF_FWHM_ARCSEC
+    # Extended host R/FWHM = 1.1, compact host R/FWHM = 0.25.
+    prediction = _host_fraction_prediction(np.array([1.1 * fwhm, 0.25 * fwhm]))
+    circular = joint.add_sdss_psf_host_fraction_prediction(
+        prediction, psf_host_response="circular"
+    )["component_host_fraction"][:, 0]
+    gaussian = joint.add_sdss_psf_host_fraction_prediction(
+        prediction, psf_host_response="gaussian_fit"
+    )["component_host_fraction"][:, 0]
+    assert gaussian[0] > circular[0]
+    assert gaussian[1] < circular[1]
+    assert circular[1] - gaussian[1] < 0.05 * circular[1]
+
+
+def test_psf_host_response_of_reads_config_and_rejects_unknown_law():
+    class Galaxy:
+        psf_host_response = " Gaussian_Fit "
+
+    class Config:
+        galaxy = Galaxy()
+
+    assert joint.psf_host_response_of(Config()) == "gaussian_fit"
+    assert joint.psf_host_response_of(object()) == "circular"
+    with pytest.raises(ValueError, match="Unknown psf_host_response"):
+        joint.psf_host_capture_fraction(1.0, 1.0, "annulus")
+
+
 def test_verify_new_posterior_bundle_requires_v2_schema(tmp_path):
     current = tmp_path / "current.h5"
     with h5py.File(current, "w") as handle:

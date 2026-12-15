@@ -1663,17 +1663,59 @@ def predict_catalog_posterior(fitter, *, kind, **prediction_kwargs):
     )
 
 
+def psf_host_response_of(config):
+    """Return the PSF host-capture law of a JAXSEDFit config.
+
+    ``"circular"`` when the config has no ``galaxy.psf_host_response`` (a
+    JAXSEDFit that predates the option can fit only the circular law).
+    """
+    galaxy = getattr(config, "galaxy", None)
+    law = getattr(galaxy, "psf_host_response", None)
+    if law is None:
+        return "circular"
+    return str(law).strip().lower()
+
+
+def psf_host_capture_fraction(effective_radius_arcsec, host_scale_arcsec, psf_host_response):
+    """Host capture fraction of PSF photometry under JAXSEDFit's own law.
+
+    Calls the capture function that the JAXSEDFit model applies to PSF bands
+    for ``psf_host_response`` so the derived fraction matches the fitted model.
+    """
+    from jaxsedfit.model import aperture
+
+    law = "circular" if psf_host_response is None else str(psf_host_response).strip().lower()
+    if law == "circular":
+        capture_fn = aperture._host_capture_fraction
+    elif law == "gaussian_fit":
+        capture_fn = getattr(aperture, "_gaussian_psf_fit_capture_fraction", None)
+        if capture_fn is None:
+            raise ValueError(
+                "psf_host_response='gaussian_fit' requires a JAXSEDFit that provides "
+                "_gaussian_psf_fit_capture_fraction."
+            )
+    else:
+        raise ValueError(
+            f"Unknown psf_host_response {psf_host_response!r}; expected "
+            "'circular' or 'gaussian_fit'."
+        )
+    return np.asarray(capture_fn(effective_radius_arcsec, host_scale_arcsec), dtype=float)
+
+
 def add_sdss_psf_host_fraction_prediction(
     prediction,
     *,
     rest_wavelength=HOST_FRACTION_REST_WAVELENGTH_ANGSTROM,
     psf_fwhm_arcsec=SDSS_TYPICAL_PSF_FWHM_ARCSEC,
+    psf_host_response="circular",
 ):
     """Add posterior PSF host fractions using main's fitted host scale.
 
     The typical SDSS FWHM is used only for this derived prediction. It is not
     supplied to the fitted photometry and therefore cannot change the
-    likelihood or sampled latent sites.
+    likelihood or sampled latent sites. ``psf_host_response`` must be the
+    fitted config's ``galaxy.psf_host_response`` so the capture law matches
+    the model that produced the posterior.
     """
     required = (
         "rest_wave",
@@ -1751,7 +1793,7 @@ def add_sdss_psf_host_fraction_prediction(
         np.sqrt(2.0) * float(psf_fwhm_arcsec) / 2.354820045
     )
     host_scale = np.exp(log_scale)
-    capture = effective_radius**2 / (effective_radius**2 + host_scale**2)
+    capture = psf_host_capture_fraction(effective_radius, host_scale, psf_host_response)
     captured_host = capture * host_2500
     denominator = agn_2500 + captured_host
     fractions = np.where(denominator > 0.0, captured_host / denominator, np.nan)
@@ -4006,7 +4048,9 @@ def run_one_fit(
             fitter,
             kind="plot",
         )
-        prediction = add_sdss_psf_host_fraction_prediction(prediction)
+        prediction = add_sdss_psf_host_fraction_prediction(
+            prediction, psf_host_response=psf_host_response_of(fitter.config)
+        )
         m2500_samples = posterior_samples_for_m2500(
             fit_result.samples,
             prediction,
@@ -4227,7 +4271,9 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
         fitter,
         kind="plot",
     )
-    prediction = add_sdss_psf_host_fraction_prediction(prediction)
+    prediction = add_sdss_psf_host_fraction_prediction(
+        prediction, psf_host_response=psf_host_response_of(fitter.config)
+    )
     m2500_samples = posterior_samples_for_m2500(
         fitter.samples,
         prediction,
