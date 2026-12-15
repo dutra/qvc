@@ -45,6 +45,7 @@ def main():
                 fixed={"H0": H0_FIXED, "eiv_tau_z": 0.0}, n_obj=int(static["z"].size),
                 prior_profile=kw.get("prior_profile"), capture_labels=c["labels"])
     print("[check] meta", json.dumps(meta), flush=True)
+    np.savetxt(f"{WORK}/ids_{tag}.txt", np.asarray(ids, dtype=str), fmt="%s")
     np.savez(f"{WORK}/static_{tag}.npz", **static)
     json.dump(meta, open(f"{WORK}/meta_{tag}.json", "w"), indent=1)
     prior = G.BoxPrior(bounds)

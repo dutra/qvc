@@ -12,9 +12,6 @@ import numpy as np
 
 import jax
 import jax.numpy as jnp
-import blackjax
-from blackjax.ns import utils as nsu
-from blackjax.ns.base import NSInfo
 
 import targets as T
 
@@ -30,7 +27,29 @@ def main():
     ap.add_argument("--maxmin", type=float, default=30.0)
     ap.add_argument("--dlogz", type=float, default=0.01)
     ap.add_argument("--tag", default="")
+    mode = ap.add_argument_group("AGN-only selection prediction (uses float64)")
+    mode.add_argument("--predict-selection", metavar="OFF.npz", help="Reuse a selection-off posterior to estimate the selected posterior and evidence")
+    mode.add_argument("--selection-table", help="Gate probability NPZ for prediction, defaults to QVC_EIV_SELECTION_TABLE")
+    mode.add_argument("--training", type=int, default=160)
+    mode.add_argument("--candidates", type=int, default=32768)
+    mode.add_argument("--checks", type=int, default=640)
+    mode.add_argument("--omega-shape", type=float, default=1., help="Beta(1,b) proposal shape on the Om0 prior interval")
     a = ap.parse_args()
+    if a.predict_selection:
+        from selection_prediction import predict
+        a.selection_table = a.selection_table or os.environ.get("QVC_EIV_SELECTION_TABLE")
+        if not a.selection_table:
+            ap.error("--predict-selection requires --selection-table or QVC_EIV_SELECTION_TABLE")
+        predict(a, T.WORK)
+        return
+    if a.selection_table:
+        ap.error("--selection-table requires --predict-selection")
+
+    import blackjax
+    from blackjax.ns import utils as nsu
+    from blackjax.ns.base import NSInfo
+    from selection_prediction import fingerprint
+    hashes = fingerprint(T.WORK, a.target) if a.target in ("lcdm", "w0wa") else None
     tgt = T.build(a.target, a.prec)
     d = tgt["d"]
     steps = a.steps or 2 * d
@@ -102,6 +121,8 @@ def main():
                wall_s=wall, first_step_s=t_first, lnZ=lnz, lnZ_err=lnz_err, lnZ_f64_reeval=lnz_re, truth=tgt["truth"],
                lnZ_minus_truth=(lnz - tgt["truth"]) if tgt["truth"] is not None else None, ess=ess,
                max_logl=float(np.max(np.asarray(final.particles.loglikelihood))), posterior=summ)
+    if hashes is not None:
+        res.update(input_sha256=hashes, labels=tgt["labels"], info=tgt["info"])
     print("[nss] RESULT " + json.dumps({k: v for k, v in res.items() if k != "posterior"}), flush=True)
     for l, s in summ.items():
         print(f"[nss]   {l}: {s['median']:.4f} +- {s['std']:.4f}", flush=True)
