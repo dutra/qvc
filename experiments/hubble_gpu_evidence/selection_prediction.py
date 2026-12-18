@@ -148,6 +148,10 @@ def predict(args, work):
     record = json.loads(src.with_suffix(".json").read_text())
     meta = json.loads((root / f"meta_{target}.json").read_text())
     info = record.get("info", {})
+    relation = getattr(args, "agn_relation", "straight")
+    if info.get("agn_relation", "straight") != relation:
+        raise ValueError("Selection prediction requires draws from the same AGN relation")
+    meta = G.relation_meta(meta, relation)
     if (
         record.get("sampler") != "blackjax.nss"
         or record.get("target") != target
@@ -170,6 +174,8 @@ def predict(args, work):
     }
     if target == "w0wa":
         expected.update(["w0", "wa"])
+    if relation == "logcosh":
+        expected.add(G.BEND_PARAM)
     bounds = meta["bounds"]
     model = {"lcdm": "FlatLambdaCDM", "w0wa": "Flatw0waCDM"}[target]
     if (
@@ -240,6 +246,7 @@ def predict(args, work):
         summary[label] = dict(median=mid, q16=lo, q84=hi, std=np.sqrt(w @ ((col - w @ col) ** 2)))
     result = dict(
         sampler="selection_importance",
+        agn_relation=relation,
         status="approximate",
         target=target,
         source=str(src.resolve()),

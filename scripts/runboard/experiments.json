@@ -1,0 +1,37 @@
+[
+  {
+    "title": "Dust & photometry",
+    "host": "bouchet",
+    "root": "project_pi_pn38/id255/codex_dust200_dec18",
+    "log_dir": "qvc/hpc_scripts/logs/jaxqsofit/*",
+    "log_pattern": "fit_{job}_{index}",
+    "worker_root": "dust200d18/fits", "sample": "bouchet.csv",
+    "vega_groups": {"main":"dust200d18/fits","boundary":"dust200d18/fits/edge"},
+    "results": "raw.csv",
+    "analysis": "../../codex_audits/dust200_dec18/paired.csv",
+    "warmup": 500, "draws": 500, "chains": 1, "interval": 60,
+    "steps": {"1666": "Continuum", "5000": "Full Adam"},
+    "runs": [
+      {"job": "37576740", "key": "both", "name": "Combined", "count": 200, "slurm_count": 194},
+      {"job": "37576742", "key": "dust", "name": "Dust only", "count": 200, "slurm_count": 194},
+      {"job": "37576745", "key": "phot", "name": "5% + tilt", "count": 200, "slurm_count": 194}
+      ,{"job":"37577444","key":"disk","name":"Both + disk","count":200,"slurm_count":194},
+      {"job":"37580901","key":"echo","name":"Full response","count":200,"slurm_count":194}
+    ]
+  }
+  ,{
+    "title": "Boundary sample · 26",
+    "worker_only": true, "worker_root": "dust200d18/fits/edge",
+    "vega_groups": {"main":"dust200d18/fits","boundary":"dust200d18/fits/edge"},
+    "analysis": "../../codex_audits/dust200_dec18/boundary/paired.csv",
+    "warmup":500, "draws":500, "chains":1, "interval":60,
+    "steps":{"1666":"Continuum","5000":"Full Adam"},
+    "runs":[
+      {"job":"both","key":"both","name":"Combined","count":26},
+      {"job":"dust","key":"dust","name":"Dust only","count":26},
+      {"job":"phot","key":"phot","name":"5% + tilt","count":26},
+      {"job":"disk","key":"disk","name":"Both + disk","count":26},
+      {"job":"echo","key":"echo","name":"Full response","count":26}
+    ]
+  }
+]

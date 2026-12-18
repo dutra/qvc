@@ -1,0 +1,34 @@
+Screen { background: #080908; color: #f8f8f2; }
+#top { height: 3; padding: 1 2 0 2; background: #21221d; }
+#cards { height: 5; margin: 1 1 0 1; }
+.metric { width: 1fr; background: #181915; padding: 1 2; margin: 0 1; }
+#runs { height: auto; background: #11120f; margin: 1 2 0 2; padding: 1 2; }
+#body { height: 1fr; margin: 1 2; }
+#feed { width: 1fr; background: #11120f; }
+#rail { width: 35%; max-width: 72; min-width: 40; margin-left: 2; background: #11120f; padding: 1 2; }
+#detail { height: auto; }
+#events { margin-top: 1; height: auto; }
+#activity { height: 3; padding: 1 2 0 2; }
+#find { height: 3; display: none; border: tall #a6e22e; background: #36372e; }
+DataTable { background: #11120f; color: #f8f8f2; width: 100%; height: 1fr; scrollbar-size: 1 1; scrollbar-color: #36372e; }
+DataTable > .datatable--header { background: #21221d; color: #bcbcae; text-style: bold; }
+DataTable > .datatable--even-row { background: #181915; }
+DataTable > .datatable--odd-row { background: #11120f; }
+DataTable > .datatable--cursor, DataTable:focus > .datatable--cursor { background: #36372e; color: #f8f8f2; text-style: bold; }
+#notice { height: auto; background: #301f13; color: #ffcf89; padding: 0 2; display: none; max-height: 3; }
+Footer { background: #21221d; color: #f8f8f2; }
+FooterKey > .footer-key--key { background: #36372e; color: #a6e22e; }
+.compact #rail { display: none; }
+.compact .metric { padding: 0 1; margin: 0 0 0 1; }
+.compact #cards { height: 3; margin: 1 1 0 0; }
+.compact #body { margin: 1 1 0 1; }
+.compact #runs { margin: 1 1 0 1; padding: 0 1; }
+.compact #top { padding: 0 1; height: 1; }
+.compact #activity { height: 1; padding: 0 1; }
+.short #cards { display: none; }
+.short #runs { padding: 0 1; margin-top: 0; }
+.short #top { height: 1; padding: 0 1; }
+.short #activity { height: 1; padding: 0 1; }
+.short #body { margin-top: 0; }
+#helpbox { width: 72; max-width: 96%; height: auto; background: #11120f; border: round #a6e22e; padding: 1 3; }
+Help { align: center middle; background: #050604 70%; }

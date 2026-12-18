@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--maxmin", type=float, default=30.0)
     ap.add_argument("--dlogz", type=float, default=0.01)
     ap.add_argument("--tag", default="")
+    ap.add_argument("--agn-relation", choices=("straight", "logcosh"), default="straight")
     mode = ap.add_argument_group("AGN-only selection prediction (uses float64)")
     mode.add_argument("--predict-selection", metavar="OFF.npz", help="Reuse a selection-off posterior to estimate the selected posterior and evidence")
     mode.add_argument("--selection-table", help="Gate probability NPZ for prediction, defaults to QVC_EIV_SELECTION_TABLE")
@@ -50,7 +51,9 @@ def main():
     from blackjax.ns.base import NSInfo
     from selection_prediction import fingerprint
     hashes = fingerprint(T.WORK, a.target) if a.target in ("lcdm", "w0wa") else None
-    tgt = T.build(a.target, a.prec)
+    if a.agn_relation == "logcosh":
+        a.tag += "_logcosh"
+    tgt = T.build(a.target, a.prec, a.agn_relation)
     d = tgt["d"]
     steps = a.steps or 2 * d
     ll = T.cube_loglike(tgt)
@@ -93,7 +96,7 @@ def main():
     lnz_re = None
     if a.prec != "f64" and tgt["truth"] is None:
         # re-evaluate every dead / live point in float64 and redo the volume integral with the same random volumes
-        t64 = T.build(a.target, "f64")
+        t64 = T.build(a.target, "f64", a.agn_relation)
         f64b = jax.jit(jax.vmap(T.cube_loglike(t64)))
         pu = np.asarray(final.particles.position)
         l64 = np.concatenate([np.asarray(f64b(jnp.asarray(pu[i:i + 400]))) for i in range(0, len(pu), 400)])

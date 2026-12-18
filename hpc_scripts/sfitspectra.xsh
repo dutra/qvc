@@ -631,9 +631,9 @@ parser.add_argument(
 parser.add_argument(
     "--cpus-per-task",
     type=positive_int,
-    default=cpus_per_task,
+    default=None,
     help=(
-        f"SLURM CPUs per task (default from the settings block: {cpus_per_task}). "
+        "SLURM CPUs per task (default one per chain). "
         "The fitter gets one XLA CPU device per CPU, so NUTS chains run in "
         "parallel only up to this number; with fewer CPUs than chains they run "
         "one after another, about chains/CPUs times the wall time."
@@ -669,9 +669,9 @@ parser.add_argument(
 parser.add_argument(
     "--nuts-chains",
     type=positive_int,
-    default=1,
+    default=None,
     help=(
-        "Number of NUTS chains passed to the fitter (default: 1). Chains run in "
+        "Number of NUTS chains passed to the fitter (default: 4 for fresh joint NUTS fits). Chains run in "
         "parallel only up to --cpus-per-task; set --cpus-per-task (and --mem) "
         "to the number of chains to run them in parallel."
     ),
@@ -727,6 +727,16 @@ cli_args = parser.parse_args()
 # count of a retried task is fixed by its saved script (NUM_CORES).
 mem = cli_args.mem
 time_limit = cli_args.time_limit
+# Keep legacy defaults for retries, resume and non-sampling methods.
+fresh_joint_nuts = (
+    not cli_args.retry and not cli_args.resume
+    and cli_args.fit_script == "fit_spectra_jaxsedfit_joint.py"
+    and getattr(cli_args, "fit_method", "optax+nuts") in ("nuts", "optax+nuts")
+)
+if cli_args.nuts_chains is None:
+    cli_args.nuts_chains = 4 if fresh_joint_nuts else 1
+if cli_args.cpus_per_task is None:
+    cli_args.cpus_per_task = cli_args.nuts_chains if fresh_joint_nuts else cpus_per_task
 cpus_per_task = cli_args.cpus_per_task
 if cli_args.nuts_chains > cpus_per_task:
     print(
@@ -1481,6 +1491,7 @@ script_content = f"""#!/usr/bin/env bash
 #SBATCH --output={log_dir}/fit_%A_%a.out
 #SBATCH --error={log_dir}/fit_%A_%a.err
 #SBATCH --nodes=1
+#SBATCH --ntasks=1
 #SBATCH --cpus-per-task={cpus_per_task}
 #SBATCH --time={time_limit}
 #SBATCH --mem={mem}

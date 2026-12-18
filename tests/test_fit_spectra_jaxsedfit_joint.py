@@ -307,7 +307,11 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     assert len(used_phot) == 5
     assert config.spectroscopy.resolving_power == pytest.approx(2000.0)
     assert config.spectroscopy.aperture_diameter_arcsec == pytest.approx(2.0)
-    assert config.likelihood.reference_spectrum_floor == pytest.approx(0.08)
+    if joint.reference_chi2_supported():
+        assert config.likelihood.reference_spectrum_floor == pytest.approx(0.08)
+    else:
+        assert joint._ALLOW_MISSING_REFERENCE_CHI2
+        assert not hasattr(config.likelihood, "reference_spectrum_floor")
     assert config.agn.fit_lines is True
     assert config.agn.tied_lines is True
     assert config.agn.fit_feii is False
@@ -3649,6 +3653,11 @@ def test_sub_lyman_cli_is_off_by_default_and_validated():
 def test_sub_lyman_config_is_unchanged_when_off(tmp_path):
     pytest.importorskip("jaxsedfit")
     off, _ = _sub_lyman_config(tmp_path, 2.6)
+    assert joint.config_photometry_exclusion(off) == {}
+    if not hasattr(off.likelihood, joint.PHOTOMETRY_EXCLUSION_WAVELENGTH_FIELD):
+        with pytest.raises(SystemExit, match="drop-sub-lyman-photometry"):
+            joint.require_photometry_exclusion_support(SimpleNamespace(drop_sub_lyman_photometry=True))
+        return
     assert off.likelihood.exclude_photometry_below_rest_wavelength is None
     on, _ = _sub_lyman_config(tmp_path, 2.6, drop_sub_lyman_photometry=True)
     assert on.likelihood.exclude_photometry_below_rest_wavelength == 912.0
@@ -3674,7 +3683,8 @@ def test_sub_lyman_config_is_unchanged_when_off(tmp_path):
 )
 def test_sub_lyman_bands_dropped_by_redshift(tmp_path, redshift, max_fraction, expected):
     pytest.importorskip("jaxsedfit")
-    from jaxsedfit.preload import rest_frame_photometry_exclusion
+    preload = pytest.importorskip("jaxsedfit.preload", reason="Optional sub-Lyman branch unavailable")
+    rest_frame_photometry_exclusion = preload.rest_frame_photometry_exclusion
 
     overrides = {"drop_sub_lyman_photometry": True}
     if max_fraction is not None:

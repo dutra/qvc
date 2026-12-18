@@ -23,10 +23,15 @@ def _inside(u):
     return jnp.all((u >= 0.0) & (u <= 1.0))
 
 
-def build(name, precision="f64"):
+def build(name, precision="f64", agn_relation="straight"):
     tag = name.split("_")[-1]
     meta = json.load(open(f"{WORK}/meta_{tag}.json"))
+    if name.startswith("toy") and agn_relation != "straight":
+        raise ValueError("Toy covariance is defined only for the straight model")
+    meta = G.relation_meta(meta, agn_relation)
     labels = meta["labels"]
+    if list(meta["bounds"]) != labels:
+        raise ValueError("Prior bounds must follow parameter order")
     prior = G.BoxPrior({k: tuple(v) for k, v in meta["bounds"].items()})
     d = len(labels)
     if name.startswith("toy"):
@@ -62,7 +67,8 @@ def build(name, precision="f64"):
 
     def ll(u):
         return L.single(prior.from_unit(jnp.clip(u, 0.0, 1.0)))
-    return dict(name=name, d=d, labels=labels, prior=prior, loglike=ll, truth=None, info=dict(precision=precision, fixed=fixed))
+    return dict(name=name, d=d, labels=labels, prior=prior, loglike=ll, truth=None, info=dict(precision=precision, fixed=fixed,
+                agn_relation=agn_relation, bounds={k: meta["bounds"][k] for k in labels}))
 
 
 def cube_loglike(tgt):

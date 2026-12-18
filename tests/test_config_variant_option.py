@@ -1,7 +1,6 @@
 """--config-variant, --allow-missing-reference-chi2 and --xla-memory-saving (wrapper and launcher).
 
-The options are off by default; the tests check that, when absent, the parsed arguments, the
-built FitConfig, the generated fit command and the submission record are unchanged.
+Fresh fits use the packaged full response. Explicit variants replace it.
 """
 import json
 import os
@@ -58,10 +57,16 @@ def _build(tmp_path):
 
 # ---------------------------------------------------------------- wrapper, default unchanged
 
-def test_parse_args_without_the_options_adds_no_attributes(tmp_path):
+def test_default_full_response(tmp_path):
     args = joint.parse_args(_common(tmp_path))
-    for name in ("config_variant", "xla_memory_saving"):
-        assert not hasattr(args, name)
+    assert not hasattr(args, "xla_memory_saving")
+    assert args.nuts_target_accept == 0.8
+    cfg = joint.apply_config_variant(_build(tmp_path)[0], joint.load_config_variant(args.config_variant))
+    assert cfg.agn.spectrum_calibration_on_all_light and cfg.galaxy.extend_dust
+    assert cfg.inference.map_screen_starts == 16 and cfg.inference.staged_map
+    assert cfg.likelihood.fit_spectrum_agn_variability
+    assert cfg.likelihood.fit_agn_variability_responsivity
+    assert cfg.likelihood.photometry_band_floor == {b + "_sdss": 0.05 for b in "ugriz"}
     assert args.allow_missing_reference_chi2 is True  # on by default: the production jaxsedfit lacks it
 
 
@@ -225,6 +230,7 @@ def test_parse_args_checks_the_variant_and_refuses_resume(tmp_path):
     good.write_text(json.dumps({"comment": "x"}))
     args = joint.parse_args([*_common(tmp_path), "--config-variant", str(good)])
     assert args.config_variant == str(good)
+    assert args.map_starts == 3 and args.nuts_target_accept == 0.65
     bad = tmp_path / "bad.json"
     bad.write_text(json.dumps({"nope": 1}))
     with pytest.raises(SystemExit):
@@ -274,7 +280,8 @@ def test_launcher_default_command_and_record_unchanged(tmp_path, monkeypatch):
         root, script_path, csv_path, _, env = L._fresh_workspace(tmp_path / "ws")
         L._use_full_qvc_package(root)
         script_path.write_text(text)
-        result = L._run_fresh(root, script_path, env, "--chisq-csv", str(csv_path), "--description", "cv")
+        result = L._run_fresh(root, script_path, env, "--chisq-csv", str(csv_path), "--description", "cv",
+                              "--nuts-chains", "1", "--cpus-per-task", "1")
         assert result.returncode == 0, result.stderr
         saved = L._only_sbatch(root)
         generated = saved.read_text()
@@ -288,6 +295,12 @@ def test_launcher_default_command_and_record_unchanged(tmp_path, monkeypatch):
         encoded = re.search(r'^export QVC_SUBMISSION_PROVENANCE_B64="([^"]*)"$', generated, re.M).group(1)
         wrapper_args = json.loads(base64.b64decode(encoded))["resolved"]["wrapper_args"]
         body = generated.replace(prefix, "PREFIX")
+        if tag == "new":
+            # Production pins the checkout and makes the single Slurm task explicit.
+            for line in ('export PYTHONPATH="' + str(root / "src") + '${PYTHONPATH:+:$PYTHONPATH}"',
+                         "#SBATCH --ntasks=1"):
+                assert line in body.splitlines()
+                body = body.replace(line + "\n", "")
         body = re.sub(r'^export QVC_SUBMISSION_PROVENANCE_B64=.*$', "", body, flags=re.M)
         out[tag] = ([c.replace(prefix, "PREFIX") for c in command], inputs, wrapper_args, body,
                     sorted(p.name.replace(prefix, "PREFIX") for p in (root / "hpc_scripts/submit/jaxqsofit").iterdir()))

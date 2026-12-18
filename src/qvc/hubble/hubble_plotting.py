@@ -3113,9 +3113,9 @@ def plot_eta_sigma_vs_redshift_colored_by_kl(
             if pd.notna(value)
         }
         if profiles == {"modified"}:
-            prior_mean = -1.0
+            prior_mean = -0.8
         elif profiles == {"default"}:
-            prior_mean = -0.5
+            prior_mean = -0.48
     if prior_mean is not None:
         ax.axhline(
             prior_mean,

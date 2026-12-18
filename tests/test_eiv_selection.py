@@ -155,6 +155,8 @@ def test_jax_matches_numpy_40_points(tmp_path, data, setup):
         f0 = jax.jit(L0.per_object)
         Lm = G.BatchedLogL(static, MODEL, labels, precision="mixed", selection=sel, sel_lmode=lm, sel_gh=7)
         fm = jax.jit(Lm.single)
+        # Reuse the compiled float64 reference across all 40 parameter vectors.
+        full = jax.jit(Lj.single)
         for x in pts:
             p, inp = _inputs(data, x, labels)
             want = _sel_term(p, sel, inp, n_gh=7, l_mode=lm)
@@ -162,7 +164,7 @@ def test_jax_matches_numpy_40_points(tmp_path, data, setup):
             # distance recipes differ (grid vs exact) at the 1e-7 mag level; the numerator (through the latent-L
             # posterior weights) carries that difference at up to a few 1e-6
             np.testing.assert_allclose(got, want, rtol=0, atol=1e-5)
-            assert abs(float(fm(x)) - float(jax.jit(Lj.single)(x))) < 5e-3
+            assert abs(float(fm(x)) - float(full(x))) < 5e-3
 
 
 def test_numpy_pipeline_switch(tmp_path, data, setup, monkeypatch):

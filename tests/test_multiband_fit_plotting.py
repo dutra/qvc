@@ -1,6 +1,17 @@
 import numpy as np
 
-from qvc.light_curve.multiband_fit_plotting import _predict_regular_band_grid
+from qvc.light_curve.multiband_fit_plotting import (
+    _light_curve_prediction_times,
+    _predict_regular_band_grid,
+)
+
+
+def test_light_curve_grid_resolves_short_features_on_long_baselines():
+    observations = np.array([60000., 52000., 54000.1, 54000.2, 54000.1])
+    grid = _light_curve_prediction_times(observations)
+    assert np.all(np.diff(grid) > 0)
+    assert np.isin(observations, grid).all()
+    assert np.isin(np.linspace(51600., 60400., 600), grid).all()
 
 
 class _RecordingPredictionModel:

@@ -1,4 +1,4 @@
-"""Several MAP starts: on by default (--map-starts 3), single start with --map-starts 1,
+"""One staged MAP after screening by default, optional multiple outer MAP fits,
 explicit seeds through the "map_seeds" key of --config-variant."""
 import inspect
 import json
@@ -27,10 +27,10 @@ def _cli(tmp_path, *extra):
     )
 
 
-def test_three_starts_are_the_default(tmp_path):
+def test_one_staged_map_after_full_response_screen(tmp_path):
     args = _cli(tmp_path)
-    assert args.map_starts == 3
-    assert joint.resolve_map_seeds(args) == [3, 13, 23]
+    assert args.map_starts == 1
+    assert joint.resolve_map_seeds(args) is None
     assert joint.map_starts_file_requested(args) is False
 
 
@@ -64,8 +64,8 @@ def test_empty_columns_have_a_stable_index_based_schema(tmp_path):
     assert joint.empty_map_starts_columns(1).keys() == {
         "map_best_start", "map_best_seed", "map_all_starts_nonfinite", "map_loss_start0"
     }
-    assert joint.map_start_column_count(_cli(tmp_path)) == 3
-    assert joint.map_start_column_count(_cli(tmp_path, "--map-starts", "1")) == 1
+    assert joint.map_start_column_count(_cli(tmp_path)) == 1
+    assert joint.map_start_column_count(_cli(tmp_path, "--map-starts", "3")) == 3
     path = tmp_path / "v.json"
     path.write_text(json.dumps({"map_seeds": [1, 2, 3, 4]}))
     assert joint.map_start_column_count(SimpleNamespace(config_variant=str(path), map_starts=1, seed=3)) == 4

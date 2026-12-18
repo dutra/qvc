@@ -1,0 +1,100 @@
+# Production fixes ledger
+
+Purpose: keep one branch that carries every bug fix, so that no fix made on a
+side branch is forgotten.
+
+- Branch: `production/all-fixes` (local worktree `../qvc_wt_production_fixes`).
+  **Private, never pushed.**
+- Built on 2026-12-14 from integration/qvc-pipeline (5fb247a9, committed
+  state) plus a merge of the GPU Hubble-fit line (026c88ce, the commit the
+  current production Hubble fits run), then the reviewed or pending fixes below.
+- Rule: every bug fix made on any side branch is added here and cherry-picked
+  onto production/all-fixes once reviewed; status is updated when a fix is
+  reviewed, merged upstream, or used in production runs.
+
+Commits on top of 5fb247a9: 26555607 (merge of 026c88ce), bdb25793, 2b38c1a0,
+ff41e28f, c2206383 (cherry-picks with `-x`, in that order), 6f53208d (test
+double of the zero-point flag tests accepts the parquet row filters that the
+pipeline line's object-id loader now passes; test-only, needed after the merge).
+Added 2026-12-14 (afternoon): ee9025aa (gap_aligned_bins edge fix, partial
+cherry-pick of 4c90afe5), 3460b755 (subtraction-test module with the
+component-echo fixes), 82fa6c76 (finite-value mask in the light-curve
+covariance summary). Independent review of these three (2026-12-14): base
+and ee9025aa accepted; 3460b755 and 82fa6c76 accepted with changes, made in
+e1298253 and 3acb23a7 (subtraction test) and f761a432 (summary medians).
+Head: f761a432. Tests at f761a432 (same files plus the new tests): 292 passed, 0 failed; test_end_to_end.py not collected (missing modules).
+
+Tests after these three (laptop, JAX 0.6.2 env): 284 passed, 0 failed over the
+changed-module test files plus the four fix-test files; test_end_to_end.py not
+collected (missing jaxqsofit / jaxsedfit, pre-existing).
+
+Tests (2026-12-14, laptop, env with JAX 0.6.2): 1739 passed, 55 failed, 11
+files not collected (missing jaxsedfit, jaxqsofit, rich, textual in that env).
+54 of the failures also fail on 5fb247a9 and/or 026c88ce (agn pivot
+checkpoint, run_demo needs xonsh, LF-comparison launcher, sfitspectra, tau_z
+float equality on the Hubble line); the one new failure after the merge
+(zero-point resume test) is fixed by 6f53208d.
+
+Merge of the GPU Hubble-fit line (commit 26555607 on production/all-fixes):
+two conflicts, both resolved without a choice of scientific behavior.
+`fit_light_curves.py` (Laplace Hessian): the Hubble line carries the original
+Laplace commit (same patch as the one already in the pipeline line), which the
+pipeline line later replaced with the reviewed per-variant exact /
+finite-difference Hessian; kept the pipeline version.
+`multiband_generate_lc.py`: docstring only, kept both paragraphs.
+
+## Fixes
+
+| Fix | Files | Original commit, branch | On production/all-fixes | Code line that needs it | Review | In integration/qvc-pipeline / PR to preview | Results the bug affected |
+|---|---|---|---|---|---|---|---|
+| Hubble selection term: numerically stable integrals when the (s, t) measurement covariance is nearly singular (correlation near +-1 gave isolated wrong values, some log-probabilities above 0) | `src/qvc/hubble/hubble_eiv_lf.py`, `src/qvc/hubble/hubble_eiv_jax_gpu.py`, tests | 08a76c1d, claude/fix-selection-numerator-dec14 | bdb25793 | GPU Hubble-fit line | independently reviewed 2026-12-14: "accept with minor changes" (same integral rule confirmed on 24,000 random inputs to 1.4e-11) | not in integration (the selection term lives only on the Hubble line); no PR | all Hubble fits with the selection term. Measured so far: refit of the clean + low z baseline with this fix gives the same result as the production code (Om0 0.133 vs 0.132, ln Z 99.42 vs 99.42), so the numerics bug did not bias that fit |
+| Hubble selection term: finite gradients at singular covariances (safe square roots, var_s = 0 guard); author's response to the review above | `src/qvc/hubble/hubble_eiv_lf.py`, `src/qvc/hubble/hubble_eiv_jax_gpu.py`, tests | b8c1aead, claude/fix-selection-numerator-dec14 | ff41e28f | GPU Hubble-fit line | not reviewed | no; no PR | gradient-based fits (NUTS, MAP) with the selection term at degenerate covariances |
+| Light-curve summary: (log sigma, log tau) correlation from the sample moments; before, the percentile-based ratio was capped at 1 - eps and gave exactly degenerate (s, t) error ellipses | `src/qvc/light_curve/multiband_fit_utils.py`, tests | a2336d99, claude/fix-selection-numerator-dec14 | 2b38c1a0 | both lines (the summaries are made by the light-curve pipeline; applies cleanly to integration) | independently reviewed 2026-12-14: "accept with minor changes" | not in integration; no PR | all Hubble fits using these light-curve summaries; existing catalogs need corrected covariances (re-summarize from the stored draws). Correlation was inflated for 79% of objects and clipped for 13%; refits with corrected inputs are running |
+| Light-curve summary: rank-based correlation (Spearman, converted with 2 sin(pi r_s / 6)), replacing the moment correlation of the row above; author's response to the review | `src/qvc/light_curve/multiband_fit_utils.py`, tests | cc2a09f0, claude/fix-selection-numerator-dec14 | c2206383 | both lines | not reviewed | no; no PR | same as the row above |
+| Subtraction ("flat or tilted") test: count component-echo light in the run's kept fraction; base-10 responsivities, per-band line factor, per-row checks (before, the "this run" panel of echo fits equaled the lines-constant limit) | `src/qvc/hubble/subtraction_test.py`, `tests/test_subtraction_test.py` | a0ce866d and 0a15b65a, claude/fix-subtraction-test-echo-dec14 (on f85a496e of feat/diagnostic-plots) | 3460b755: the standalone module as of 0a15b65a (no qvc imports; one docstring path shortened) and its tests minus the hubble_fit hook/CLI tests, the band-ratio / variability-curve reader checks and the reference-figure regression. Not brought: hubble_fit wiring, band_ratio_test.py, variability_curve.py, style sheets | analysis scripts importing the module; feat/diagnostic-plots line | 3460b755 accepted with changes (review 2026-12-14), made in e1298253 (no silent lines-constant fallback: empty component_echo entries with only non-finite responsivities are left out or raise MissingInput; missing delta_log_amp_line_<b> in every band raises, in some bands drops those bands with a warning; a fit without echoes is labeled so) and 3acb23a7 (lines-constant panel removed, value kept only as `lines_constant_limit`; untracked plots/ fallback paths removed; no default style sheet, matplotlib defaults without warning, since src/style_default.mplstyle is not tracked on this branch); these two not yet reviewed | no; no PR | flat-or-tilted slopes of fits with component echo |
+| `gap_aligned_bins`: restart edge after a first large gap of at most half a bin (180-182.5 d) put at the middle of the gap (before, first-cluster epochs moved into the next bin or `np.digitize` raised on non-monotone edges) | `src/qvc/light_curve/variability_metrics.py`, `tests/test_gap_aligned_bins.py` | 4c90afe5 (bug-fix hunk only), feat/gs-gate-statistic | ee9025aa | both lines (binned chi-square variability gate) | accepted (independent review 2026-12-14) | merged to preview (PR #46); not in integration | none measured: on the raw g-band epochs (SDSS, and SDSS+PS1+ZTF) of all 39,2xx local Stripe 82 objects the shortest first >180 d gap is 234 d, so 0 objects of the parent selection (38,825) and of the nov20 sample (7,376) are in the affected range (raw epochs, before the pipeline's cleaning) |
+| Light-curve summary: drop non-finite draw pairs before the percentile widths and the rank correlation of (log sigma, log tau); fewer than 4 finite pairs gives correlation 0 (before, one NaN draw gave a silent NaN covariance) | `src/qvc/light_curve/multiband_fit_utils.py`, `tests/test_lc_covariance_summary.py` | new on production/all-fixes (follow-up to c2206383) | 82fa6c76, f761a432 | both lines | 82fa6c76 accepted (review 2026-12-14); follow-up f761a432 (medians and widths of every summary parameter from its finite draws; all-finite draws bitwise unchanged) not yet reviewed. The legacy column `log_sigma_uv_log_tau_uv_rf_cov_psd_old` (psd_cov_from_samples, moment covariance, still NaN with a non-finite draw) is a candidate for removal | no; no PR | light-curve summaries whose posterior draws hold a non-finite value (count not measured) |
+| Requeued spectral-fit tasks: `--skip-finished-tasks` lets a requeued task whose chunk catalog exists exit without refitting. Currently an option; project rule says bug fixes are unconditional, so it still has to become the default | `hpc_scripts/sfitspectra.xsh`, tests | ffbab98b, claude/hostdust-switches-dec14 | **not applied** (listed only; make it the default first) | pipeline line | not reviewed | no; no PR | requeued spectral-fit tasks (refit work, possible duplicate rows) |
+| `f_host_2500_psf` uses the PSF host-capture law of the fitted config (was always the circular law, wrong for `gaussian_fit` fits; circular fits unchanged bit for bit). FWHM still fixed at 1.4″ (open question); catalog attribute `f_host_2500_psf_capture_model` does not yet name the law | `src/qvc/spectra/fit_spectra_jaxsedfit_joint.py`, `tests/test_fit_spectra_jaxsedfit_joint.py` | ca994e2f, claude/f-host-2500-psf-law-dec15 | fe00f29d (2026-12-15) | joint spectral fit, derived column only (not in the likelihood) | diff read by the main session; 6 tests pass, 2 Gaussian tests skip with the production jaxsedfit; no separate reviewer | not in integration; no PR | none for circular fits; `f_host_2500_psf` of existing `gaussian_fit` fits is stale until recomputed |
+
+## Candidate fixes found on other branches
+
+Scan of 2026-12-14 over all local branches and over commits since 2026-11-20
+mentioning "fix" (patch-id comparison with `git cherry`, ancestry checks and
+`gh pr list`). Commits titled "review fixes" on unmerged feature branches
+belong to that feature and are not listed.
+
+| Fix | Commit, branch | Where it stands |
+|---|---|---|
+| Light-curve fits: memory stays flat for parallel NUTS chains on CPU-limited jobs (PJRT_NPROC) | ddddeb91, fix/nuts-cpu-memory-leak | in integration (so on production/all-fixes); PR #42 merged to preview |
+| Light-curve loader ignores survey-file columns that collide with the catalog merge | 227ad580, fix/loader-extra-columns-preview | in integration (same patch, 5fb247a9); PR #52 open to preview |
+| MAP starts: review fixes (non-finite starts, resume guard, stable columns) | 1ecd52b3, claude/map-multistart-default | in integration (c1b54882); PR #43 merged |
+| `gap_aligned_bins`: restart edge after a short first gap put at the middle of the gap (before, edges could decrease and `np.digitize` could raise; affects the binned chi-square variability gate) | 4c90afe5, feat/gs-gate-statistic | merged to preview (PR #46); not in integration or the Hubble line; fix part on production/all-fixes as ee9025aa (see Fixes) |
+| EIV L2500 predictor and per-object distance modulus: NaN instead of errors for objects without usable inputs | 9813f49a, fix/l2500-posterior-predictor (also feat/eiv-likelihood) | merged to preview (inside PR #35); the predictor code is not in integration or the Hubble line, so nothing to fix there |
+| Lag diagnostic plots: draw component-echo lags (Balmer-continuum shared lag, L2500 fallback) | f8754054, claude/fix-lag-diagnostic-plots | **not in integration, not in preview, not on production/all-fixes**; applies cleanly to production/all-fixes but also adds an optional `bin_means` feature; not reviewed |
+| Pin jaxsedfit to the last commit compatible with JAX 0.6.2 | 9b6bacfa, fix/preview-tests | merged to preview (PR #38); not in integration. Environment pin, conflicts with the machines' jaxsedfit integration branch; do not cherry-pick |
+| Tests: AGN pivot checkpoint and LF-comparison launcher tests | c49378b3, 138554cd, fix/tests-agn-pivot-and-launcher | PR #37 closed; test-only; not in integration (see test results) |
+
+## Not applied, with reason (2026-12-14)
+
+| Fix | Commit | Reason |
+|---|---|---|
+| Lag diagnostic plots: component-echo lags | f8754054 | bundles an optional `bin_means` feature; not reviewed |
+| Requeued spectral-fit tasks: `--skip-finished-tasks` | ffbab98b | still an option; to be made unconditional before it is applied |
+| EIV L2500 predictor / distance modulus NaN for unusable inputs | 9813f49a | the predictor code exists only in preview, not on this branch |
+| jaxsedfit pin for JAX 0.6.2 | 9b6bacfa | environment pin that conflicts with the machines' jaxsedfit branch; must not be applied |
+
+## Requested optional analysis tools, 15 December
+
+| Commit | Scope | Verification |
+|---|---|---|
+| 42b99dd9 on private production/all-fixes | User-requested AGN-only selection prediction in experiments/hubble_gpu_evidence/run_nss.py. Default sampling unchanged. No historical outputs replaced. | 21 tests passed. Two saved-input replays matched the prototype. A 40-object smoke test verified the NSS handoff. Full selected w0wa validation and deployment remain open. |
+
+
+## 18 Dec 2026 — Full response spectral default
+
+Adopted locally for fresh spectrum + SED fits on integration and private production. See [baseline settings](baseline_settings.md#spectral-fits) for model choices, dependencies and pilot settings. Preserve historical bundles and explicit variants. Deployment to compute hosts is pending. No light-curve or Hubble likelihood changes.
+
+### JAXSEDFit production update
+
+Both local JAXSEDFit checkouts use `integration/qvc-pipeline` at `729587d`. New configurations default to the SDSS 5% floor, all-component tilt, extended dust and 16 starts. [Linearized Laplace](https://github.com/burke86/jaxsedfit/pull/195) builds on [multistart](https://github.com/burke86/jaxsedfit/pull/194). Paired perturbations preserve MAP medians. Keep NUTS for final inference. The combined implementation passed 33 focused tests and 13 additional I/O tests.

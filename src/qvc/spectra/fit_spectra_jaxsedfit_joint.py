@@ -4948,9 +4948,9 @@ def parse_args(argv=None):
     parser.add_argument(
         "--nuts-target-accept",
         type=float,
-        default=0.65,
+        default=None,
         help=(
-            "NUTS step-size target. NUTS starts from the MAP with jaxsedfit's Laplace "
+            "NUTS step-size target (0.8 for full response, otherwise 0.65). NUTS starts from the MAP with jaxsedfit's Laplace "
             "metric (fixed inverse-Hessian mass matrix, chains at Laplace draws), "
             "where a lower target than the old adapted-metric runs is used."
         ),
@@ -4970,7 +4970,7 @@ def parse_args(argv=None):
             "Number of MAP starts, with seeds --seed, --seed+10, --seed+20, ...; the start "
             "with the lowest final loss is kept and everything after the MAP (Laplace, "
             "NUTS, prediction) starts from it. 1 = the old single-start MAP. Default: "
-            f"{DEFAULT_MAP_STARTS} (seeds 3, 13, 23 with the default --seed); with --resume, "
+            f"1 after screening 16 starts for full response, {DEFAULT_MAP_STARTS} for custom variants; with --resume, "
             "the value the resumed bundles record, or 1 for runs made before this option. "
             "A --config-variant map_seeds list overrides this."
         ),
@@ -5180,8 +5180,14 @@ def parse_args(argv=None):
             load_config_variant(args.config_variant)
         except Exception as exc:  # any malformed file: a clean argparse error, not a traceback
             parser.error(f"--config-variant rejected: {exc}")
+    # Keep archived resume settings and explicit variants independent of the new model.
+    full_response = args.mode == "fit" and not args.resume and not getattr(args, "config_variant", None)
+    if full_response:
+        args.config_variant = str(Path(__file__).with_name("full_response.json"))
+    if args.nuts_target_accept is None:
+        args.nuts_target_accept = 0.8 if full_response else 0.65
     if args.map_starts is None:
-        args.map_starts = DEFAULT_MAP_STARTS
+        args.map_starts = 1 if full_response else DEFAULT_MAP_STARTS
     args.dense_mass = {"true": True, "false": False}.get(args.dense_mass, args.dense_mass)
     return args
 

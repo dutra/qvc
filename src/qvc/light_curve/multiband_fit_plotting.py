@@ -2657,6 +2657,13 @@ def save_structure_function_plot(diagnostic, data, show=False, filename_suffix=N
     plt.close(fig)
 
 
+def _light_curve_prediction_times(times):
+    """Resolve observed variability while retaining regular coverage of gaps."""
+    times = np.asarray(times, dtype=float)
+    background = np.linspace(times.min() - 400, times.max() + 400, 600)
+    return np.union1d(background, times)
+
+
 def combined_plot_filename(data, filename_suffix=None):
     """Name a combined light-curve PDF like the corresponding spectral figures."""
     sdss_name = data.get("sdss_name")
@@ -2727,8 +2734,7 @@ def save_combined_plot(samples, model, X, y, yerr, band_idx, mags_means, survey_
             )
             seeing_mag = -2.5 * np.log10(np.maximum(1.0 + seeing_relflux, 1e-6))
             y_plot = y_plot - seeing_mag
-    # A 600-point curve is already much denser than the rendered PDF pixels.
-    t_test = np.linspace(t.min() - 400, t.max() + 400, 600)
+    t_test = _light_curve_prediction_times(t)
     active_band_indices = np.unique(band_idx).astype(np.int32)
     prediction_grid = _predict_regular_band_grid(
         model,

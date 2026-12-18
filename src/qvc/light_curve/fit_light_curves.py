@@ -3014,10 +3014,7 @@ def eta_sigma_prior(eta_prior_profile=DEFAULT_ETA_PRIOR_PROFILE):
 
     _validate_eta_prior_profile(eta_prior_profile)
     if eta_prior_profile == "default":
-        return dist.TruncatedNormal(
-            MODIFIED_ETA_SIGMA_LOC, MODIFIED_TIGHT_ETA_PRIOR_SCALE,
-            low=-1.5, high=0.0, validate_args=True,
-        )
+        return dist.Normal(-0.48, 0.25)
     if eta_prior_profile == "modified":
         return dist.Normal(MODIFIED_ETA_SIGMA_LOC, MODIFIED_ETA_PRIOR_SCALE)
     return dist.TruncatedNormal(-0.5, 0.5, low=-1.5, high=0.25)
@@ -6387,8 +6384,8 @@ def main():
             "eta_sigma and model-specific eta_tau behavior; 'modified' uses "
             "eta_sigma ~ Normal(-0.8, 0.5) and eta_tau ~ Normal(0.5, 0.5) "
             "for variants with wavelength-dependent drivers. 'default' uses "
-            "truncated eta_sigma Normal(-0.8, 0.25) on [-1.5, 0] and eta_tau "
-            "Normal(0.5, 0.25) on [0, 1.5]. shared_latent_blr "
+            "eta_sigma ~ Normal(-0.48, 0.25) and eta_tau ~ "
+            "TruncatedNormal(0.5, 0.25) on [0, 1.5]. shared_latent_blr "
             "has one wavelength-independent driver and does not use eta_tau."
         ),
     )

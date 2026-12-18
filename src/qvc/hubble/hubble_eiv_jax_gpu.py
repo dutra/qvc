@@ -271,6 +271,22 @@ def _grid_cast(grid, dtype):
     return g
 
 
+BEND_PARAM = "eiv_bend"
+BEND_BOUNDS = (-0.85, 0.85)
+
+
+def relation_meta(meta, relation):
+    """Extend prepared straight-model metadata without altering the input files."""
+    if BEND_PARAM in meta["labels"] or BEND_PARAM in meta["bounds"] or BEND_PARAM in meta.get("fixed", {}):
+        raise ValueError("Expected straight input metadata without eiv_bend")
+    if relation == "straight":
+        return meta
+    if relation != "logcosh":
+        raise ValueError(f"Unknown AGN relation {relation!r}")
+    return dict(meta, labels=[*meta["labels"], BEND_PARAM],
+                bounds={**meta["bounds"], BEND_PARAM: list(BEND_BOUNDS)})
+
+
 class BatchedLogL:
     def __init__(self, static, cosmo_model, labels, fixed=None, *, early_de_guard=False, precision="f64",
                  chunk=None, selection=None, sel_gh=None, sel_lmode="moment", sel_quad=None, sel_numerator=None,
@@ -283,6 +299,11 @@ class BatchedLogL:
         self.early_de_guard = bool(early_de_guard)
         self.labels = list(labels)
         self.fixed = dict(fixed or {})
+        self.logcosh = BEND_PARAM in self.labels or BEND_PARAM in self.fixed
+        if self.labels.count(BEND_PARAM) + int(BEND_PARAM in self.fixed) > 1:
+            raise ValueError("Specify eiv_bend only once")
+        if BEND_PARAM in self.fixed and not abs(self.fixed[BEND_PARAM]) < 1:
+            raise ValueError("Monotonicity requires |eiv_bend| < 1")
         self.precision = precision
         self.chunk = chunk
         vd = jnp.float32 if precision == "f32" else jnp.float64  # per-object vectors
@@ -511,6 +532,11 @@ class BatchedLogL:
             tbar = (tau0_b + tau_l_b * self.tau_matt + tau_z_b * b["zeta"])[:, None] + 0.0 * offs
         col = lambda x: x[:, None] if jnp.ndim(x) == 1 else x  # noqa: E731
         sbar = (cM[:, None] + offs - col(beta_b) * tbar) / col(alpha_b)
+        if self.logcosh:
+            # The transition is one magnitude wide at the fixed luminosity pivot.
+            d = cP[:, None] + offs
+            bend = jnp.asarray(p[BEND_PARAM], dtype=bd)
+            sbar = sbar + bend * (jnp.logaddexp(d, -d) - np.log(2.0)) / col(alpha_b)
         if gamma is not None:
             sbar = sbar + jnp.asarray(gamma, dtype=bd) * (0.5 * (cP[:, None] + offs)) ** 2
         if "phi" in mv:
@@ -550,14 +576,16 @@ class BatchedLogL:
         ll = logsumexp(lnprior + lnx, axis=1) - logsumexp(lnprior, axis=1)
         if self.sel is not None:
             ll = ll + self._sel_blocked(lnprior, lnx, offs, cM, cP, alpha_b, beta_b, tau0_b, tau_l_b, tau_z_b, st2_b,
-                                        eta2_b, k2_b)
+                                        eta2_b, k2_b, means=(sbar, tbar) if self.logcosh else None)
         valid = det_ok & jnp.all(jnp.isfinite(alpha)) & jnp.all(jnp.abs(alpha) >= 1e-3)
+        if self.logcosh:
+            valid = valid & (jnp.abs(p[BEND_PARAM]) < 1)
         if self.cosmo_model == "Flatw0waCDM" and self.early_de_guard:
             valid = valid & (p["w0"] + p["wa"] < 0.0)
         return ll, valid
 
     # ------------------------------------------------------------------
-    def _sel_blocked(self, lnprior, lnx, offs, cM, cP, alpha, beta, tau0, tau_l, tau_z, st2, eta2, k2):
+    def _sel_blocked(self, lnprior, lnx, offs, cM, cP, alpha, beta, tau0, tau_l, tau_z, st2, eta2, k2, means=None):
         """Per-object selection terms (numerator - ln P(sel)), evaluated over blocks of objects with lax.map so that
         the GPU memory stays bounded (block size QVC_EIV_SEL_BLOCK, default 1024)."""
         b = self.b
@@ -565,6 +593,8 @@ class BatchedLogL:
         r64 = self.ref.s  # float64 per-object inputs (C can be nearly singular: its 2 x 2 algebra needs float64)
         per = dict(lnprior=lnprior, lnx=lnx, offs=offs, cM=cM, cP=cP, zeta=r64["zeta"], s_obs=r64["s_obs"],
                    t_obs=r64["t_obs"], var_s=r64["var_s"], var_t=r64["var_t"], cov_st=r64["cov_st"])
+        if means is not None:
+            per["sbar"], per["tbar"] = means
         per = {k: v[pad] for k, v in per.items()}
         logp = self.sel["logp"]
         rows = jnp.arange(blk, dtype=jnp.int32)
@@ -632,6 +662,20 @@ class BatchedLogL:
         a = self._sel_interp(s, t) + q["lnw2"]
         return jnp.minimum(logsumexp(a.reshape(a.shape[:-2] + (-1,)), axis=-1), 0.0)
 
+    def _selection_mixture(self, lnq, s, t, ss, tt, st, start=None):
+        """Integrate the curved means or match both moments of their Gaussian mixture."""
+        if self.sel["lmode"] == "nodes":
+            col = lambda v: v[:, None] if jnp.ndim(v) else v
+            if start is not None:
+                start = tuple(col(v) for v in start)
+            return logsumexp(lnq + self._sel_gh(s, t, col(ss), col(tt), col(st), start=start), axis=1)
+        q = jnp.exp(lnq)
+        def avg(x):
+            return jnp.sum(q * x, axis=1)
+        sm, tm = avg(s), avg(t)
+        ds, dt = s - sm[:, None], t - tm[:, None]
+        return self._sel_gh(sm, tm, ss + avg(ds * ds), tt + avg(dt * dt), st + avg(ds * dt), start=start)
+
     def _log_p_sel(self, lnprior, offs, cM, cP, alpha, beta, tau0, tau_l, tau_z, st2, eta2):
         """Per-object ln P(sel | m, z) (as hubble_eiv_lf.eiv_selection_log_prob), bulk dtype.
         L - M0 = cM + offs, L - L_pivot = cP + offs."""
@@ -641,6 +685,9 @@ class BatchedLogL:
         c_tt = st2
         c_st = -ratio * st2
         lnq = lnprior - logsumexp(lnprior, axis=1, keepdims=True)
+        if self.logcosh:
+            return self._selection_mixture(lnq, b["sbar"], b["tbar"], c_ss, c_tt, c_st,
+                                           start=(b["s_obs"], b["t_obs"]))
         if self.sel["lmode"] == "nodes":
             tbar = tau0 + tau_l * (cP[:, None] + offs) + (tau_z * b["zeta"])[:, None]
             sbar = (cM[:, None] + offs - beta * tbar) / alpha
@@ -664,6 +711,10 @@ class BatchedLogL:
         cm = (k2 * b["var_s"], k2 * b["var_t"], k2 * b["cov_st"])
         (S_ss, S_tt, S_st), (A11, A12, A21, A22), (bs, bt) = E._sel_posterior_affine(jnp, sig, cm, b["s_obs"], b["t_obs"])
         lnq = lnpost - logsumexp(lnpost, axis=1, keepdims=True)
+        if self.logcosh:
+            mus = A11[:, None] * b["sbar"] + A12[:, None] * b["tbar"] + bs[:, None]
+            mut = A21[:, None] * b["sbar"] + A22[:, None] * b["tbar"] + bt[:, None]
+            return self._selection_mixture(lnq, mus, mut, S_ss, S_tt, S_st)
         if self.sel["lmode"] == "nodes":
             tbar = tau0 + tau_l * (cP[:, None] + offs) + (tau_z * b["zeta"])[:, None]
             sbar = (cM[:, None] + offs - beta * tbar) / alpha

@@ -657,7 +657,7 @@ def test_sfitspectra_rejects_line_extrapolation_anchor_with_standalone_backend(t
 @pytest.mark.parametrize(
     "extra, expected",
     [
-        ((), ("500", "500", "1")),
+        ((), ("500", "500", "4")),
         (("--nuts-warmup", "800", "--nuts-samples", "300", "--nuts-chains", "4"), ("800", "300", "4")),
     ],
 )
@@ -1374,3 +1374,16 @@ def test_sfitspectra_fitter_import_leaves_the_sbatch_environment_unchanged(tmp_p
                         "--sed-photometry-path", "data/phot.csv")
     assert result.returncode == 0, result.stderr
     assert json.loads(env_dump.read_text()) == {"XLA_FLAGS": None, "JAX_PLATFORM_NAME": None, "NUM_CORES": None}
+
+
+@pytest.mark.parametrize("extra, chains", [([], 4), (["--nuts-chains", "1"], 1)])
+def test_production_chain_resources(tmp_path, extra, chains):
+    root, script_path, csv_path, _, env = _fresh_workspace(tmp_path)
+    result = _run_fresh(root, script_path, env, "--chisq-csv", str(csv_path),
+                        "--description", "prod", *extra)
+    assert result.returncode == 0, result.stderr
+    script = _only_sbatch(root).read_text()
+    assert "#SBATCH --ntasks=1" in script
+    assert f"#SBATCH --cpus-per-task={chains}" in script
+    assert f'export NUTS_CHAINS="{chains}"' in script
+    assert "export CHUNK_SIZE=1" in script

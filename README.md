@@ -1,5 +1,7 @@
 # QVC: Demo and Reproducibility Guide
 
+For the private production run, use the [production preflight](docs/notes/production_preflight.md) and [adopted settings](docs/notes/baseline_settings.md). The demo installation below follows public upstream dependencies.
+
 This repository provides end-to-end tooling for:
 
 1. Multi-band AGN light-curve fitting
@@ -196,8 +198,10 @@ entry point with `--model_variant shared_latent_blr`. `--disk_order` controls
 the disk-response width (default 3); `--erlang_order` controls the delayed
 response width (default 3). No emission-line, Fe, or diffuse-continuum
 wavelength template is imposed. The shared driver is wavelength-independent,
-so this variant has no `eta_tau`; `--eta_prior_profile modified` changes only
-its `eta_sigma` prior.
+so this variant has no `eta_tau`. The default `eta_sigma` prior is an
+untruncated Gaussian with mean −0.48 and standard deviation 0.25.
+The explicit `--eta_prior_profile modified` option retains the earlier
+Gaussian with mean −0.8 and standard deviation 0.5.
 
 For this variant, `log_tau_uv_rf` is the exact rest-frame integral-correlation
 timescale of a synthetic continuum-only disk response evaluated at 2500 A.

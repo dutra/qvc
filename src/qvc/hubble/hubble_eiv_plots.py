@@ -27,8 +27,11 @@ from qvc.hubble.hubble_eiv_lf import (
     eiv_object_terms,
 )
 
-SN_BESTFIT_H0 = 73.5
-SN_BESTFIT_OM0 = 0.361
+# SN-only reference curve (flat LCDM): Om0 = median of our Pantheon+ SN-only posterior (run tsz_medium_lcdm_snonly,
+# 1,657 SNe, H0 and M0_sn sampled: Om0 0.333 [0.314, 0.351], H0 73.55; published Pantheon+ 0.334 +- 0.018);
+# H0 = 73.6, the value the AGN fits fix. Earlier values 73.5 / 0.361 came from older SN runs.
+SN_BESTFIT_H0 = 73.6
+SN_BESTFIT_OM0 = 0.333
 EIV_Z_EDGES = (0.44, 0.7, 0.9, 1.1, 1.3, 1.5, 1.75, 2.0, 2.3, 2.6, 3.16)
 EIV_RESIDUAL_COLUMN_DOCS = {
     "mu_model_median": "posterior median of the model distance modulus mu(z; theta)",
@@ -46,7 +49,7 @@ EIV_RESIDUAL_COLUMN_DOCS = {
     "sd_L_given_m_meas": "sd(L | m, z) with sigma_M = 0 (e_m, lensing, redshift error only)",
     "err_meas": "measurement-only error sqrt(err_lc^2 + sd_L_given_m_meas^2)",
     "err_total": "total predictive error of the residual sqrt(err_lc^2 + err_intrinsic_x^2 + sd_L_given_m^2); used for error bars and binned errors",
-    "resid_vs_sn_debiased": "mu_obj_debiased - mu_SN(z), SN best fit flat LCDM H0=73.5 Om0=0.361 (no offset removed)",
+    "resid_vs_sn_debiased": "mu_obj_debiased - mu_SN(z), SN-only flat LCDM reference H0=73.6 Om0=0.333 (no offset removed)",
     "resid_vs_sn_biased": "mu_obj_biased - mu_SN(z)",
 }
 

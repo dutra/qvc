@@ -53,9 +53,12 @@ def main():
     ap.add_argument("--prec", default="f64")
     ap.add_argument("--maxmin", type=float, default=30.0)
     ap.add_argument("--tag", default="")
+    ap.add_argument("--agn-relation", choices=("straight", "logcosh"), default="straight")
     ap.add_argument("--batch", type=int, default=250, help="particles per lax.map batch (0: one vmap)")
     a = ap.parse_args()
-    tgt = T.build(a.target, a.prec)
+    if a.agn_relation == "logcosh":
+        a.tag += "_logcosh"
+    tgt = T.build(a.target, a.prec, a.agn_relation)
     d = tgt["d"]
     f = tgt["loglike"]
 
@@ -111,6 +114,7 @@ def main():
     print("[smc] RESULT " + json.dumps({k: v for k, v in res.items() if k not in ("posterior", "history")}), flush=True)
     for l, s in summ.items():
         print(f"[smc]   {l}: {s['median']:.4f} +- {s['std']:.4f}", flush=True)
+    res.update(labels=tgt["labels"], info=tgt["info"])
     out = os.path.join(T.WORK, f"smc_{a.target}_{a.prec}_n{a.n}_m{a.mcmc}_seed{a.seed}{a.tag}")
     json.dump(res, open(out + ".json", "w"), indent=1)
     np.savez(out + ".npz", post=post)
