@@ -189,3 +189,71 @@ intrinsic magnitude in `tables/extend431_30000_plus546_low727.csv`,
 `inputs/moments593.npz` and `inputs/ratio662.npz`. It checks IDs,
 band order and redshifts before computing the curves. All inputs and
 derived tables and plots stay outside Git.
+
+## Matched light-curve kernels
+
+Run the model comparison on the per-band tables from the same reduction.
+The optional third input adds illumination and independent disk variability.
+Omit it to compare just the single process with the two-process model.
+
+```sh
+python scripts/plot_continuum_timescales.py \
+    --one output/qvc_stability/tables/one760.csv \
+    --two output/qvc_stability/tables/bands746.csv \
+    --physical output/qvc_stability/tables/bands_physical768.csv \
+    --draws 4800 --redshift-draws 2400 --paper \
+    --output plots/continuum_timescales
+```
+
+The `--paper` option leaves the wavelength heading and method note to
+the caption. Without it the standalone plots include those labels.
+Each table has one row per usable `oid, band` pair. Include `plate`, `z`,
+`rf` (rest-frame angstroms), `eta` (the fitted wavelength exponent), and
+`U, V, W`. These last three columns give the continuum variance, the
+continuum--line covariance and the line variance for the actual dates.
+Compute each using the corresponding kernel at unit variability amplitude
+and zero common wavelength exponent. The cadence calculation subtracts
+the average symmetrized covariance over all distinct epoch pairs from
+the zero-lag covariance. The illumination model also needs its stationary
+continuum RMS response `B` at zero common exponent, normalized at 2500 Å,
+and its variance fraction `frac` before smoothing. This diagnostic uses
+the fixed 55 percent slow component. Its actual fraction after smoothing
+can be larger. The one-process cadence helper accepts `one_driver=True`.
+
+The two-process file supplies the shared measured RMS `obs` after noise and
+seeing treatment, flux reference `fac`, band calibration `Z`, continuum
+weight `c` and line response `g`. If another file includes these columns,
+the values must agree. Membership and wavelength coverage are checked
+before the comparison. Ties at z = 0.44 are outside the strict split.
+
+To estimate a continuum amplitude, write x = ln(λ / 2500 Å). A single
+color e learned on other plates gives a line weight h = g exp(−e x).
+Divide the measured RMS by Z fac sqrt(c² U + 2 c h V + h² W). The object's
+fitted eta enters only the comparison curve. The cadence and line
+corrections use the fitted kernel and timescales, so this is a conditional
+consistency check. An independent forecasting test would withhold epochs.
+
+- `_mix` compares the inferred and fitted continuum shapes after
+  standardizing the mixture and smoothing to their 2500 Å values.
+- `_full` multiplies both curves by the wavelength-dependent stationary
+  response. This exposes curvature that the fitted power-law exponent
+  alone does not describe.
+- `_eta` shows the measured and fitted slopes with identical wavelength
+  leverage and a free intercept for each quasar. The median fitted
+  exponent is a separate reference. Redshift groups are diagnostics only.
+
+For each wavelength panel the gold line uses the median fitted exponent,
+with equal weight per quasar. Compute two reduced chi-squared values,
+one for each set of bin medians relative to that line. The difference
+vector d has entries yᵢ − (λᵢ / 2500 Å)^median_eta. The full covariance C of
+d comes from resampling plates together across wavelengths. Recompute
+the normalizations, amplitude medians, log wavelength medians and common
+exponent on each draw. Form dᵀ C⁺ d divided by the numerical rank of C.
+No slope or intercept is optimized against the final binned differences.
+Only resamples with all cells populated enter C. If there are too few
+draws or the statistic is undefined, the figure omits the number. The
+summary tables include the rank and number of usable resamples for each
+curve. The statistics measure departures from a common power law,
+conditional on the fitted inputs, group definitions and calibration.
+They do not test the full light-curve likelihood or give calibrated
+model-selection probabilities.

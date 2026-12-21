@@ -90,8 +90,15 @@ def repeated_median(values, counts):
     return np.where(n > 0, (middle((n - 1) // 2) + middle(n // 2)) / 2, np.nan)
 
 
-def analyze_bin(q, draws, seed):
-    """Fit the two measured spectra with a free log amplitude per quasar."""
+def analyze_bin(q, draws, seed, *, comparison=None, return_reference=False):
+    """Fit two spectra with independent per-quasar log amplitudes.
+
+    By default the second series is obs / k_current. Set comparison to a
+    column of matched amplitudes to compare two supplied spectra instead.
+    If requested, also return resampled median pairs and the matching
+    power law at the resampled log wavelength medians. Both arrays start
+    with the observed values and use a common plate order.
+    """
     x = np.log(q.rf.to_numpy() / PIVOT)
     if not (x.min() < 0 < x.max()):
         raise ValueError("Wavelength coverage must straddle 2500 Å across the bin")
@@ -116,7 +123,11 @@ def analyze_bin(q, draws, seed):
     knots = np.log(np.array([BANDS["g"], BANDS["r"]]) / (1 + np.median(q.z.to_numpy()[first])) / PIVOT)
     design = np.column_stack([x] + [np.maximum(x - k, 0) - max(-k, 0) for k in knots])
     obs = q.obs.to_numpy()
-    y = np.log(np.column_stack([obs, obs / q.k_current.to_numpy()]))
+    second = obs / q.k_current.to_numpy() if comparison is None else q[comparison].to_numpy()
+    paired = np.column_stack([obs, second])
+    if not np.isfinite(paired).all() or np.any(paired <= 0):
+        raise ValueError("Both spectra require positive finite amplitudes")
+    y = np.log(paired)
     mu = mean_by_object(design)
     dx = design - mu[idx]
     dy = y - mean_by_object(y)[idx]
@@ -146,6 +157,7 @@ def analyze_bin(q, draws, seed):
         summary[key + "_se"] = est[1:].std(ddof=1)
 
     cells = []
+    paired_medians, reference = [], []
     for i in cell_indices(x):
         cell = {
             "rf": PIVOT * np.exp(np.median(x[i])),
@@ -155,13 +167,22 @@ def analyze_bin(q, draws, seed):
         }
         for b in BANDS:
             cell["n" + b] = int(np.sum(q.band.to_numpy()[i] == b))
+        pair = []
         for j, prefix in enumerate(["obs_", ""]):
             # Normalize the observations afresh in every plate resample.
             log_ratio = dy[i, j][None, :] + coefficients[:, :, j] @ mu[idx[i]].T
             medians = repeated_median(np.exp(log_ratio), weights[:, plate[i]])
+            if return_reference:
+                pair.append(medians)
             cell[prefix + "y"] = medians[0]
             cell[prefix + "lo"], cell[prefix + "hi"] = np.nanpercentile(medians[1:], [16, 84])
+        if return_reference:
+            paired_medians.append(pair)
+            center = repeated_median(x[i], weights[:, plate[i]])
+            reference.append(np.exp(lc * center))
         cells.append(cell)
+    if return_reference:
+        return cells, summary, np.asarray(paired_medians).transpose(2, 0, 1), np.column_stack(reference)
     return cells, summary
 
 

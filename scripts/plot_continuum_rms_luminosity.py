@@ -33,8 +33,8 @@ EXPONENTS = np.array([-0.4125, -0.4125, 0.3375])
 LABELS = ["bright", "middle", "faint"]
 
 
-def cadence_terms(rest_days, tau, r, wavelength_ratio, lag=68.0):
-    """Return U,V,W for one band of the two-response light curve.
+def cadence_terms(rest_days, tau, r, wavelength_ratio, lag=68.0, *, one_driver=False):
+    """Return U,V,W for one band of the two-response or single-driver light curve.
 
     rest_days must contain the actual accepted epochs in rest-frame days.
     tau and r are the fitted timescale and short-pole ratio. The gradient
@@ -46,10 +46,11 @@ def cadence_terms(rest_days, tau, r, wavelength_ratio, lag=68.0):
         raise ValueError("Two or more distinct finite epochs are required")
     if not np.isfinite(args).all() or (args <= 0).any() or r >= 1:
         raise ValueError("Expected positive scales and a pole ratio strictly between 0 and 1")
-    tf = tau / 5.4
+    slow = 0.0 if one_driver else 0.55
+    tf = tau / (1 + 8 * slow)
     first = tf / (1 + r)
     times = np.array([first, first * r, 9 * tf])
-    weights = np.array([0.45 / (1 - r), -0.45 * r / (1 - r), 0.55])
+    weights = np.array([(1 - slow) / (1 - r), -(1 - slow) * r / (1 - r), slow])
     factor = times / (times + lag)
     echo_variance = weights @ factor
     i, j = np.triu_indices(len(days), 1)
@@ -64,7 +65,7 @@ def cadence_terms(rest_days, tau, r, wavelength_ratio, lag=68.0):
     u = weights * (1 - auto)
     v = weights * (factor * (1 - 0.5 * (auto + broad)) - 0.5 * cross) / np.sqrt(echo_variance)
     w = (1 - broad - cross) @ (weights * factor) / echo_variance
-    color = wavelength_ratio**EXPONENTS
+    color = np.ones(3) if one_driver else wavelength_ratio**EXPONENTS
     return u @ (color**2), v @ color, w
 
 
