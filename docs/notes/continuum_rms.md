@@ -72,3 +72,120 @@ slope calculations using the same weights for both series. Bands show the
 bootstrap standard deviations. These condition on the selected sample,
 the input response factors and the fitted exponents. The summary's
 `delta` is the corrected slope minus the observed slope.
+
+## Seeing, cadence and luminosity at fixed redshift
+
+The companion command makes two versions of the wavelength plot and the
+matched luminosity plot. It uses archived measurements and does not refit a
+quasar. Its output goes outside version control.
+
+```sh
+python scripts/plot_continuum_rms_luminosity.py \
+    --archive output/qvc_stability \
+    --output plots/continuum_rms
+```
+
+The `_mix` plot compares the amplitudes after removing the change in
+relative fast and slow contributions with wavelength. The `_stationary`
+plot retains the physical curvature of their sum. Both plots use gold
+for measured RMS after subtracting the photometric noise variance. The
+dashed gray curve divides that RMS by the original continuum plus echo
+gain. Red uses the seeing-adjusted RMS and full transfer below. Green uses
+the median light-curve exponent for comparison.
+
+The `_luminosity` plot shows the observed slope, the corrected slope at
+the 2500 Å mix, and the slope from the light-curve fit. The table includes
+the stationary result, the paired faint-minus-bright differences, and a
+whole-sample row denoted by bin −1. A positive difference means a flatter
+spectrum in the fainter group. The option `--luminosity-only` skips both
+wavelength reconstructions. This allows an analysis with insufficient
+wavelength coverage for fitting the two bends.
+
+### Observations and response
+
+To use other measurements, pass `--input selected_bands.csv` in place of
+`--archive`. Include one row per selected quasar and band. Keep at least
+two different bands per quasar and use the following columns.
+
+| Column | Meaning |
+|---|---|
+| `oid`, `plate`, `z`, `band` | Quasar identifier, spectroscopic plate, redshift and one of ugri |
+| `m2500` | Intrinsic rest-frame apparent AB magnitude of the disk at 2500 Å |
+| `eta` | Light-curve wavelength exponent at 2500 Å, for comparison only |
+| `obs`, `seeing_rms` | Positive noise-subtracted fractional RMS before and after removing the dependence on seeing |
+| `continuum` | Disk fraction of the total mean band flux, including the dilution by the host in the denominator |
+| `echo` | Sum of the emission-component flux fractions times their adopted responsivities |
+| `zp` | Multiplicative response calibration for this filter |
+| `pivot_over_mean` | Flux reference used to fit the light curve divided by the SDSS mean used in this diagnostic |
+| `U`, `V`, `W` | Dimensionless continuum variance, continuum–echo covariance and echo variance for this observing window |
+
+In the archived experiment the seeing term removed in flux units was
+γ times the host fraction, the light-curve flux reference and the centered
+log seeing in the band. The two RMS estimates use the matched-night variance
+minus the mean quoted variance and the signed adjustment derived from
+stars. A band needs a positive mean and excess, at least ten registered
+nights and a noise variance between zero and 0.15² times the squared mean.
+The archive adapter applies the saved object gate. It checks both series
+for support of at least 15 measurements in 0.04 dex rest-wavelength cells,
+iterating this cut with the two-band requirement before intersecting the
+two masks. A supplied CSV already represents the selected sample.
+
+Use `cadence_terms(rest_days, tau, r, wavelength_ratio)` to construct
+`U, V, W` for a band from the accepted observing times in the rest frame.
+The timescale τ is in rest-frame days and r is the short-pole ratio. The
+calculation projects the covariance onto all distinct pairs of observation
+indices in that band. It keeps the original model's 45/55 split, two
+short poles, long timescale and 68-day echo. The archive stores these
+moments on its reference calendar. A new study should recompute them if
+clipping or the observing times change.
+
+With x = λ / 2500 Å, C the continuum fraction, E the echo gain, P the
+flux ratio and Z the band calibration, define
+
+```text
+K(a) = Z P sqrt(C² U + 2 C E x^(−a) V + E² x^(−2a) W)
+R_mix = seeing_rms / K(a)
+R_stationary = R_mix sqrt(0.45 x^(−0.825) + 0.55 x^0.675)
+```
+
+Use the same a for the whole sample. Solve for a by equating it to
+the fitted slope of log R_mix against log x with a separate intercept
+per quasar. Only the line term in K depends on a. Each redshift and
+luminosity group then has its own measured diagnostic slope. The
+measurement is conditional on the spectral decomposition, timescales,
+response law, flux reference and calibration. Avoid another host
+subtraction since both C and E already use total flux in the denominator.
+
+### Matching and uncertainties
+
+Compute M₂₅₀₀ by subtracting a fiducial flat ΛCDM distance modulus with
+H₀ = 73.6 km s⁻¹ Mpc⁻¹ and Ωₘ = 0.3 from `m2500`. The input magnitude
+already includes the rest-frame convention. No additional redshift factor
+enters. This is a label for matching and no cosmology is fitted.
+
+Inside each displayed redshift bin, group quasars by floor(z / width)
+and the exact subset of usable filters. The default width is 0.02.
+In a cell of size n select floor(n / 3) objects at each extreme and
+the same number around the median rank. Quasars left over are dropped.
+Use each group's median absolute magnitude for the horizontal coordinate.
+Weight individual slopes by the sum of squared deviations of log wavelength
+about each quasar's mean. This gives the same corrected slope as a
+regression with one intercept per quasar. Use identical weights for the
+observed and fitted comparison slopes. The green wavelength curve uses
+a median while the green luminosity points use these matched weights.
+
+The luminosity errors use common plate resamples across all three groups.
+They condition on the group assignments and the transfer. The archive
+uses the parent set of plates, and a supplied CSV uses its own set.
+The wavelength panels resample plates separately within each redshift
+bin and re-estimate the normalization each time. The options `--draws`
+and `--wave-draws` control the two bootstrap sizes. Neither procedure
+propagates systematic uncertainty in host light, epoch censoring,
+responsivity, or the noise model.
+
+The archive adapter uses the object table `tables/source592.csv`, the
+intrinsic magnitude in `tables/extend431_30000_plus546_low727.csv`,
+`tables/band592_inputs.npz` and the arrays `inputs/all651.npz`,
+`inputs/moments593.npz` and `inputs/ratio662.npz`. It checks IDs,
+band order and redshifts before computing the curves. All inputs and
+derived tables and plots stay outside Git.

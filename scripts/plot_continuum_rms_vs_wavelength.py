@@ -204,15 +204,23 @@ amber = "#A9630E"
 red, navy, teal = "#AC3157", "#28416B", "#00776C"
 
 
-def plot(cells, summary):
+def plot(cells, summary, *, component="classic"):
     """Return the six-panel figure. The caller owns and closes the figure."""
+    if component not in {"classic", "mix", "stationary"}:
+        raise ValueError("Unknown RMS component")
     s = cells
     h = summary.set_index("bin")
     with plt.style.context(["default", str(STYLE)]):
-        return _render(s, h)
+        return _render(s, h, component)
 
 
-def _render(s, h):
+def _render(s, h, component):
+    classic = component == "classic"
+    mix = component == "mix"
+    comparison_color = "#677386"
+    corrected_label = "Host and lines corrected"
+    if not classic:
+        corrected_label = "Corrected to the 2500 Å mix" if mix else "Stationary continuum RMS"
     f, axs = plt.subplots(2, 3, figsize=(15.45, 9.2), sharey=True)
     f.subplots_adjust(left=0.064, right=0.985, bottom=0.105, top=0.823, wspace=0.094, hspace=0.49)
     pos = [
@@ -241,8 +249,12 @@ def _render(s, h):
         ax.axvline(2500.0, color="#BAC1CC", lw=0.84, ls=":", zorder=0)
         w = np.geomspace(min(a.rf.min(), 2500.0), max(a.rf.max(), 2500.0), 200)
         ratio = w / PIVOT
-        ax.plot(w, ratio**g.eta, lw=1.6, ls=(0, (4, 2.7)), color=navy, zorder=2)
-        ax.plot(w, light_curve_ratio(ratio, g.lc), lw=2.0, color=teal, zorder=1)
+        if classic:
+            ax.plot(w, ratio**g.eta, lw=1.6, ls=(0, (4, 2.7)), color=navy, zorder=2)
+        else:
+            ax.plot(a.rf, a.old_y, ls=(0, (3, 2)), color=comparison_color, lw=1.55, zorder=2)
+        lc_shape = ratio**g.lc if mix else light_curve_ratio(ratio, g.lc)
+        ax.plot(w, lc_shape, lw=2.0, color=teal, zorder=1)
         x = a.rf.values
         y = a.y.values
         ax.plot(
@@ -268,7 +280,7 @@ def _render(s, h):
         ax.set_title(f"{int(g.n):,} quasars", loc="right", fontsize=11.4, pad=30, color="#4C5B71")
         for u, v, label, col, align in [
             (0.0, g.observed, "obs", amber, "left"),
-            (0.505, g.eta, "cont", red, "center"),
+            (0.505, g.eta, "2500" if mix else "cont", red, "center"),
             (1.0, g.lc, "LC", teal, "right"),
         ]:
             ax.text(
@@ -296,10 +308,17 @@ def _render(s, h):
             label="Observed · noise removed",
         ),
         Line2D(
-            [], [], lw=1.5, marker="o", ms=8.2, color=red, mec="white", label="Host and lines corrected"
+            [], [], lw=1.5, marker="o", ms=8.2, color=red, mec="white", label=corrected_label
         ),
-        Line2D([], [], color=navy, ls=(0, (4, 3)), lw=1.6, label="Corrected power law"),
-        Line2D([], [], color=teal, lw=2.0, label="Light-curve fit"),
+        Line2D(
+            [], [], color=navy if classic else comparison_color,
+            ls=(0, (4, 3) if classic else (3, 2)), lw=1.6,
+            label="Corrected power law" if classic else "Original correction",
+        ),
+        Line2D(
+            [], [], color=teal, lw=2.0,
+            label="Light-curve slope at 2500 Å" if mix else "Light-curve fit",
+        ),
     ]
     f.legend(
         handles=handles,
@@ -309,7 +328,7 @@ def _render(s, h):
         bbox_to_anchor=(0.526, 0.99),
         handlelength=2.5,
         columnspacing=1.78,
-        fontsize=13.65,
+        fontsize=13.65 if classic else 12.6,
     )
     f.text(
         0.526, 0.026, r"Rest-frame wavelength  ($\mathrm{\AA}$)", ha="center", va="center", fontsize=15
