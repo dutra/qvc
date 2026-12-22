@@ -98,3 +98,24 @@ Adopted locally for fresh spectrum + SED fits on integration and private product
 ### JAXSEDFit production update
 
 Both local JAXSEDFit checkouts use `integration/qvc-pipeline` at `729587d`. New configurations default to the SDSS 5% floor, all-component tilt, extended dust and 16 starts. [Linearized Laplace](https://github.com/burke86/jaxsedfit/pull/195) builds on [multistart](https://github.com/burke86/jaxsedfit/pull/194). Paired perturbations preserve MAP medians. Keep NUTS for final inference. The combined implementation passed 33 focused tests and 13 additional I/O tests.
+
+## 2026-12-22 — Default spectral priors
+
+New joint spectrum and SED fits use one total AGN dust screen for the disk,
+AGN lines, Fe II and Balmer continuum. Its E(B−V) follows a half Student t
+with four degrees of freedom and scale 0.03, truncated at 3. The host and
+torus retain the host screen, with density flat below 0.01 and proportional
+to 1/E up to 1. Host dust contributes zero to disk A2500. Legacy bundles
+keep their original model. Keep their catalogs separate.
+
+The intrinsic long-wavelength disk slope has a normal prior with center
+−2.33 and scale 0.30 truncated to [−2.7, −1]. The natural log of bend width
+has a normal prior with center ln(1.25) and scale 0.50, truncated to physical
+widths from 0.1 to 10. The full-response settings remain in effect.
+
+For the overnight timing comparison use
+`--fit-method optax+nuts --map-starts 4 --optax-steps 5000 --nuts-chains 1 --nuts-warmup 500 --nuts-samples 500`.
+No prior preset is needed. Four full optimizations (default seeds 3, 13, 23,
+33) are separate from screening. Inspect the per-start loss record, late loss
+change and selected seed. One chain cannot establish between-chain convergence.
+The new priors still need a scientific recovery comparison.

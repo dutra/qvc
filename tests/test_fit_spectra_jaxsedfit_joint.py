@@ -3918,3 +3918,23 @@ def test_bundle_photometry_exclusion_reads_the_saved_config(monkeypatch, tmp_pat
         "exclude_photometry_below_rest_wavelength": 912.0,
         "exclude_photometry_max_fraction_below": 0.3,
     }
+
+
+def test_single_screen_catalog():
+    def predict(*, required_return_sites, **kwargs):
+        assert "ebv_gal_on_disk" in required_return_sites
+        return dict(ebv_gal_on_disk=np.zeros(2), ebv_gal=np.full(2, 0.4), ebv_agn=np.full(2, 0.03))
+
+    fitter = SimpleNamespace(config=SimpleNamespace(agn=SimpleNamespace(host_screen_on_agn=False)),
+                             predict=predict)
+    prediction = joint.predict_catalog_posterior(fitter, kind="plot")
+    samples = dict(log_agn_amp=np.full(2, np.log(1e38)), pl_slope=np.full(2, -2.3),
+                   pl_bend_loc=np.full(2, 1000.), pl_bend_width=np.full(2, 1.25),
+                   uv_slope=np.full(2, -1.5), pl_cutoff=np.full(2, 1e5))
+    draws = joint.posterior_samples_for_m2500(samples, prediction)
+    result = estimate_m2500_dereddened(draws, redshift=1.)
+    np.testing.assert_equal(draws["ebv_gal"], np.full(2, 0.4))
+    np.testing.assert_equal(result["a_2500_galaxy_draws"], np.zeros(2))
+    assert np.all(result["a_2500_internal_draws"] > 0)
+    np.testing.assert_allclose(result["m_2500_attenuated_model_draws"] - result["m_2500_dereddened_draws"],
+                               result["a_2500_internal_draws"])

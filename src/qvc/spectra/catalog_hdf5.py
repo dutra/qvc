@@ -229,6 +229,21 @@ def _successful_row_mask(frame):
     return values.astype(str).str.strip().str.lower().eq("true").to_numpy()
 
 
+def _disk_definitions(frame):
+    if "ebv_gal_on_disk" in frame:
+        ok = frame.loc[frame["fit_ok"], ["ebv_gal_on_disk", "a_2500_galaxy"]]
+        if not ok.eq(0).fillna(False).all().all():
+            raise ValueError("Mixed or inconsistent host screens on the AGN disk")
+        return {
+            "alpha_nu_attenuated_component": "same_disk_after_total_ebv_agn_biattenuation",
+            "a_2500_galaxy_definition": "zero_host_contribution_to_disk_2500",
+        }
+    return {
+        "alpha_nu_attenuated_component": "same_disk_after_ebv_gal_plus_ebv_agn_biattenuation",
+        "a_2500_galaxy_definition": "ebv_gal_times_grahsp_biattenuation_curve_at_2500",
+    }
+
+
 def _validate_v3_catalog_frame(frame):
     """Require the scalar/provenance half of the v3 posterior contract."""
 
@@ -433,6 +448,8 @@ def _validate_joint_posterior_payload(
 
         slc = np.s_[row_index, :count]
         a_galaxy = draws["a_2500_galaxy"][slc]
+        if "ebv_gal_on_disk" in frame and np.any(a_galaxy != 0):
+            raise ValueError("Unexpected host attenuation on the AGN disk")
         a_internal = draws["a_2500_internal"][slc]
         a_total = draws["a_2500_total"][slc]
         if np.any(a_galaxy < 0.0) or np.any(a_internal < 0.0) or np.any(
@@ -656,9 +673,7 @@ def write_spectra_catalog_hdf5(
             handle.attrs["alpha_nu_intrinsic_component"] = (
                 "unattenuated_bent_agn_disk_continuum_only"
             )
-            handle.attrs["alpha_nu_attenuated_component"] = (
-                "same_disk_after_ebv_gal_plus_ebv_agn_biattenuation"
-            )
+            handle.attrs.update(_disk_definitions(frame))
             handle.attrs["alpha_nu_excluded_components"] = (
                 "host,host_dust,torus,feii,balmer_continuum,broad_lines,narrow_lines"
             )
@@ -667,9 +682,6 @@ def write_spectra_catalog_hdf5(
             )
             handle.attrs["m_2500_attenuated_model_definition"] = (
                 "m_2500_dereddened_plus_a_2500_total"
-            )
-            handle.attrs["a_2500_galaxy_definition"] = (
-                "ebv_gal_times_grahsp_biattenuation_curve_at_2500"
             )
             handle.attrs["a_2500_internal_definition"] = (
                 "ebv_agn_times_grahsp_biattenuation_curve_at_2500"
@@ -872,6 +884,7 @@ def _read_legacy_host_draws(handle, frame, path, include_draws, *, is_v1):
 
 def _validate_v3_attrs(
     handle,
+    frame,
     path,
     *,
     allow_legacy_v3_host_capture_metadata=False,
@@ -888,9 +901,7 @@ def _validate_v3_attrs(
         "alpha_nu_intrinsic_component": (
             "unattenuated_bent_agn_disk_continuum_only"
         ),
-        "alpha_nu_attenuated_component": (
-            "same_disk_after_ebv_gal_plus_ebv_agn_biattenuation"
-        ),
+        **_disk_definitions(frame),
         "alpha_nu_excluded_components": (
             "host,host_dust,torus,feii,balmer_continuum,broad_lines,narrow_lines"
         ),
@@ -901,9 +912,6 @@ def _validate_v3_attrs(
         ),
         "m_2500_attenuated_model_definition": (
             "m_2500_dereddened_plus_a_2500_total"
-        ),
-        "a_2500_galaxy_definition": (
-            "ebv_gal_times_grahsp_biattenuation_curve_at_2500"
         ),
         "a_2500_internal_definition": (
             "ebv_agn_times_grahsp_biattenuation_curve_at_2500"
@@ -969,6 +977,7 @@ def _read_v3_joint_draws(
 ):
     selection_seed = _validate_v3_attrs(
         handle,
+        frame,
         path,
         allow_legacy_v3_host_capture_metadata=(
             allow_legacy_v3_host_capture_metadata

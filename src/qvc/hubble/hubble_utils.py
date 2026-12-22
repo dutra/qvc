@@ -2488,7 +2488,7 @@ def load_agn_data(file_path, populate_sdss=False, cut_tier="2",
 
     ebv_columns = ("ebv_gal", "ebv_agn")
     if all(column in df.columns for column in ebv_columns):
-        ebv_gal = pd.to_numeric(df["ebv_gal"], errors="coerce")
+        ebv_gal = pd.to_numeric(df.get("ebv_gal_on_disk", df["ebv_gal"]), errors="coerce")
         ebv_agn = pd.to_numeric(df["ebv_agn"], errors="coerce")
         df[EBV_GAL_PLUS_EBV_AGN_COLUMN] = ebv_gal + ebv_agn
 

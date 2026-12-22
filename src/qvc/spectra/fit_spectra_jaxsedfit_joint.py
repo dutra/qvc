@@ -758,7 +758,7 @@ def posterior_samples_for_m2500(samples, prediction=None):
                 f"dust sites: {missing_dust}."
             )
     prediction = prediction or {}
-    for name in M2500_POSTERIOR_SITES:
+    for name in (*M2500_POSTERIOR_SITES, "ebv_gal_on_disk"):
         if name in prediction:
             combined[name] = prediction[name]
 
@@ -835,8 +835,7 @@ def estimate_m2500_dereddened(samples, redshift, *, h0=70.0, om0=0.3):
     unattenuated accretion-disk luminosity, excluding host starlight, lines,
     Fe II, Balmer continuum, and torus emission. Inputs were already corrected
     for Milky-Way extinction when ``Observation.apply_mw_deredden`` is enabled.
-    The returned attenuation includes both JAXSEDFit's foreground host-galaxy
-    ``ebv_gal`` and nuclear ``ebv_agn`` terms.
+    Only count foreground host dust when the model applies it to the disk.
     """
     from astropy.cosmology import FlatLambdaCDM
 
@@ -865,7 +864,7 @@ def estimate_m2500_dereddened(samples, redshift, *, h0=70.0, om0=0.3):
     flux_nu_mjy = luminosity_nu / (4.0 * np.pi * distance_m**2) / 1e-29
     intrinsic_mag = -2.5 * np.log10(flux_nu_mjy / AB_ZEROPOINT_MJY)
 
-    ebv_gal = _sample_draws(samples, "ebv_gal")
+    ebv_gal = _sample_draws(samples, "ebv_gal_on_disk" if "ebv_gal_on_disk" in samples else "ebv_gal")
     ebv_agn = _sample_draws(samples, "ebv_agn")
     ebv_gal, ebv_agn, intrinsic_mag = _broadcast_draws(
         ebv_gal, ebv_agn, intrinsic_mag
@@ -938,7 +937,7 @@ def estimate_alpha_nu_1450_2500(samples, *, m2500_draws=None):
     denominator = np.log10(red_wave / blue_wave)
     intrinsic = np.log10(blue_nu / red_nu) / denominator
     if m2500_draws is None:
-        ebv_gal = _sample_draws(samples, "ebv_gal")
+        ebv_gal = _sample_draws(samples, "ebv_gal_on_disk" if "ebv_gal_on_disk" in samples else "ebv_gal")
         ebv_agn = _sample_draws(samples, "ebv_agn")
         ebv_gal, ebv_agn, intrinsic = _broadcast_draws(
             ebv_gal, ebv_agn, intrinsic
@@ -1147,6 +1146,7 @@ def summarize_spectral_convergence(
     if not grouped_samples:
         return empty_hubble_convergence_summary()
     summary_samples, chain_shape = _scalar_grouped_samples(grouped_samples)
+    summary_samples.pop("ebv_gal_on_disk", None)  # constant by construction
     if chain_shape is None:
         return empty_hubble_convergence_summary()
     derived = estimate_joint_hubble_posterior_draws(
@@ -1564,9 +1564,13 @@ def build_joint_config(
             rest_wave_min=100.0,
             rest_wave_max=3.0e6,
             fit_host_kinematics=True,
+            extend_dust=True,
+            extended_dust_max=1.0,
         ),
         agn=AGNConfig(
             agn_type=1,
+            host_screen_on_agn=False,
+            disk_ebv_half_t_scale=0.03,
             fit_lines=args.fit_lines,
             tied_lines=args.fit_lines,
             use_smart_line_priors=True,
@@ -1616,6 +1620,11 @@ def build_joint_config(
             show_plot=False,
         ),
     )
+    # Common to every newly built QVC fit. Saved bundles restore their own config.
+    config.prior_config.agn.pl_slope = dist.TruncatedNormal(-2.33, 0.30, low=-2.7, high=-1.0)
+    config.prior_config.agn.log_pl_bend_width = dist.TruncatedNormal(
+        np.log(1.25), 0.50, low=np.log(0.1), high=np.log(10.0)
+    )
     config.galaxy.host_sfh_model = "delayed_burst"
     config.prior_config.host.log_sfh_burst_age_gyr = dist.Uniform(
         np.log(0.01), np.log(0.5)
@@ -1655,10 +1664,14 @@ def predict_catalog_posterior(fitter, *, kind, **prediction_kwargs):
     columns and exact bent-disk physical parameters from compact resume bundles,
     including log-parameterized configurations.
     """
+    required = M2500_POSTERIOR_SITES
+    agn = getattr(getattr(fitter, "config", None), "agn", None)
+    if not getattr(agn, "host_screen_on_agn", True):
+        required += ("ebv_gal_on_disk",)
     return fitter.predict(
         kind=kind,
         extra_return_sites=LEGACY_CSV_SCALAR_PREDICTION_SITES,
-        required_return_sites=M2500_POSTERIOR_SITES,
+        required_return_sites=required,
         **prediction_kwargs,
     )
 
@@ -1955,7 +1968,7 @@ def empty_joint_chi2_summary():
 #   "spectral_feature_priors": {...}   AGNConfig.spectral_feature_priors (replaced as a whole)
 #   "mask_rest": [[lo, hi], ...]       rest-frame Angstrom ranges whose spectral pixels are dropped
 #   "map_seeds": [3, 13, 23]           explicit MAP start seeds (overrides --map-starts); lowest final loss kept
-#   "map_starts_file": true            also write <name>_map_starts.json (default false: losses stay in the catalog)
+#   "map_starts_file": true            also write <name>_map_starts.json (default true)
 #   "comment": free text
 CONFIG_VARIANT_KEYS = frozenset(
     {"set", "agn_priors", "spectral_feature_priors", "mask_rest", "map_seeds", "map_starts_file", "comment"}
@@ -2122,7 +2135,7 @@ def apply_config_variant(config, variant):
     return config
 
 
-DEFAULT_MAP_STARTS = 3
+DEFAULT_MAP_STARTS = 4
 MAP_START_SEED_STEP = 10
 MAP_STARTS_ALL_NONFINITE_MESSAGE = (
     "every MAP start ended with a non-finite loss; start 0 was kept and the row is not a good fit"
@@ -2168,6 +2181,15 @@ def empty_map_starts_columns(n_starts):
     out = {"map_best_start": np.nan, "map_best_seed": np.nan, "map_all_starts_nonfinite": False}
     out.update({f"map_loss_start{i}": np.nan for i in range(max(1, int(n_starts)))})
     return out
+
+
+def _map_loss_check(result):
+    """Report late optimizer drift without assuming convergence from a finite score."""
+    loss = np.asarray(result.get("losses", []), dtype=float).ravel()
+    tail = loss[-100:]
+    finite = bool(tail.size and np.isfinite(tail).all())
+    return {"steps": int(loss.size), "tail_finite": finite,
+            "tail_loss_change": float(tail[-1] - tail[0]) if finite else None}
 
 
 def _final_map_loss(map_result):
@@ -2266,6 +2288,7 @@ def enable_map_starts(fitter, seeds):
                 {
                     "seed": seed,
                     "loss": float(loss),
+                    **_map_loss_check(r),
                     "parameters": {k: float(v) for k, v in r["median"].items() if np.ndim(v) == 0},
                 }
                 for (seed, r), loss in zip(starts, final)
@@ -2308,9 +2331,9 @@ def map_start_column_count(args):
 
 
 def map_starts_file_requested(args):
-    """True when the --config-variant asks for the per-start JSON file (off by default)."""
+    """Save the per-start convergence record unless explicitly disabled."""
     variant_path = getattr(args, "config_variant", None)
-    return bool(variant_path) and bool(load_config_variant(variant_path).get("map_starts_file", False))
+    return not variant_path or load_config_variant(variant_path).get("map_starts_file", True)
 
 
 def map_starts_columns(fitter, output_dir, rec, *, n_starts=None, write_file=False):
@@ -2982,14 +3005,14 @@ def validate_m2500_catalog_rows(rows):
     )
     ebv = np.asarray(
         [
-            [row.get("ebv_gal", np.nan), row.get("ebv_agn", np.nan)]
+            [row.get("ebv_gal_on_disk", row.get("ebv_gal", np.nan)), row.get("ebv_agn", np.nan)]
             for row in resumed
         ],
         dtype=float,
     )
     log_ebv = np.asarray(
         [
-            [row.get("log_ebv_gal", np.nan), row.get("log_ebv_agn", np.nan)]
+            [np.nan if "ebv_gal_on_disk" in row else row.get("log_ebv_gal", np.nan), row.get("log_ebv_agn", np.nan)]
             for row in resumed
         ],
         dtype=float,
@@ -4970,7 +4993,7 @@ def parse_args(argv=None):
             "Number of MAP starts, with seeds --seed, --seed+10, --seed+20, ...; the start "
             "with the lowest final loss is kept and everything after the MAP (Laplace, "
             "NUTS, prediction) starts from it. 1 = the old single-start MAP. Default: "
-            f"1 after screening 16 starts for full response, {DEFAULT_MAP_STARTS} for custom variants; with --resume, "
+            f"{DEFAULT_MAP_STARTS} full optimizations, independent of initial screening; with --resume, "
             "the value the resumed bundles record, or 1 for runs made before this option. "
             "A --config-variant map_seeds list overrides this."
         ),
@@ -5187,7 +5210,7 @@ def parse_args(argv=None):
     if args.nuts_target_accept is None:
         args.nuts_target_accept = 0.8 if full_response else 0.65
     if args.map_starts is None:
-        args.map_starts = 1 if full_response else DEFAULT_MAP_STARTS
+        args.map_starts = DEFAULT_MAP_STARTS
     args.dense_mass = {"true": True, "false": False}.get(args.dense_mass, args.dense_mass)
     return args
 

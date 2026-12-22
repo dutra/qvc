@@ -63,6 +63,14 @@ def test_default_full_response(tmp_path):
     assert args.nuts_target_accept == 0.8
     cfg = joint.apply_config_variant(_build(tmp_path)[0], joint.load_config_variant(args.config_variant))
     assert cfg.agn.spectrum_calibration_on_all_light and cfg.galaxy.extend_dust
+    assert cfg.galaxy.extended_dust_max == 1.0
+    assert not cfg.agn.host_screen_on_agn and cfg.agn.disk_ebv_half_t_scale == 0.03
+    for prior, loc, scale, low, high in (
+        (cfg.prior_config.agn.pl_slope, -2.33, 0.30, -2.7, -1.0),
+        (cfg.prior_config.agn.log_pl_bend_width, np.log(1.25), 0.50, np.log(0.1), np.log(10.)),
+    ):
+        np.testing.assert_allclose([prior.base_dist.loc, prior.base_dist.scale, prior.low, prior.high],
+                                   [loc, scale, low, high])
     assert cfg.inference.map_screen_starts == 16 and cfg.inference.staged_map
     assert cfg.likelihood.fit_spectrum_agn_variability
     assert cfg.likelihood.fit_agn_variability_responsivity
@@ -230,7 +238,7 @@ def test_parse_args_checks_the_variant_and_refuses_resume(tmp_path):
     good.write_text(json.dumps({"comment": "x"}))
     args = joint.parse_args([*_common(tmp_path), "--config-variant", str(good)])
     assert args.config_variant == str(good)
-    assert args.map_starts == 3 and args.nuts_target_accept == 0.65
+    assert args.map_starts == 4 and args.nuts_target_accept == 0.65
     bad = tmp_path / "bad.json"
     bad.write_text(json.dumps({"nope": 1}))
     with pytest.raises(SystemExit):
