@@ -6316,25 +6316,7 @@ def _range_partitioned_weighted_bin_stats(
     return inside, _concatenate_weighted_bin_stats((below, above))
 
 
-def _biased_residual_panel_ylim(*binned_stats, default=(-0.7, 0.7), padding=0.08):
-    """Return symmetric limits containing all binned residual error bars."""
-    extrema = []
-    for stats in binned_stats:
-        _, means, errors, _ = stats
-        means = np.asarray(means, dtype=float)
-        errors = np.asarray(errors, dtype=float)
-        valid = np.isfinite(means) & np.isfinite(errors) & (errors >= 0.0)
-        if np.any(valid):
-            extrema.extend((means[valid] - errors[valid], means[valid] + errors[valid]))
-    if not extrema:
-        return default
-    extent = float(np.max(np.abs(np.concatenate(extrema))))
-    if not np.isfinite(extent) or extent <= 0.0:
-        return default
-    limit = extent * (1.0 + float(padding))
-    return -limit, limit
-
-
+HUBBLE_RESIDUAL_YLIM = (-0.7, 0.7)
 HUBBLE_PLOT_MAX_DRAWS = 500
 
 
@@ -7378,16 +7360,8 @@ def plot_hubble(flat_samples, df_agn, df_pantheon, cosmo_model, z_pivot_agn, plo
                     gid="hubble-fit-statistic-line",
                     zorder=20,
                 )
-        if debias:
-            ax_resid.set_ylim(-0.7, 0.7)
-            ax_resid.set_yticks([-0.5, 0.0, 0.5])
-        else:
-            ax_resid.set_ylim(
-                _biased_residual_panel_ylim(
-                    linear_residual_in,
-                    linear_residual_out,
-                )
-            )
+        ax_resid.set_yticks([-0.5, 0.0, 0.5])
+        ax_resid.set_ylim(*HUBBLE_RESIDUAL_YLIM)
         if df_calibrators is not None:
             ax_resid.set_xlim(df_calibrators['z'].min()*0.2, df_calibrators['z'].max()*1.1)
         #ax_resid.legend(frameon=True, loc="upper left", fontsize=10)

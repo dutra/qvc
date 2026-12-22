@@ -3126,7 +3126,11 @@ def test_plot_hubble_residual_chi2_annotation_uses_selection_widths(
         return original_text(self, x, y, s, *args, **kwargs)
 
     monkeypatch.setattr(Axes, "text", capture_text)
-    monkeypatch.setattr(hubble_plotting, "_save_figure", lambda fig, path, **kwargs: path)
+    def capture_figure(fig, path, **kwargs):
+        assert fig.axes[-1].get_ylim() == pytest.approx((-0.7, 0.7))
+        return path
+
+    monkeypatch.setattr(hubble_plotting, "_save_figure", capture_figure)
 
     pivot_context = _agn_pivot_context(df_agn, z_range)
     dmi_sigma = np.linspace(0.05, 0.20, len(df_agn))
@@ -3200,30 +3204,6 @@ def test_plot_hubble_residual_chi2_annotation_uses_selection_widths(
     else:
         assert text_calls == []
     hubble_plotting.plt.close("all")
-
-
-def test_biased_residual_panel_ylim_contains_binned_error_bars():
-    inside = (
-        np.array([0.8, 1.2]),
-        np.array([-1.4, 0.9]),
-        np.array([0.3, 0.2]),
-        np.array([5, 6]),
-    )
-    outside = (
-        np.array([0.3, 3.4]),
-        np.array([-0.4, 1.8]),
-        np.array([0.1, 0.5]),
-        np.array([4, 3]),
-    )
-
-    lower, upper = hubble_plotting._biased_residual_panel_ylim(inside, outside)
-
-    assert lower == pytest.approx(-2.3 * 1.08)
-    assert upper == pytest.approx(2.3 * 1.08)
-    for stats in (inside, outside):
-        _, means, errors, _ = stats
-        assert np.all(means - errors > lower)
-        assert np.all(means + errors < upper)
 
 
 def test_plot_hubble_has_no_likelihood_space_chi2_override_arguments():

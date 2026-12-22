@@ -17,3 +17,7 @@ On Bouchet, submit all ready authorized tasks and let Bouchet manage the queue. 
 Run and report the requested experiment before its controls. Give the experimental fits, retries and analysis first use of available resources. Keep the input, numerical and convergence checks needed for a reliable experiment.
 
 Use compatible archived controls when available. Missing controls must never delay the experiment, reduce its sample or block reporting. By default, skip new control fits. If the user explicitly requests a control or comparison, complete the primary experiment first, then run the requested comparison. State which conclusions require a control.
+
+## QVC figures
+
+Always use the project stylesheet at `src/style.mplstyle`. Fix every Hubble diagram residual panel to −0.7 through +0.7 mag, including corrected and uncorrected diagrams, standalone figures, and comparison panels.
