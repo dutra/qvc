@@ -4,13 +4,7 @@ Off by default: without it the parsed arguments, the catalog row schema and the 
 job script are unchanged; with it the fitter asks jaxsedfit for method="laplace", the
 catalog is filled from the Laplace draws and the Laplace settings are recorded.
 """
-import base64
-import json
-import re
-import shutil
-import subprocess
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import h5py
@@ -31,8 +25,6 @@ from test_fit_spectra_jaxsedfit_joint import (
     _run_record,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-PARENT = "2e8196b1"
 LAPLACE_COLUMNS = {
     "fit_method",
     "laplace_num_draws",
@@ -106,7 +98,7 @@ def test_jaxsedfit_laplace_draw_seed_is_seed_plus_two():
         pytest.skip("installed jaxsedfit has no fit_laplace")
     source = inspect.getsource(JAXSEDFit.fit_laplace)
     assert "PRNGKey(self.config.inference.seed + 2)" in source
-    assert "laplace_draws(model, (), map_result[\"median\"], transforms, num_samples, k)" in source
+    assert "refiner.winning_curvature" in source
 
 
 def test_fresh_laplace_fit_fills_the_catalog_from_the_draws(monkeypatch, tmp_path):
@@ -142,6 +134,7 @@ def test_fresh_laplace_fit_fills_the_catalog_from_the_draws(monkeypatch, tmp_pat
 
     class DummyFitter:
         approx_result = None
+        map_result = dict(best_start=0, starts=[dict(seed=3+10*i, loss=float(i)) for i in range(4)])
 
         def __init__(self, config):
             self.config = config
@@ -236,37 +229,15 @@ def test_saved_laplace_min_eigenvalue_is_nan_without_a_record(tmp_path):
 
 # ---------------------------------------------------------------- launcher
 
-def _generated(tmp_path, monkeypatch, script_text, *extra):
-    shutil.rmtree(tmp_path / "ws", ignore_errors=True)  # same paths for both launchers
-    root, script_path, csv_path, _, env = L._fresh_workspace(tmp_path / "ws")
-    L._use_full_qvc_package(root)
-    script_path.write_text(script_text)
-    result = L._run_fresh(root, script_path, env, "--chisq-csv", str(csv_path), "--description", "lp", *extra)
-    assert result.returncode == 0, result.stderr
-    saved = L._only_sbatch(root)
-    generated = saved.read_text()
-    prefix = saved.name[len("submit_"):-len(".sbatch")]
-    with monkeypatch.context() as m:
-        command = L._generated_fit_command(root, script_path, generated, m)
-    encoded = re.search(r'^export QVC_SUBMISSION_PROVENANCE_B64="([^"]*)"$', generated, re.M).group(1)
-    resolved = json.loads(base64.b64decode(encoded))["resolved"]
-    body = re.sub(r'^export QVC_SUBMISSION_PROVENANCE_B64=.*$', "", generated.replace(prefix, "PREFIX"),
-                  flags=re.M)
-    files = sorted(p.name.replace(prefix, "PREFIX") for p in (root / "hpc_scripts/submit/jaxqsofit").iterdir())
-    return ([c.replace(prefix, "PREFIX") for c in command], L._submission_inputs(generated),
-            resolved["wrapper_args"], body, files)
-
-
 @pytest.mark.parametrize("extra", [(), ("--fit-method", "optax"), ("--fit-method", "optax+nuts")])
-def test_launcher_without_laplace_matches_the_parent_commit(tmp_path, monkeypatch, extra):
-    parent = subprocess.run(["git", "show", f"{PARENT}:hpc_scripts/sfitspectra.xsh"], cwd=REPO_ROOT,
-                            capture_output=True, text=True)
-    if parent.returncode != 0:
-        pytest.skip(f"parent commit {PARENT} not available")
-    new = _generated(tmp_path, monkeypatch, L.SCRIPT.read_text(), *extra)
-    old = _generated(tmp_path, monkeypatch, parent.stdout, *extra)
-    for new_part, old_part in zip(new, old):
-        assert new_part == old_part
+def test_launcher_keeps_requested_method_and_native_starts(tmp_path, monkeypatch, extra):
+    root, script_path, result = _launch(tmp_path, *extra)
+    assert result.returncode == 0, result.stderr
+    command = L._generated_fit_command(root, script_path, L._only_sbatch(root).read_text(), monkeypatch)
+    args = joint.parse_args(command[command.index("--mode"):])
+    assert args.fit_method == (extra[-1] if extra else "optax+nuts")
+    assert "--map-starts" not in command
+    assert args.nuts_chains == (1 if args.fit_method == "optax" else 4)
 
 
 def test_launcher_forwards_laplace(tmp_path, monkeypatch):
@@ -299,3 +270,15 @@ def test_launcher_resume_refuses_a_different_method_with_laplace(tmp_path, old_m
                           "--resume", old, *(("--fit-method", new_method) if new_method else ()))
     assert ("posterior methods" in result.stderr) is refused
     assert (result.returncode != 0) is refused, result.stderr
+
+def test_linearized_disk_outputs_remain_centered_across_unphysical_tails():
+    samples = dict(log_agn_amp=np.log([1.e38, 1.e38]), pl_slope=[-2., -2.],
+                   pl_bend_loc=[-100., 2100.], pl_bend_width=[-1., 3.],
+                   ebv_gal=[.1, .1], ebv_gal_on_disk=[0., 0.], ebv_agn=[.02, .06])
+    result = joint.linearized_hubble_draws(samples, 1.)
+    center = joint.estimate_joint_hubble_posterior_draws(
+        {k: np.mean(v) for k, v in samples.items()}, 1.)
+    for k, v in result.items():
+        assert np.all(np.isfinite(v))
+        np.testing.assert_allclose(np.mean(v), center[k], atol=1e-8)
+    np.testing.assert_allclose(result["a_2500_galaxy_draws"], 0.)

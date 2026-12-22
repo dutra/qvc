@@ -993,6 +993,25 @@ def estimate_joint_hubble_posterior_draws(
     return draws
 
 
+def linearized_hubble_draws(samples, redshift, *, h0=70.0, om0=0.3):
+    """Propagate the paired Laplace perturbations to magnitudes and slopes.
+
+    Use symmetric directional differences near the center so Gaussian tails
+    outside the disk support never enter the nonlinear continuum equations.
+    """
+    values = {k: _sample_draws(samples, k) for k in (*M2500_POSTERIOR_SITES, "ebv_gal_on_disk")
+              if k in samples}
+    center = {k: np.median(v) for k, v in values.items()}
+    step = 1e-4
+
+    def evaluate(scale):
+        local = {k: center[k] + scale * (v - center[k]) for k, v in values.items()}
+        return estimate_joint_hubble_posterior_draws(local, redshift, h0=h0, om0=om0)
+
+    base, plus, minus = evaluate(0.), evaluate(step), evaluate(-step)
+    return {k: base[k] + (plus[k] - minus[k]) / (2 * step) for k in base}
+
+
 def summarize_joint_hubble_posterior_draws(draws):
     """Summarize full posterior draws while retaining compact-draw covariance."""
 
@@ -1927,7 +1946,7 @@ def summarize_spectral_component_fractions(prediction, redshift):
 
 
 def summarize_joint_chi2(prediction):
-    """Summarize the required chi-square sites, fitted-noise and reference.
+    """Summarize the required chi-square sites, fixed-noise and their reference aliases.
 
     Each column is the posterior-predictive median over draws (``_err`` its
     symmetric percentile half-width), the same convention for both families.
@@ -3884,7 +3903,7 @@ def run_one_fit(
             fit_result.samples,
             prediction,
         )
-        derived_draws = estimate_joint_hubble_posterior_draws(
+        derived_draws = (linearized_hubble_draws if uses_laplace(args) else estimate_joint_hubble_posterior_draws)(
             m2500_samples,
             rec["z"],
             h0=config.galaxy.cosmology_h0,
@@ -4104,7 +4123,7 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
         fitter.samples,
         prediction,
     )
-    derived_draws = estimate_joint_hubble_posterior_draws(
+    derived_draws = (linearized_hubble_draws if uses_laplace(args) else estimate_joint_hubble_posterior_draws)(
         m2500_samples,
         config.observation.redshift,
         h0=config.galaxy.cosmology_h0,
