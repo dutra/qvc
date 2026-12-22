@@ -30,10 +30,10 @@ def main():
         sed = data / "jul14_master_input_file_chisqgt20_bandwagon_photometry.csv"
         config = fitter.parse_args(["--mode", "fit", "preflight.h5", "--sed-photometry-path", str(sed),
                                     "--filter_object_id", "1", "--nuts-chains", "4"])
-        check(config.fit_method == "optax+nuts" and config.map_starts == 1, "Check spectral method and MAP starts")
+        check(config.fit_method == "optax+nuts", "Check spectral method and MAP starts")
         check(config.nuts_target_accept == 0.8, "Unexpected target acceptance")
         preset = fitter.load_config_variant(config.config_variant)["set"]
-        check(preset["inference.map_screen_starts"] == 16 and preset["inference.staged_map"], "Check screening")
+        check(preset["inference.staged_map"] and not hasattr(jaxsedfit.InferenceConfig(), "map_screen_starts"), "Check staged MAP and JAXSEDFit #194")
         check(preset["likelihood.fit_agn_variability_responsivity"] and preset["galaxy.extend_dust"]
               and preset["agn.spectrum_calibration_on_all_light"], "Check full response")
         check(preset["likelihood.photometry_band_floor"] == {f"{b}_sdss": 0.05 for b in "ugriz"}, "Check floor")

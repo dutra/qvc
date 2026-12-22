@@ -114,8 +114,8 @@ has a normal prior with center ln(1.25) and scale 0.50, truncated to physical
 widths from 0.1 to 10. The full-response settings remain in effect.
 
 For the overnight timing comparison use
-`--fit-method optax+nuts --map-starts 4 --optax-steps 5000 --nuts-chains 1 --nuts-warmup 500 --nuts-samples 500`.
+`--fit-method optax+nuts --optax-steps 5000 --nuts-chains 1 --nuts-warmup 500 --nuts-samples 500`.
 No prior preset is needed. Four full optimizations (default seeds 3, 13, 23,
-33) are separate from screening. Inspect the per-start loss record, late loss
+33) run inside one JAXSEDFit call with no preliminary screen. This also applies to fresh fits on resume. Inspect the per-start loss record, late loss
 change and selected seed. One chain cannot establish between-chain convergence.
 The new priors still need a scientific recovery comparison.

@@ -71,7 +71,7 @@ def test_default_full_response(tmp_path):
     ):
         np.testing.assert_allclose([prior.base_dist.loc, prior.base_dist.scale, prior.low, prior.high],
                                    [loc, scale, low, high])
-    assert cfg.inference.map_screen_starts == 16 and cfg.inference.staged_map
+    assert cfg.inference.staged_map and not hasattr(cfg.inference, "map_screen_starts")
     assert cfg.likelihood.fit_spectrum_agn_variability
     assert cfg.likelihood.fit_agn_variability_responsivity
     assert cfg.likelihood.photometry_band_floor == {b + "_sdss": 0.05 for b in "ugriz"}
@@ -238,7 +238,7 @@ def test_parse_args_checks_the_variant_and_refuses_resume(tmp_path):
     good.write_text(json.dumps({"comment": "x"}))
     args = joint.parse_args([*_common(tmp_path), "--config-variant", str(good)])
     assert args.config_variant == str(good)
-    assert args.map_starts == 4 and args.nuts_target_accept == 0.65
+    assert not hasattr(args, "map_starts") and args.nuts_target_accept == 0.65
     bad = tmp_path / "bad.json"
     bad.write_text(json.dumps({"nope": 1}))
     with pytest.raises(SystemExit):

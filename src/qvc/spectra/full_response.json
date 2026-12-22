@@ -11172,7 +11172,6 @@
     "likelihood.agn_variability_index": 0.5,
     "likelihood.agn_variability_index_prior_sigma": 0.2,
     "likelihood.agn_variability_pivot_rest_a": 5100.0,
-    "likelihood.fit_agn_variability_responsivity": true,
-    "inference.map_screen_starts": 16
+    "likelihood.fit_agn_variability_responsivity": true
   }
 }

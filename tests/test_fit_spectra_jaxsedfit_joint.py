@@ -1522,7 +1522,6 @@ def _hybrid_args(tmp_path):
         save_fig=True,
         save_jaxsedfit_samples=True,
         seed=3,
-        map_starts=1,  # the dummy fitters here have no fit_map; several starts are tested on their own
         verbose=False,
     )
 
@@ -2690,16 +2689,11 @@ def test_resumed_fit_recomputes_and_writes_new_schema(monkeypatch, tmp_path):
     assert catalog_only["resumed_from_path"] == str(source)
 
 
-@pytest.mark.parametrize("map_case", ["single", "three_starts", "all_nonfinite"])
+@pytest.mark.parametrize("map_case", ["four_starts", "all_nonfinite"])
 def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_path, map_case):
     rec = _run_record()
     args = _hybrid_args(tmp_path)
-    args.map_starts = 1 if map_case == "single" else 3
-    start_losses = {
-        "single": {3: 1.0},
-        "three_starts": {3: 5.0, 13: 2.0, 23: np.nan},
-        "all_nonfinite": {3: np.nan, 13: np.inf, 23: np.nan},
-    }[map_case]
+    args.fit_method = "optax+nuts"
     args.cache_dir = str(tmp_path / "cache")
     args.progress = False
     args.save_fig = False
@@ -2739,17 +2733,15 @@ def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_
 
         def fit_map(self, **kwargs):
             seed = self.config.inference.seed
-            self.map_calls.append((seed, kwargs.get("plot_init")))
+            self.map_calls.append(seed)
+            if map_case == "all_nonfinite":
+                raise RuntimeError(joint.MAP_STARTS_ALL_NONFINITE_MESSAGE)
             self.map_result = {
-                "median": {"start_seed": np.array(float(seed))},
-                "losses": np.array([9.0, start_losses[seed]]),
+                "median": {"start_seed": np.array(13.)},
+                "best_start": 1,
+                "starts": [{"seed": seed + 10*i, "loss": loss}
+                           for i, loss in enumerate([5., 2., np.nan, 3.])],
             }
-
-        def _reset_fit_state(self):
-            self.map_result = None
-
-        def _make_result(self, method):
-            return method
 
         @staticmethod
         def _predictive_return_sites(kind, **kwargs):
@@ -2784,7 +2776,6 @@ def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_
         output=SimpleNamespace(plot_init=False),
     )
     fitters = []
-    monkeypatch.setattr(joint, "_jaxsedfit_core", lambda: SimpleNamespace(_run_svi_steps=None))
     used_phot = pd.DataFrame({"filter_name": filter_names})
     monkeypatch.setattr(
         joint.legacy, "load_spec_from_cache", lambda *args, **kwargs: DummyHDUL()
@@ -2814,26 +2805,20 @@ def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_
         resumed_from_path=tmp_path / "old" / "missing.h5",
     )
 
-    _assert_spectral_fraction_summary(result)
-    (fitter,) = fitters
-    map_columns = {k for k in result if k.startswith("map_")}
-    if map_case == "single":
-        assert fitter.map_calls == [(3, None)]
-        assert map_columns == {"map_best_start", "map_best_seed", "map_all_starts_nonfinite", "map_loss_start0"}
-        assert np.isnan(result["map_best_start"]) and np.isnan(result["map_loss_start0"])
-    elif map_case == "three_starts":
-        assert fitter.map_calls == [(3, False), (13, False), (23, False)]
-        assert fitter.sampler_init_seed == 13.0  # the sampler starts from the kept MAP
-        assert result["map_best_start"] == 1 and result["map_best_seed"] == 13
-        assert result["map_loss_start0"] == 5.0 and result["map_loss_start1"] == 2.0
-        assert np.isnan(result["map_loss_start2"])
-        assert result["map_all_starts_nonfinite"] is False
-    else:
-        assert fitter.sampler_init_seed == 3.0  # start 0 kept
-        assert result["map_best_start"] == 0 and result["map_all_starts_nonfinite"] is True
+    if map_case == "all_nonfinite":
+        assert not fitters
         assert result["fit_ok"] is False
+        assert result["map_all_starts_nonfinite"] is True
         assert result["error_message"] == joint.MAP_STARTS_ALL_NONFINITE_MESSAGE
         return
+    _assert_spectral_fraction_summary(result)
+    (fitter,) = fitters
+    assert fitter.map_calls == [3]
+    assert fitter.sampler_init_seed == 13.
+    assert result["map_best_start"] == 1 and result["map_best_seed"] == 13
+    assert result["map_loss_start0"] == 5.0 and result["map_loss_start1"] == 2.0
+    assert np.isnan(result["map_loss_start2"]) and result["map_loss_start3"] == 3.
+    assert result["map_all_starts_nonfinite"] is False
     assert result["fit_ok"] is True
     assert result["execution_mode"] == "fresh_missing_bundle"
     assert result["joint_reduced_chi2"] == pytest.approx(9.0)
