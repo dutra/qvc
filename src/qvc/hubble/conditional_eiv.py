@@ -88,6 +88,11 @@ def targeting_nodes(log_imaging, mean, covariance, bounds, *, seed, power=12):
     The first three rows of bounds specify the physical variability domain.
     The reference population guides the proposal only. Use independent seeds
     for simulation and inference. Increasing power increases only final draws.
+
+    Inspect the returned table's effective count at the fitted population.
+    If spectral inputs or the population move far from the reference, rebuild
+    around the new reference and repeat the whole fit with frozen nodes.
+    Check a second scramble as high effective counts can miss remote modes.
     """
     mean, covariance = _population(mean, covariance)
     bounds = np.asarray(bounds, dtype=float)

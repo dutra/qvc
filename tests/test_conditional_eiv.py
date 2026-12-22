@@ -112,3 +112,22 @@ def test_fixed_seed_and_conditional_score():
     sd = 0.4 / np.sqrt(1.16)
     expected = truncnorm.mean((-2 - mu) / sd, (2 - mu) / sd, loc=mu, scale=sd)
     assert score == pytest.approx(expected, abs=0.01)
+
+
+def test_rebuild_when_the_spectral_solution_moves():
+    # Reusing nodes from a different narrow population misses its new mode.
+    cov = np.diag([0.05**2, 0.3**2, 0.3**2])
+    old = np.array([-0.8, 0., 0.])
+    new = -old
+
+    def imaging(x):
+        return norm.logpdf(x[:, 0], 0.7, 0.2)
+
+    stale = targeting_nodes(imaging, old, cov, domain(), seed=7)
+    assert stale.evaluate(new, cov)[1] < 10
+    expected = norm.logpdf(new[0], 0.7, np.hypot(0.2, 0.05))
+    for seed in (7, 91):
+        fresh = targeting_nodes(imaging, new, cov, domain(), seed=seed)
+        value, count = fresh.evaluate(new, cov)
+        assert value == pytest.approx(expected, abs=0.02)
+        assert count > 500
