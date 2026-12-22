@@ -274,13 +274,18 @@ def test_launcher_resume_refuses_a_different_method_with_laplace(tmp_path, old_m
 def test_linearized_disk_outputs_remain_centered_across_unphysical_tails():
     samples = dict(log_agn_amp=np.log([1.e38, 1.e38]), pl_slope=[-2., -2.],
                    pl_bend_loc=[-100., 2100.], pl_bend_width=[-1., 3.],
-                   ebv_gal=[.1, .1], ebv_gal_on_disk=[0., 0.], ebv_agn=[.02, .06])
+                   ebv_gal=[.1, .1], ebv_gal_on_disk=[0., 0.], ebv_agn=[-.04, .12])
     result = joint.linearized_hubble_draws(samples, 1.)
     center = joint.estimate_joint_hubble_posterior_draws(
         {k: np.mean(v) for k, v in samples.items()}, 1.)
     for k, v in result.items():
         assert np.all(np.isfinite(v))
-        np.testing.assert_allclose(np.mean(v), center[k], atol=1e-8)
+        if k in ("m_2500_dereddened_draws", "alpha_nu_intrinsic_1450_2500_draws"):
+            np.testing.assert_allclose(np.mean(v), center[k], atol=1e-8)
+    dust = result["a_2500_total_draws"]
+    assert np.all(dust > 0)
+    np.testing.assert_allclose(np.mean(np.log(dust)), np.log(center["a_2500_total_draws"]), atol=1e-7)
+    np.testing.assert_allclose(result["m_2500_attenuated_model_draws"] - result["m_2500_dereddened_draws"], dust)
     np.testing.assert_allclose(result["a_2500_galaxy_draws"], 0.)
 
 

@@ -1009,7 +1009,26 @@ def linearized_hubble_draws(samples, redshift, *, h0=70.0, om0=0.3):
         return estimate_joint_hubble_posterior_draws(local, redshift, h0=h0, om0=om0)
 
     base, plus, minus = evaluate(0.), evaluate(step), evaluate(-step)
-    return {k: base[k] + (plus[k] - minus[k]) / (2 * step) for k in base}
+    result = {k: base[k] + (plus[k] - minus[k]) / (2 * step) for k in base}
+    # Linearize positive dust amplitudes in log space, then impose the
+    # attenuation identities on the same correlated draws. A disabled
+    # foreground screen stays exactly zero.
+    for key in ("a_2500_galaxy_draws", "a_2500_internal_draws"):
+        a0 = float(base[key][0])
+        if a0 == 0 and np.all(result[key] == 0):
+            continue
+        if not a0 > 0:
+            raise M2500ReconstructionError("Invalid Laplace attenuation center")
+        result[key] = a0 * np.exp((result[key] - a0) / a0)
+    total = result["a_2500_galaxy_draws"] + result["a_2500_internal_draws"]
+    result["a_2500_total_draws"] = total
+    result["m_2500_attenuated_model_draws"] = result["m_2500_dereddened_draws"] + total
+    ratio = ALPHA_NU_BLUE_WAVELENGTH_ANGSTROM / ALPHA_NU_RED_WAVELENGTH_ANGSTROM
+    result["alpha_nu_attenuated_1450_2500_draws"] = (
+        result["alpha_nu_intrinsic_1450_2500_draws"]
+        - 0.4 * total * (ratio**GRAHSP_ATTENUATION_OPTICAL_INDEX - 1.) / np.log10(1./ratio)
+    )
+    return _validate_m2500_draws(result)
 
 
 def summarize_joint_hubble_posterior_draws(draws):
