@@ -20,7 +20,7 @@ Run from the repository root. Set QVC_STABILITY to the local stability output di
 ```sh
 python scripts/plot_two_drw_variability.py \
   --input "$QVC_STABILITY/tables/bands1476_new.csv" \
-  --output "$QVC_STABILITY/plots/two_drw_variability"
+  --output "$QVC_STABILITY/plots/variability_vs_wavelength"
 ```
 
 The plotter reads a prepared band table and writes PNG, vector PDF, wavelength cells and slope summaries. It does not refit objects. Supply one row per object and SDSS band with `oid, plate, z, band, obs, eta, c, g, Z, fac, U, V, W, B` as defined in the [continuum methods](continuum_rms.md). Use seeing- and noise-corrected fractional rms for `obs` and the stationary continuum rms response for `B`. The plotter drops missing rms measurements and requires at least two remaining bands per AGN.
