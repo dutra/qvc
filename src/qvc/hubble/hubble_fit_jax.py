@@ -111,6 +111,7 @@ from qvc.hubble.hubble_model import (
     normalize_prior_profile,
     validate_agn_observable_uncertainties,
 )
+from qvc.hubble.paper_diagnostics import write_hubble_diagnostics
 from qvc.hubble.hubble_plotting import (
     HubblePosteriorDrawSelection,
     get_hubble_posterior_sample_indices,
@@ -1490,6 +1491,9 @@ def run_single_jax(
         n_params=len(model_labels) - 1,
     )
     print(f"Reduced chi-squared (debiased) M2500: {chisq_red_L2500:.3f}")
+    if not only_sna:
+        write_hubble_diagnostics(df_agn_fit, plot_path, completeness_params)
+
     r = plot_hubble(
         flat_samples,
         df_agn_plot,

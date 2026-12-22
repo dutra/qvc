@@ -125,6 +125,7 @@ from qvc.light_curve.posterior_draws import (
     LIGHT_CURVE_LOG_TAU_RF_DRAW_COL,
     LIGHT_CURVE_POSTERIOR_VALID_COUNT_COL,
 )
+from qvc.hubble.paper_diagnostics import write_hubble_diagnostics
 from qvc.hubble.hubble_plotting import (
     HUBBLE_PLOT_MAX_DRAWS,
     HubblePosteriorDrawSelection,
@@ -5873,6 +5874,10 @@ def run_single(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_LogdetC
     if compare_sigma_only or skip_plots or only_sna:
         print("Skipping plots, returning results...")
         return flat_samples, model_labels, dm_interp, logZ, logZerr, None, age, age_err
+
+    write_hubble_diagnostics(
+        df_agn_pass2_fit_selection, plot_path, _get_direct_completeness_params()
+    )
 
     if plot_completeness and completeness:
         # Plot the same parent and configuration used by inference. Rebuilding
