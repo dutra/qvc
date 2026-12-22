@@ -1739,6 +1739,7 @@ def add_sdss_psf_host_fraction_prediction(
     *,
     rest_wavelength=HOST_FRACTION_REST_WAVELENGTH_ANGSTROM,
     psf_fwhm_arcsec=SDSS_TYPICAL_PSF_FWHM_ARCSEC,
+    linearized=False,
     psf_host_response="circular",
 ):
     """Add posterior PSF host fractions using main's fitted host scale.
@@ -1824,11 +1825,32 @@ def add_sdss_psf_host_fraction_prediction(
     effective_radius = (
         np.sqrt(2.0) * float(psf_fwhm_arcsec) / 2.354820045
     )
-    host_scale = np.exp(log_scale)
-    capture = psf_host_capture_fraction(effective_radius, host_scale, psf_host_response)
-    captured_host = capture * host_2500
-    denominator = agn_2500 + captured_host
-    fractions = np.where(denominator > 0.0, captured_host / denominator, np.nan)
+    if linearized:
+        # Linearize log(host / AGN) at the paired center. The inverse logit
+        # keeps fractions physical while preserving their first derivative.
+        from scipy.special import expit
+        h, a, scale = map(np.median, (host_2500, agn_2500, log_scale))
+        if h < 0 or a < 0 or h + a <= 0:
+            raise ValueError("Invalid host or AGN flux at the Laplace center.")
+        step = 1.e-4
+        cap = psf_host_capture_fraction(
+            effective_radius, np.exp(scale + np.array([-step, 0., step])), psf_host_response
+        )
+        if not np.all(np.isfinite(cap)) or np.any(cap <= 0):
+            raise ValueError("Invalid PSF capture at the Laplace center.")
+        slope = (np.log(cap[2]) - np.log(cap[0])) / (2 * step)
+        capture = psf_host_capture_fraction(effective_radius, np.exp(log_scale), psf_host_response)
+        if h == 0 or a == 0:
+            fractions = np.full(n_draws, float(a == 0))
+        else:
+            odds = np.log(cap[1]) + np.log(h) - np.log(a)
+            fractions = expit(odds + (host_2500-h)/h - (agn_2500-a)/a + slope*(log_scale-scale))
+    else:
+        host_scale = np.exp(log_scale)
+        capture = psf_host_capture_fraction(effective_radius, host_scale, psf_host_response)
+        captured_host = capture * host_2500
+        denominator = agn_2500 + captured_host
+        fractions = np.where(denominator > 0.0, captured_host / denominator, np.nan)
     if not np.all(np.isfinite(fractions)) or np.any((fractions < 0.0) | (fractions > 1.0)):
         raise ValueError("Derived f_host_2500_psf draws are not finite within [0, 1].")
 
@@ -3897,7 +3919,7 @@ def run_one_fit(
             kind="plot",
         )
         prediction = add_sdss_psf_host_fraction_prediction(
-            prediction, psf_host_response=psf_host_response_of(fitter.config)
+            prediction, linearized=uses_laplace(args), psf_host_response=psf_host_response_of(fitter.config)
         )
         m2500_samples = posterior_samples_for_m2500(
             fit_result.samples,
@@ -4117,7 +4139,7 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
         kind="plot",
     )
     prediction = add_sdss_psf_host_fraction_prediction(
-        prediction, psf_host_response=psf_host_response_of(fitter.config)
+        prediction, linearized=uses_laplace(args), psf_host_response=psf_host_response_of(fitter.config)
     )
     m2500_samples = posterior_samples_for_m2500(
         fitter.samples,

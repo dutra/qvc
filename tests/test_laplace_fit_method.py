@@ -282,3 +282,17 @@ def test_linearized_disk_outputs_remain_centered_across_unphysical_tails():
         assert np.all(np.isfinite(v))
         np.testing.assert_allclose(np.mean(v), center[k], atol=1e-8)
     np.testing.assert_allclose(result["a_2500_galaxy_draws"], 0.)
+
+
+def test_linearized_psf_fraction_respects_bounds_and_local_derivative(monkeypatch):
+    monkeypatch.setattr(joint, "psf_host_capture_fraction", lambda r, scale, law: .5 / scale)
+    offsets = np.array([-3., -1.e-5, 0., 1.e-5, 3.])
+    prediction = dict(rest_wave=np.array([2000., 3000.]), host_total_rest_sed=(1+offsets[:, None])*np.ones((5, 2)),
+                      dust_rest_sed=np.zeros((5, 2)), agn_rest_sed=np.ones((5, 2)),
+                      log_host_capture_scale_arcsec_fit=np.zeros(5))
+    f = joint.add_sdss_psf_host_fraction_prediction(prediction, linearized=True)["component_host_fraction"][:, 0]
+    assert np.all((f > 0) & (f < 1))
+    assert f[2] == pytest.approx(1/3)
+    assert (f[3]-f[1])/2.e-5 == pytest.approx(2/9)
+    with pytest.raises(ValueError, match="Derived f_host"):
+        joint.add_sdss_psf_host_fraction_prediction(prediction)
