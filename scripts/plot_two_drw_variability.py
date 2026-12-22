@@ -1,6 +1,7 @@
 """Plot observed, spectrally corrected and two-DRW variability in nine redshift bins."""
 
 import argparse
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -54,9 +55,21 @@ def analyze(table, draws=2400, seed=722477):
     for i in range(len(edges) - 1):
         v = u[u.bin == i]
         if v.empty:
-            raise ValueError(f"Missing redshift bin {label(i)}")
+            continue
         # Reuse the same plate draws and wavelength cells in both comparisons.
-        pts, s = rms.analyze_bin(v, draws, seed + i, comparison="prediction")
+        try:
+            pts, s = rms.analyze_bin(v, draws, seed + i, comparison="prediction")
+        except ValueError as exc:
+            if not str(exc).startswith(
+                (
+                    "Wavelength coverage",
+                    "Need at least two plates",
+                    "Insufficient wavelength coverage",
+                )
+            ):
+                raise
+            print(f"Skipping redshift bin {i + 1}: {exc}", file=sys.stderr)
+            continue
         p, h = rms.analyze_bin(v.assign(obs=v.total), draws, seed + i, comparison="prediction")
         f = pd.DataFrame(pts)
         other = pd.DataFrame(p)
@@ -66,6 +79,8 @@ def analyze(table, draws=2400, seed=722477):
         s["total_se"] = h["observed_se"]
         cells.append(f.assign(bin=i))
         stats.append(dict(bin=i, **s))
+    if not cells:
+        raise ValueError("No redshift bin has enough wavelength and plate coverage")
     return pd.concat(cells, ignore_index=True), pd.DataFrame(stats)
 
 
@@ -105,9 +120,23 @@ def _render(cells, stats):
     fig, axes = plt.subplots(3, 3, figsize=(15, 11.65))
     fig.subplots_adjust(left=0.075, right=0.988, top=0.938, bottom=0.082, hspace=0.13, wspace=0.15)
 
+    stats_by_bin = stats.set_index("bin")
     for i, ax in enumerate(axes.flat):
         f = cells[cells.bin == i]
-        s = stats.iloc[i]
+        if f.empty:
+            ax.set_axis_off()
+            ax.text(
+                0.5,
+                0.5,
+                label(i) + "\nInsufficient coverage",
+                ha="center",
+                va="center",
+                transform=ax.transAxes,
+                color=ink,
+                size=12,
+            )
+            continue
+        s = stats_by_bin.loc[i]
         w = np.geomspace(min(2500, f.rf.min()), max(2500, f.rf.max()), 250)
         xmin, xmax = w[0] * 0.955, w[-1] * 1.048
         ymin = min(f.total_lo.min(), f.obs_lo.min(), f.lo.min(), 1)
@@ -255,10 +284,13 @@ def _render(cells, stats):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, required=True, help="Two-DRW band table (CSV)")
+    parser.add_argument(
+        "--input", type=Path, required=True, help="Two-DRW band table (CSV, or - for stdin)"
+    )
     parser.add_argument("--output", type=Path, required=True, help="Output path stem")
     args = parser.parse_args(argv)
-    cells, stats = analyze(pd.read_csv(args.input))
+    source = sys.stdin if args.input == Path("-") else args.input
+    cells, stats = analyze(pd.read_csv(source))
     args.output.parent.mkdir(exist_ok=True, parents=True)
     stem = str(args.output)
     cells.to_csv(stem + "_cells.csv", index=False)

@@ -149,8 +149,53 @@ def plot_amplitude_ratios(sample, amplitudes, output):
         _save(fig, output)
 
 
+def _write_wavelength_diagnostic(sample, plot_path):
+    """Render the paper plot for fitted IDs with a prepared two-DRW band table."""
+    import os
+    import subprocess
+    import sys
+
+    import pandas as pd
+
+    from .hubble_utils import QVC_ROOT, resolve_qvc_data_path
+    from .subtraction_test import _norm_id
+
+    path = os.environ.get("QVC_TWO_DRW_BAND_TABLE")
+    if path is None:
+        run_table = Path(plot_path) / "two_drw_bands.csv"
+        path = run_table.resolve() if run_table.is_file() else "two_drw_bands.csv"
+    bands = pd.read_csv(resolve_qvc_data_path(path), dtype={"oid": str})
+    if not {"oid", "z"}.issubset(bands.columns):
+        raise ValueError("The two-DRW band table needs oid and z columns")
+    selected = sample.assign(object_id=sample.object_id.map(_norm_id)).set_index("object_id").z
+    bands["oid"] = bands.oid.map(_norm_id)
+    bands = bands[bands.oid.isin(selected.index)]
+    if bands.empty:
+        raise ValueError("No fitted quasars match the two-DRW band table")
+    if not np.allclose(bands.z, bands.oid.map(selected), rtol=0, atol=1e-5):
+        raise ValueError("Redshifts disagree between the band table and Hubble sample")
+    print(
+        f"Wavelength diagnostic matched {bands.oid.nunique():,} of {len(selected):,} fitted quasars"
+    )
+    output = Path(plot_path).resolve() / "diagnostics" / "variability_vs_wavelength"
+    script = QVC_ROOT / "scripts" / "plot_two_drw_variability.py"
+    if not script.is_file():
+        raise FileNotFoundError(f"Cannot find the wavelength plotter at {script}")
+    result = subprocess.run(
+        [sys.executable, str(script), "--input", "-", "--output", str(output)],
+        input=bands.to_csv(index=False),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or f"Plotter exited with status {result.returncode}")
+    if result.stderr:
+        print(result.stderr.strip())
+
+
 def write_hubble_diagnostics(sample, plot_path, completeness_params):
-    """Write both diagnostics from the run's existing inputs."""
+    """Write the paper diagnostics from the run's existing inputs."""
     import os
 
     from .subtraction_test import (
@@ -177,6 +222,10 @@ def write_hubble_diagnostics(sample, plot_path, completeness_params):
 
     if sample.empty or not {"object_id", "z"}.issubset(sample.columns):
         return
+    try:
+        _write_wavelength_diagnostic(sample, plot_path)
+    except (FileNotFoundError, ValueError) as exc:
+        warnings.warn(f"Wavelength diagnostic unavailable: {exc}", stacklevel=2)
     archive = os.environ.get("QVC_BAND_AMPLITUDES")
     try:
         try:

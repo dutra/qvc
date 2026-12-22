@@ -34,7 +34,8 @@ In the slope CSV, `total`, `observed` and `eta` correspond to the gold, red and 
 ## Hubble diagram companion figures
 
 AGN Hubble outputs from the standard and JAX fitters include the
-magnitude–redshift completeness grid and variability amplitude ratios in
+magnitude–redshift completeness grid, variability amplitude ratios, and
+wavelength dependence of variability in
 the run's diagnostics directory. These figures run independently of the
 optional expanded completeness plots. The grid uses the observed and
 normalized LF mock counts used to build the selection map, summed over
@@ -51,6 +52,14 @@ It also accepts the archived Stripe 82 calibration table under
 `plots/band_ratio_campaign/star_recalibration/tables`. Set
 `QVC_BAND_AMPLITUDES` if the calibrated parquet is stored elsewhere. The run reports any unavailable plot, including when it has
 no LF count grid or insufficient matched photometry.
+
+The wavelength diagnostic reads a prepared, fit-matched `two_drw_bands.csv`
+from the Hubble run directory or QVC data directory. Set
+`QVC_TWO_DRW_BAND_TABLE` to use a table stored elsewhere. Use the two-DRW band
+table from the same spectral and light-curve fits as the Hubble run. The
+plotter matches by object ID, checks redshifts, and reports the number of
+matched objects. Redshift panels with insufficient coverage are left empty.
+The run reports a missing table and continues with the other diagnostics.
 
 To recreate the standalone MAP figure, provide the saved deterministic
 LF grid and full MAP spectral catalog. This applies the host and dust

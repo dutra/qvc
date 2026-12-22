@@ -69,3 +69,23 @@ def test_shared_band_mask_and_invalid_inputs():
         diag.prepare(pd.concat([t, t]))
     with pytest.raises(ValueError, match="covariance"):
         diag.prepare(t.assign(V=2.0))
+
+
+def test_hubble_wavelength_diagnostic_uses_fitted_ids(tmp_path, monkeypatch):
+    from qvc.hubble.paper_diagnostics import _write_wavelength_diagnostic
+
+    table = bands()
+    table.to_csv(tmp_path / "two_drw_bands.csv", index=False)
+    monkeypatch.delenv("QVC_TWO_DRW_BAND_TABLE", raising=False)
+    sample = table.loc[(table.z > 0.44) & (table.oid % 20 != 0), ["oid", "z"]]
+    sample = sample.drop_duplicates().rename(columns={"oid": "object_id"})
+    _write_wavelength_diagnostic(sample, tmp_path)
+    out = tmp_path / "diagnostics"
+    stats = pd.read_csv(out / "variability_vs_wavelength_slopes.csv")
+    assert list(stats.bin) == list(range(1, 9))
+    assert stats.n.eq(19).all()
+    assert (out / "variability_vs_wavelength.pdf").is_file()
+    assert (out / "variability_vs_wavelength.png").is_file()
+
+    with pytest.raises(ValueError, match="Redshifts disagree"):
+        _write_wavelength_diagnostic(sample.assign(z=1.23), tmp_path)
