@@ -31,10 +31,22 @@ def test_no_outer_start_control(tmp_path):
 def test_native_records(tmp_path):
     rec = dict(z=1., object_id=7, sdss_name="toy")
     fit = SimpleNamespace(map_result={"starts": [], "best_start": 2})
-    with pytest.raises(RuntimeError, match="four native"):
+    with pytest.raises(RuntimeError, match="four to eight native"):
         joint.map_starts_columns(fit, tmp_path, rec)
     fit.map_result["starts"] = [dict(seed=3+10*i, loss=(i-2)**2) for i in range(4)]
     cols = joint.map_starts_columns(fit, tmp_path, rec, write_file=True)
     assert cols["map_best_seed"] == 23
     saved = json.loads(next(tmp_path.glob("*_map_starts.json")).read_text())
     assert saved["starts"] == fit.map_result["starts"]
+
+
+def test_extra_start_is_exported_and_catalog_columns_stay_fixed(tmp_path):
+    rec = dict(z=1., object_id=7, sdss_name="toy")
+    fit = SimpleNamespace(map_result={
+        "starts": [dict(seed=3 + 10 * i, loss=float(i)) for i in range(6)], "best_start": 5,
+    })
+    cols = joint.map_starts_columns(fit, tmp_path, rec, write_file=True)
+    assert cols["map_best_start"] == 5 and cols["map_best_seed"] == 53
+    assert set(cols) == set(joint.empty_map_starts_columns())
+    saved = json.loads(next(tmp_path.glob("*_map_starts.json")).read_text())
+    assert len(saved["starts"]) == 6

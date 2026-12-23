@@ -2205,8 +2205,9 @@ def map_starts_columns(fitter, output_dir, rec, *, write_file=False):
     """Export the four diagnostics from the single JAXSEDFit call."""
     result = getattr(fitter, "map_result", None) or {}
     records = result.get("starts", [])
-    if len(records) != 4:
-        raise RuntimeError("Expected four native MAP starts from JAXSEDFit #194")
+    # Laplace fits add up to four starts when none of the first four is certified.
+    if not 4 <= len(records) <= 8:
+        raise RuntimeError("Expected four to eight native MAP starts from JAXSEDFit #194")
     best = result["best_start"]
     starts = {"starts": records, "best_start": best, "best_seed": records[best]["seed"],
               "all_nonfinite": False}
@@ -2217,7 +2218,8 @@ def map_starts_columns(fitter, output_dir, rec, *, write_file=False):
     out["map_best_start"] = starts["best_start"]
     out["map_best_seed"] = starts["best_seed"]
     out["map_all_starts_nonfinite"] = bool(starts["all_nonfinite"])
-    for index, start in enumerate(starts["starts"]):
+    # The catalog keeps the first four losses; the JSON file has every start.
+    for index, start in enumerate(starts["starts"][:4]):
         out[f"map_loss_start{index}"] = start["loss"]
     return out
 
