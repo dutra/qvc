@@ -45,6 +45,7 @@ from qvc.provenance import (
 )
 from tqdm import tqdm
 
+from qvc.spectra import selection_draws
 from qvc.spectra import fit_spectra as legacy
 from qvc.spectra.catalog_hdf5 import (
     ALPHA_NU_BLUE_WAVELENGTH_ANGSTROM,
@@ -2623,6 +2624,17 @@ def deterministic_compact_posterior_indices(
     ).astype(np.int32)
 
 
+def _nuts_selection_payload(result, prediction, derived, filters, object_id, seed):
+    indices = deterministic_compact_posterior_indices(
+        result["_joint_posterior_source_draw_count"],
+        object_id=object_id,
+        seed=seed,
+        draw_count=selection_draws.MAX_DRAWS,
+    )
+    return selection_draws.extract(prediction, derived, filters, indices)
+
+
+
 def extract_compact_joint_posterior_draws(
     prediction,
     derived_draws,
@@ -2922,6 +2934,7 @@ def write_joint_fit_results_hdf5(path, rows, *, provenance=None):
     joint_indices = []
     joint_source_counts = []
     joint_psf_photometry = []
+    nuts_draws = []
     joint_psf_provenance = None
     selection_seeds = set()
     for row in rows:
@@ -2936,6 +2949,8 @@ def write_joint_fit_results_hdf5(path, rows, *, provenance=None):
             )
         )
         counts.append(int(row.get("_psf_agn_fraction_valid_count", 0)))
+        samples = row.get("_nuts_selection_draws")
+        nuts_draws.append(None if samples is None else samples[None])
         payload = row.get("_joint_posterior_draws", {})
         for name in JOINT_POSTERIOR_DRAW_FIELDS:
             joint_draws[name].append(
@@ -3065,6 +3080,9 @@ def write_joint_fit_results_hdf5(path, rows, *, provenance=None):
             joint_source_counts, dtype=np.int32
         ),
         joint_posterior_selection_seed=selection_seed,
+        nuts_selection_draws=selection_draws.combine(
+            nuts_draws, [[count] for count in joint_source_counts]
+        ),
         joint_psf_photometry_draws=joint_psf_photometry_array,
         joint_psf_photometry_provenance=joint_psf_provenance,
         provenance=provenance,
@@ -3676,6 +3694,7 @@ def _base_result(rec, args, *, execution_mode, resumed_from_path=""):
 
 def _clear_compact_posterior_payloads(result):
     """Ensure a failed worker row cannot retain a partially built draw payload."""
+    result.pop("_nuts_selection_draws", None)
 
     result.update(empty_spectral_component_fraction_summary())
     result["_psf_agn_fraction_draws"] = np.full(
@@ -4021,6 +4040,10 @@ def run_one_fit(
         )
         result["joint_posterior_draw_source"] = "fresh_fit"
         if _uses_nuts(config, getattr(fit_result, "method", None)):
+            result["_nuts_selection_draws"] = _nuts_selection_payload(
+                result, prediction, derived_draws, used_phot["filter_name"].tolist(),
+                rec["object_id"], args.seed,
+            )
             try:
                 result.update(
                     summarize_spectral_convergence(
@@ -4243,6 +4266,10 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
     )
     result["joint_posterior_draw_source"] = "resume_bundle_reprocess"
     if _uses_nuts(config):
+        result["_nuts_selection_draws"] = _nuts_selection_payload(
+            result, prediction, derived_draws, config.photometry.filter_names,
+            rec["object_id"], args.seed,
+        )
         try:
             result.update(
                 summarize_spectral_convergence(

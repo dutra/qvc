@@ -14,6 +14,7 @@ import h5py
 import numpy as np
 import pandas as pd
 
+from qvc.spectra import selection_draws
 from qvc.provenance import write_hdf5_provenance
 
 
@@ -94,6 +95,7 @@ class SpectraCatalog:
     joint_posterior_selection_seed: int | None = None
     # Required v3 product. Values are total fitted PSF model fluxes at the
     # exact v3 posterior indices above. Legacy v1/v2 catalogs expose None.
+    nuts_selection_draws: np.ndarray | None = None
     joint_psf_photometry_draws: np.ndarray | None = None
     joint_psf_photometry_bands: tuple[str, ...] = ()
     joint_psf_photometry_provenance: Mapping[str, object] = field(
@@ -579,6 +581,7 @@ def write_spectra_catalog_hdf5(
     joint_posterior_index,
     joint_posterior_source_draw_count,
     joint_posterior_selection_seed,
+    nuts_selection_draws=None,
     joint_psf_photometry_draws=None,
     joint_psf_photometry_provenance: Mapping | None = None,
     f_host_2500_psf_draws=None,
@@ -745,6 +748,7 @@ def write_spectra_catalog_hdf5(
                     compression="gzip",
                     shuffle=True,
                 )
+            selection_draws.write(handle, nuts_selection_draws, source_counts)
             psf_group = handle.create_group(JOINT_PSF_PHOTOMETRY_GROUP)
             psf_group.attrs["format"] = JOINT_PSF_PHOTOMETRY_FORMAT
             psf_group.attrs["unit"] = JOINT_PSF_PHOTOMETRY_UNIT
@@ -1200,6 +1204,7 @@ def read_spectra_catalog_hdf5(
                     allow_legacy_v3_host_capture_metadata
                 ),
             )
+            nuts_draws = selection_draws.read(handle, source_counts, include_fraction_draws)
             host_draws = joint_draws["f_host_2500_psf"]
             host_counts = joint_counts
             (
@@ -1224,6 +1229,7 @@ def read_spectra_catalog_hdf5(
             )
             source_counts = np.zeros(len(frame), dtype=np.int32)
             selection_seed = None
+            nuts_draws = None
             joint_psf_photometry_draws = None
             joint_psf_photometry_bands = ()
             joint_psf_photometry_provenance = {}
@@ -1241,6 +1247,7 @@ def read_spectra_catalog_hdf5(
         joint_posterior_index=joint_indices,
         joint_posterior_source_draw_count=source_counts,
         joint_posterior_selection_seed=selection_seed,
+        nuts_selection_draws=nuts_draws,
         joint_psf_photometry_draws=joint_psf_photometry_draws,
         joint_psf_photometry_bands=joint_psf_photometry_bands,
         joint_psf_photometry_provenance=joint_psf_photometry_provenance,
