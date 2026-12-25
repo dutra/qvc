@@ -1,6 +1,6 @@
 # QVC production cuts
 
-Updated 15 December 2026. Keep the parent catalogs intact. Apply these decisions when preparing new Hubble fits. Record the cuts, the parent list and the excluded IDs with each result.
+Updated 25 December 2026. Keep the parent catalogs intact. Apply these decisions when preparing new Hubble fits. Record the cuts, the parent list and the excluded IDs with each result.
 
 | Decision | Scope | Status |
 |---|---|---|
@@ -9,6 +9,14 @@ Updated 15 December 2026. Keep the parent catalogs intact. Apply these decisions
 | Finite stored `sed_reduced_chi2` ≤ 5 | Use the catalog SED value, including equality. Flag missing values for review. | Active, provisional |
 
 [Baseline settings](baseline_settings.md) define parent membership, photometry and fit requirements. The z > 0.44 restriction defines a comparison sample only. The variability probability correction is a likelihood setting.
+
+## SDSS comparison-star visit filter
+
+The filtered two-DRW analysis screens individual SDSS imaging visits before fitting the light curves. Use the [SDSS comparison-star visit filter](sdss_visit_quality.md) in `qvc.light_curve.sdss_visit_quality`. It checks independent stars in the same run, camera column and field. The spectral color screen checks a different observation and cannot catch a failed imaging visit.
+
+Flag a visit when at least two of g − r, r − i and i − z shift by at least 0.10 mag, or when at least two bands change in the same direction by more than 30% in flux. Each affected statistic must have at least five stars and a shift of at least twice its estimated standard error. The flux check catches visits where several bands go dark together.
+
+Remove all bands of a flagged visit while retaining the quasar. Keep unassessed visits. Preserve targeting visits for review and rebuild the survey targeting contrast after masking. Record the coverage, decisions and reasons. The historical catalogs below keep their original membership and observations.
 
 ## Implementation and counts
 
