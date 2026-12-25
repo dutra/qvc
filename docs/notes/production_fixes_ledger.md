@@ -129,5 +129,13 @@ Normal(900, 500) Å on 500 to 1500 Å (center was 1000 Å) and a normal prior on
 the natural log of the bend width with center ln(0.9) and scale 0.70 on widths
 0.1 to 10 (was ln(1.25) and 0.50). QVC now sets both explicitly, and the
 JAXSEDFit defaults on `integration/qvc-pipeline` match. Fits made before this
-date use the old priors; keep the two apart when comparing. The PSF host
-response default is unchanged (circular).
+date use the old priors; keep the two apart when comparing.
+
+## 2026-12-25 — Default Gaussian PSF host response
+
+Decided by Isaque. New joint spectrum and SED fits use
+`galaxy.psf_host_response = "gaussian_fit"`, the host fraction recovered by a
+Gaussian PSF fit, in place of the circular aperture law. QVC sets this for every
+new fit and stops if JAXSEDFit lacks the option. JAXSEDFit
+`integration/qvc-pipeline` now carries the option with the same default. Saved
+fits without the setting still load as circular. State which law older fits used.

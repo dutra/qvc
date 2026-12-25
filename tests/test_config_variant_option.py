@@ -64,6 +64,7 @@ def test_default_full_response(tmp_path):
     cfg = joint.apply_config_variant(_build(tmp_path)[0], joint.load_config_variant(args.config_variant))
     assert cfg.agn.spectrum_calibration_on_all_light and cfg.galaxy.extend_dust
     assert cfg.galaxy.extended_dust_max == 1.0
+    assert cfg.galaxy.psf_host_response == "gaussian_fit"
     assert not cfg.agn.host_screen_on_agn and cfg.agn.disk_ebv_half_t_scale == 0.03
     for prior, loc, scale, low, high in (
         (cfg.prior_config.agn.pl_slope, -2.33, 0.30, -2.7, -1.0),

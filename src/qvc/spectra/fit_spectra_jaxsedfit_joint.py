@@ -1665,6 +1665,9 @@ def build_joint_config(
     config.prior_config.agn.log_pl_bend_width = dist.TruncatedNormal(
         np.log(0.9), 0.70, low=np.log(0.1), high=np.log(10.0)
     )
+    if not hasattr(config.galaxy, "psf_host_response"):
+        raise RuntimeError("QVC fits need a JAXSEDFit with galaxy.psf_host_response (Gaussian PSF host response).")
+    config.galaxy.psf_host_response = "gaussian_fit"
     config.galaxy.host_sfh_model = "delayed_burst"
     config.prior_config.host.log_sfh_burst_age_gyr = dist.Uniform(
         np.log(0.01), np.log(0.5)
