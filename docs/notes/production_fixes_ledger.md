@@ -139,3 +139,26 @@ Gaussian PSF fit, in place of the circular aperture law. QVC sets this for every
 new fit and stops if JAXSEDFit lacks the option. JAXSEDFit
 `integration/qvc-pipeline` now carries the option with the same default. Saved
 fits without the setting still load as circular. State which law older fits used.
+
+## 2026-12-25 — Jeffreys priors and the targeting correction in the Hubble fit
+
+Requested by Isaque. `src/qvc/hubble/conditional_population.py` holds the flat
+ΛCDM fit that integrates over each light curve and divides by the integral of
+the recorded target contrast (the selection correction). The denominator tables
+come from `conditional_eiv.py`, committed earlier.
+`src/qvc/light_curve/jeffreys_prior.py` holds the Jeffreys prior in
+ln σ_UV and ln τ_UV for any variability covariance.
+
+`light_curve_summary` offers `jeffreys` (alone) and `jeffreys_tau_population`
+(multiplied by a lognormal at 940 d with 0.55 dex, the default). The matched
+MAP and NUTS spectra comparison of 24 Dec used the second. Both affect only the
+light-curve prediction, its residuals and its RMS. Neither enters the
+likelihood that gives Ωm.
+
+Checks on the saved 1,777-AGN inputs, kept outside Git: per-AGN likelihoods and
+residuals agree with the research code to 1e-13, and four-start refits return
+Ωm 0.2728 (MAP spectra) and 0.2881 (NUTS spectra) as before. The Jeffreys prior
+agrees with the research grids to 1e-5 for five real light curves.
+
+Not included: the two-DRW light-curve model and the adaptive light-curve
+integration that build the numerator tables.
