@@ -1661,8 +1661,9 @@ def build_joint_config(
     )
     # Common to every newly built QVC fit. Saved bundles restore their own config.
     config.prior_config.agn.pl_slope = dist.TruncatedNormal(-2.33, 0.30, low=-2.7, high=-1.0)
+    config.prior_config.agn.pl_bend_loc = dist.TruncatedNormal(900.0, 500.0, low=500.0, high=1500.0)
     config.prior_config.agn.log_pl_bend_width = dist.TruncatedNormal(
-        np.log(1.25), 0.50, low=np.log(0.1), high=np.log(10.0)
+        np.log(0.9), 0.70, low=np.log(0.1), high=np.log(10.0)
     )
     config.galaxy.host_sfh_model = "delayed_burst"
     config.prior_config.host.log_sfh_burst_age_gyr = dist.Uniform(

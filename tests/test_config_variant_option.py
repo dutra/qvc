@@ -67,7 +67,8 @@ def test_default_full_response(tmp_path):
     assert not cfg.agn.host_screen_on_agn and cfg.agn.disk_ebv_half_t_scale == 0.03
     for prior, loc, scale, low, high in (
         (cfg.prior_config.agn.pl_slope, -2.33, 0.30, -2.7, -1.0),
-        (cfg.prior_config.agn.log_pl_bend_width, np.log(1.25), 0.50, np.log(0.1), np.log(10.)),
+        (cfg.prior_config.agn.pl_bend_loc, 900., 500., 500., 1500.),
+        (cfg.prior_config.agn.log_pl_bend_width, np.log(0.9), 0.70, np.log(0.1), np.log(10.)),
     ):
         np.testing.assert_allclose([prior.base_dist.loc, prior.base_dist.scale, prior.low, prior.high],
                                    [loc, scale, low, high])

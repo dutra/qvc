@@ -121,3 +121,13 @@ No prior preset is needed. Four full optimizations (default seeds 3, 13, 23,
 33) run inside one JAXSEDFit call with no preliminary screen. This also applies to fresh fits on resume. Inspect the per-start loss record, late loss
 change and selected seed. One chain cannot establish between-chain convergence.
 The new priors still need a scientific recovery comparison.
+
+## 2026-12-25 — Default bend priors
+
+Decided by Isaque. New joint spectrum and SED fits use a bend location prior of
+Normal(900, 500) Å on 500 to 1500 Å (center was 1000 Å) and a normal prior on
+the natural log of the bend width with center ln(0.9) and scale 0.70 on widths
+0.1 to 10 (was ln(1.25) and 0.50). QVC now sets both explicitly, and the
+JAXSEDFit defaults on `integration/qvc-pipeline` match. Fits made before this
+date use the old priors; keep the two apart when comparing. The PSF host
+response default is unchanged (circular).
