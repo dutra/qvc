@@ -124,15 +124,19 @@ It also accepts the archived Stripe 82 calibration table under
 `QVC_BAND_AMPLITUDES` if the calibrated parquet is stored elsewhere. The run reports any unavailable plot, including when it has
 no LF count grid or insufficient matched photometry.
 
-The wavelength diagnostic reads a prepared, fit-matched `two_drw_bands.csv`
-from the Hubble run directory or QVC data directory. Set
-`QVC_TWO_DRW_BAND_TABLE` to use a table stored elsewhere. Use the two-DRW band
-table from the same spectral and light-curve fits as the Hubble run. The
-plotter matches by object ID, checks redshifts, and reports the number of
-matched objects. Redshift panels with insufficient coverage are left empty.
-Both fitters report missing inputs and continue with the other diagnostics. Keep
-both tables together when moving a run. A run-specific pair takes precedence
-over generic files so diagnostics cannot silently mix the two sources.
+Both Hubble fitters automatically collect the seven variability and four BLR
+figures in `diagnostics/variability_and_blr.pdf`. Bookmarks link to the individual
+figures. Each PNG and PDF is also saved separately. The book includes only
+pages generated for the current sample.
+
+Keep `two_drw_bands.csv` and `two_drw_groups.csv` together beside the input
+AGN catalog. New Hubble output folders then need no setup. The fitters look
+beside the catalog first, then in the Hubble run directory and finally in the
+QVC data directory. Setting `QVC_TWO_DRW_BAND_TABLE` explicitly takes precedence.
+The first location containing either table supplies both. Use tables from
+the same spectral and light-curve fits as the catalog. The plotters check
+redshifts and count each distinct fitted object once, even in a resampled fit.
+Missing inputs trigger warnings. The remaining diagnostics still run.
 
 To recreate the standalone MAP figure, provide the saved deterministic
 LF grid and full MAP spectral catalog. This applies the host and dust

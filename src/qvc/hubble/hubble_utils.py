@@ -2480,6 +2480,7 @@ def load_agn_data(file_path, populate_sdss=False, cut_tier="2",
     print("Highest redshift quasar:", df['z'].max())
 
     if only_load:
+        df.attrs["agn_data_filepath"] = file_path
         df_all = df.copy()
         _finalize_cut_report()
         if return_completeness_parent:
@@ -3075,6 +3076,7 @@ def load_agn_data(file_path, populate_sdss=False, cut_tier="2",
     for frame in (df, df_all, completeness_parent):
         if frame is None:
             continue
+        frame.attrs["agn_data_filepath"] = file_path
         frame.attrs["cut_tier"] = cut_tier
         frame.attrs["completeness_magnitude_support_mode"] = (
             completeness_magnitude_support_mode

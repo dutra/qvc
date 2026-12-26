@@ -724,6 +724,8 @@ def test_tier0_applies_science_magnitude_support_before_completeness_parent(
         cut_report_path=tmp_path / "cuts.txt",
     )
 
+    for selected in (analysis, _all, parent):
+        assert selected.attrs["agn_data_filepath"] == str(source_path)
     expected = ["pad-bright", "lower", "upper", "pad-faint", "middle"]
     assert parent["object_id"].tolist() == expected
     assert analysis["object_id"].tolist() == expected

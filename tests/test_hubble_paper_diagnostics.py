@@ -81,6 +81,8 @@ def test_blr_selection_is_parameter_and_group_specific():
 
 
 def test_blr_hubble_outputs_follow_matched_ids(tmp_path, monkeypatch):
+    from pypdf import PdfReader
+
     from qvc.hubble import blr_diagnostics
 
     t = _groups()
@@ -97,10 +99,52 @@ def test_blr_hubble_outputs_follow_matched_ids(tmp_path, monkeypatch):
             for ext in ["png", "pdf"]:
                 assert (out / f"blr_{parameter}_vs_{coordinate}.{ext}").stat().st_size > 0
     assert (out / "blr_individual.pdf").is_file()
+    book = PdfReader(out / "variability_and_blr.pdf")
+    assert len(book.pages) == len(book.outline) == 4
     fit = pd.read_csv(out / "blr_fitted_lines.csv")
     assert len(fit) == 4 * len(blr_diagnostics.GROUPS)
     assert fit.eligible.eq(28).all()
     assert fit.highlighted.eq(14).all() and fit.both.eq(0).all()
     np.testing.assert_allclose(fit.loc[fit.axis == "L", "beta"], 0.2)
     with pytest.raises(ValueError, match="Redshifts disagree"):
-        paper_diagnostics._write_blr_diagnostics(sample.assign(z=1.4), tmp_path)
+        paper_diagnostics._write_blr_diagnostics(sample.assign(z=1.4), tmp_path, out)
+
+
+def test_input_pair_follows_catalog_instead_of_plot_directory(tmp_path, monkeypatch):
+    monkeypatch.delenv("QVC_TWO_DRW_BAND_TABLE", raising=False)
+    sample = pd.DataFrame({"object_id": [1, "1.0"], "z": [0.7, 0.7]})
+    source = tmp_path / "catalog"
+    source.mkdir()
+    sample.attrs["agn_data_filepath"] = str(source / "quasars.h5")
+    previous = tmp_path / "plots"
+    previous.mkdir()
+    band = pd.DataFrame({"oid": [1, 2], "z": [0.7, 1.0], "obs": [0.1, 0.2]})
+    band.to_csv(source / "two_drw_bands.csv", index=False)
+    band.assign(obs=1.0).to_csv(previous / "two_drw_bands.csv", index=False)
+    band.to_csv(previous / "two_drw_groups.csv", index=False)
+    assert paper_diagnostics._fit_table(sample, previous).obs.tolist() == [0.1]
+    with pytest.raises(FileNotFoundError, match="two_drw_groups"):
+        paper_diagnostics._fit_table(sample, previous, groups=True)
+    with pytest.raises(ValueError, match="Conflicting redshifts"):
+        paper_diagnostics._fit_table(sample.assign(z=[0.7, 0.8]), previous)
+    monkeypatch.setenv("QVC_TWO_DRW_BAND_TABLE", str(previous / "two_drw_bands.csv"))
+    assert paper_diagnostics._fit_table(sample, previous).obs.tolist() == [1.0]
+
+
+def test_book_uses_only_pages_from_the_current_fit(tmp_path, monkeypatch):
+    from pypdf import PdfReader, PdfWriter
+
+    def render(sample, plot_path, output):
+        for stem in sample:
+            with PdfWriter() as book:
+                book.add_blank_page(width=100, height=120)
+                book.write(str(output / f"{stem}.pdf"))
+
+    monkeypatch.setattr(paper_diagnostics, "_write_wavelength_diagnostic", render)
+    monkeypatch.setattr(paper_diagnostics, "_write_blr_diagnostics", lambda *args: None)
+    target = tmp_path / "diagnostics" / "variability_and_blr.pdf"
+    paper_diagnostics._write_fitted_diagnostics(["variability_vs_wavelength_color"], tmp_path)
+    paper_diagnostics._write_fitted_diagnostics(["variability_vs_wavelength"], tmp_path)
+    book = PdfReader(target)
+    assert len(book.pages) == 1
+    assert [item.title for item in book.outline] == ["Wavelength dependence by redshift"]
