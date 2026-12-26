@@ -219,3 +219,12 @@ Checks on the saved NUTS inputs of 23 Dec (1,858 AGNs), kept outside Git: tables
 for the S/N and spectrum cuts are identical to those of the previous commit.
 Four-start refits return the saved Ωm, 0.449 without cuts and 0.482 with the S/N
 and spectrum cuts. With the new cuts they return the research values.
+
+## 2026-12-26 — Default host size prior
+
+Decided by Isaque. New joint spectrum and SED fits use one physical prior on the
+host half-light radius, log10(R / kpc) ~ Normal(log10 5, 0.25), converted to
+arcsec at each redshift with Planck 2018. Before, the prior was
+ln(R / arcsec) ~ Normal(ln 3, 1) at every redshift, about 25 kpc at z = 1.
+QVC sets the prior for each fit, so the JAXSEDFit default is unchanged. Saved
+fits keep the prior they were made with. State which size prior older fits used.

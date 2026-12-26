@@ -65,6 +65,8 @@ def test_default_full_response(tmp_path):
     assert cfg.agn.spectrum_calibration_on_all_light and cfg.galaxy.extend_dust
     assert cfg.galaxy.extended_dust_max == 1.0
     assert cfg.galaxy.psf_host_response == "gaussian_fit"
+    size = cfg.prior_config.likelihood.log_host_capture_scale_arcsec
+    np.testing.assert_allclose([size.loc, size.scale], [np.log(0.607), 0.25 * np.log(10.0)], atol=0.01)  # z = 1
     assert not cfg.agn.host_screen_on_agn and cfg.agn.disk_ebv_half_t_scale == 0.03
     for prior, loc, scale, low, high in (
         (cfg.prior_config.agn.pl_slope, -2.33, 0.30, -2.7, -1.0),
@@ -78,6 +80,39 @@ def test_default_full_response(tmp_path):
     assert cfg.likelihood.fit_agn_variability_responsivity
     assert cfg.likelihood.photometry_band_floor == {b + "_sdss": 0.05 for b in "ugriz"}
     assert args.allow_missing_reference_chi2 is True  # on by default: the production jaxsedfit lacks it
+
+
+def test_host_size_prior_is_five_kpc_at_every_redshift():
+    from astropy.cosmology import Planck18
+
+    for z in (0.05, 0.4, 1.0, 3.0):
+        prior = joint.host_size_prior(z)
+        kpc = np.exp(float(prior.loc)) / Planck18.arcsec_per_kpc_proper(z).value
+        np.testing.assert_allclose([np.log10(kpc), float(prior.scale) / np.log(10.0)], [np.log10(5.0), 0.25])
+    for z in (0.0, -1.0, np.nan):
+        with pytest.raises(ValueError):
+            joint.host_size_prior(z)
+
+
+def test_host_size_prior_is_kept_by_saved_fits(tmp_path):
+    """A saved fit restores its own size prior; one saved without it keeps the JAXSEDFit default."""
+    import h5py
+    from jaxsedfit import JAXSEDFit
+    from jaxsedfit.config import fit_config_from_mapping, serialize_config
+    from jaxsedfit.model.priors import _prior_distribution
+
+    name, default = "log_host_capture_scale_arcsec", joint.dist.Normal(np.log(3.0), 1.0)
+    cfg = _build(tmp_path)[0]
+    for prior in (cfg.prior_config.likelihood.log_host_capture_scale_arcsec, None):
+        cfg.prior_config.likelihood.log_host_capture_scale_arcsec = prior
+        with h5py.File(tmp_path / f"{prior is None}.h5", "w") as handle:
+            JAXSEDFit._write_hdf5_node(handle, "config", serialize_config(cfg))
+            restored = fit_config_from_mapping(JAXSEDFit._read_hdf5_node(handle, "config"))
+        saved = getattr(restored.prior_config.likelihood, name)
+        assert (saved is None) == (prior is None)
+        used = _prior_distribution({} if saved is None else {name: saved}, name, default)
+        expected = default if prior is None else prior
+        np.testing.assert_allclose([used.loc, used.scale], [expected.loc, expected.scale])
 
 
 def _import_flags(env_extra, code):

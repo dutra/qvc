@@ -1489,6 +1489,29 @@ def add_qvc_psf_photometry(rec, phot):
     return phot
 
 
+# Prior on the host half-light radius of every new fit: normal in log10(R / kpc).
+HOST_SIZE_PRIOR_KPC = 5.0
+HOST_SIZE_PRIOR_SIGMA_DEX = 0.25
+
+
+def host_size_prior(redshift):
+    """Prior on ln(host half-light radius / arcsec) for an object at ``redshift``.
+
+    The prior is the same physical size at every redshift, log10(R / kpc) ~
+    Normal(log10 5, 0.25), converted to an angle with the Planck 2018 cosmology.
+    """
+    from astropy.cosmology import Planck18
+
+    redshift = float(redshift)
+    if not (np.isfinite(redshift) and redshift > 0):
+        raise ValueError(f"The host size prior needs a positive redshift, got {redshift}.")
+    arcsec_per_kpc = float(Planck18.arcsec_per_kpc_proper(redshift).value)
+    return dist.Normal(
+        float(np.log(HOST_SIZE_PRIOR_KPC * arcsec_per_kpc)),
+        float(HOST_SIZE_PRIOR_SIGMA_DEX * np.log(10.0)),
+    )
+
+
 def build_joint_config(
     rec,
     phot,
@@ -1668,6 +1691,7 @@ def build_joint_config(
     if not hasattr(config.galaxy, "psf_host_response"):
         raise RuntimeError("QVC fits need a JAXSEDFit with galaxy.psf_host_response (Gaussian PSF host response).")
     config.galaxy.psf_host_response = "gaussian_fit"
+    config.prior_config.likelihood.log_host_capture_scale_arcsec = host_size_prior(rec["z"])
     config.galaxy.host_sfh_model = "delayed_burst"
     config.prior_config.host.log_sfh_burst_age_gyr = dist.Uniform(
         np.log(0.01), np.log(0.5)
