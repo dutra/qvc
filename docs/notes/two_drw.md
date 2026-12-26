@@ -120,6 +120,38 @@ condition on the same targeting measurements a second time. Combine streams
 in linear integral units. A common object-specific constant cancels when
 comparing cosmologies for a fixed light-curve model.
 
+## Amplitude and colour at 2500 Å
+
+For the independent light curves use $q=(s,t,u)$, with
+$s=\log_{10}(\sigma_{2500}/\sigma_*)$, $t=\log_{10}(T/200\,{\rm d})$
+and $u=(\eta_\sigma+0.5)/0.22$. Here $\sigma_{2500}$ is the continuum
+amplitude parameter, $\sigma_*=0.2\ln(10)/2.5$ in fractional flux, $T$
+is the rest-frame driver timescale and $\eta_\sigma$ is the wavelength
+exponent of the amplitude. At fixed absolute magnitude $M=M_{2500}$ use
+independent standard normal draws $e_s,e_t,e_u$,
+
+$$
+\begin{aligned}
+t &= t_0 + t_{\rm lum}(M+24) + S_t e_t,\\
+s &= (M-M_0-\beta t)/\alpha + S_s e_s,\\
+u &= \mu_u + S_u\left(\rho e_s + \sqrt{1-\rho^2}\,e_u\right).
+\end{aligned}
+$$
+
+Here $S_s,S_t$ are intrinsic scatters in dex and $S_u$ is the marginal
+scatter of standardized colour. Fit one `rho_sigma_eta` across all redshifts.
+It measures how colour varies between quasars at fixed $M,T$. It allows the
+amplitude and colour residuals to correlate without requiring them to be
+independent at an arbitrary reference wavelength. It adds no time or
+redshift dependence to the colour law.
+
+The last entry in each pilot and starting vector is $\rho$ in $[-0.99,0.99]$.
+At zero the uncorrelated law is recovered. Use the joint covariance for
+both integrals, selection training and the per-object expected bias.
+For the direct distance keep $M_0+\alpha\hat s+\beta\hat t$ with the
+marginal colour prior. Conditioning colour on $e_s$ in this prediction
+would require the magnitude being predicted.
+
 ## Hubble likelihood and sample selection
 
 Use the independent light curves, with the same calibrated observations in

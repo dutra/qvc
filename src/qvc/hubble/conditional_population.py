@@ -1,7 +1,8 @@
 """Hubble fit that integrates over each light curve and corrects for targeting.
 
-For AGN i with latent variability q = (log10 sigma/0.2, log10 tau/200 d,
-standardized color exponent) the likelihood is
+For AGN i with latent variability q = (log10 amplitude relative to its
+2500 Angstrom pivot, log10 rest-frame time relative to 200 d, standardized
+colour exponent) the likelihood is
 
     integral p(light curve, target contrast | q) p(q | m, z, population) dq
     ----------------------------------------------------------------------
@@ -27,10 +28,11 @@ from scipy.special import softmax
 jax.config.update("jax_enable_x64", True)
 
 NAMES = ("Om0", "M0", "alpha", "beta", "ln_scatter_sigma", "t0", "t_lum",
-         "ln_scatter_tau", "mean_color", "ln_scatter_color")
+         "ln_scatter_tau", "mean_color", "ln_scatter_color", "rho_sigma_eta")
 BOUNDS = np.array([(.01, .99), (-26., -18.), (5., 20.), (-8., 2.), (np.log(.03), np.log(.5)),
-                   (-1., 1.), (-.2, .2), (np.log(.1), 0.), (-1.5, 1.5), (-.89, .38)])
-SCALE = np.array([.105, .35, .8, .27, .105, .045, .024, .08, .25, .125])
+                   (-1., 1.), (-.2, .2), (np.log(.1), 0.), (-1.5, 1.5), (-.89, .38),
+                   (-.99, .99)])
+SCALE = np.array([.105, .35, .8, .27, .105, .045, .024, .08, .25, .125, .2])
 H0 = 70.0  # fixed; M0 absorbs any other choice
 SIGMA_PIVOT, TAU_PIVOT = 0.2, 200.0
 TAU_POPULATION_DAYS, TAU_POPULATION_DEX = 940.0, 0.55
@@ -82,8 +84,14 @@ def distance(z, om, xp=np):
 
 
 def population_moments(p, arrays, xp=np):
-    """Mean and covariance of q given the spectrum, the population and Omega_m."""
-    om, M0, alpha, beta, ln_ss, t0, t_lum, ln_st, mu, ln_su = p
+    """Moments of q given the spectrum, the population and Omega_m.
+
+    rho_sigma_eta correlates the amplitude residual at fixed magnitude and
+    timescale with the colour exponent. The colour scatter is marginal.
+    """
+    om, M0, alpha, beta, ln_ss, t0, t_lum, ln_st, mu, ln_su, rho = p
+    if xp is np and not -1. < rho < 1.:
+        raise ValueError("rho_sigma_eta must lie strictly between -1 and 1")
     z, m, cov, lf_mean, lf_variance = arrays
     modulus, lens = distance(z, om, xp)
     M = m - modulus
@@ -98,8 +106,13 @@ def population_moments(p, arrays, xp=np):
     # The luminosity function acts on the attenuated magnitude m2500 + A2500.
     h = V[:, :, 0] + V[:, :, 1]
     V = V + ((lf_variance - 1.) / (h[:, 0] + h[:, 1]))[:, None, None] * h[:, :, None] * h[:, None, :]
-    L = xp.array([[one, -beta / alpha, zero], [zero, one, zero], [zero, zero, one]])
-    Q = (L * xp.exp(2. * xp.array([ln_ss, ln_st, ln_su]))) @ L.T
+    # Independent innovations in amplitude, timescale and colour. Share
+    # only the first innovation with colour, before adding measurement noise.
+    ss, st, su = xp.exp(xp.array([ln_ss, ln_st, ln_su]))
+    L = xp.array([[ss, -beta * st / alpha, zero],
+                  [zero, st, zero],
+                  [rho * su, zero, su * xp.sqrt(1. - rho**2)]])
+    Q = L @ L.T
     return mean + (h @ J.T) * lf_mean[:, None], Q + (J @ V) @ J.T, modulus, lens
 
 
@@ -164,7 +177,9 @@ class ConditionalPopulationFit:
     def fit(self, starts, tolerance=1e-3):
         """Optimize from at least four distinct starts and keep every record."""
         starts = np.asarray(starts, dtype=float)
-        if starts.ndim != 2 or starts.shape[1] != len(NAMES) or len(np.unique(starts, axis=0)) < 4:
+        if starts.ndim != 2 or starts.shape[1] != len(NAMES):
+            raise ValueError(f"Each start requires {len(NAMES)} parameters in NAMES order including rho_sigma_eta")
+        if len(np.unique(starts, axis=0)) < 4:
             raise ValueError("Give at least four distinct starting points")
 
         def scaled(y):
@@ -199,6 +214,8 @@ def prediction_log_prior(p, t, u, log_jeffreys, prior="jeffreys_tau_population")
     """Log density to apply to the likelihood-only nodes for a direct distance.
 
     t is log10(T/200 days) and u is the standardized colour exponent.
+    Use the marginal colour prior. Conditioning on the amplitude residual
+    would feed the observed magnitude back into the direct distance.
     The additive constant cancels in both stream ratios and posterior means.
     """
     if prior not in SUMMARY_PRIORS:

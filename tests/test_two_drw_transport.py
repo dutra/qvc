@@ -130,7 +130,7 @@ def test_precision_audit_uses_reported_prior_and_parent_masses():
     from qvc.hubble import conditional_population as cp
     from qvc.hubble.two_drw import prediction_audit
 
-    pars = np.zeros(10)
+    pars = np.zeros(len(cp.NAMES))
     pars[[2, 3, 8, 9]] = [6.0, -3.0, 0.18, -0.3]
     rng = np.random.default_rng(826)
     q = rng.normal(size=(2, 512, 3)) * 0.2
