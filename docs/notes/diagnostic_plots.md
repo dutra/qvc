@@ -7,6 +7,7 @@ Use this index to find a figure by the question it answers. Add one row per new 
 | How do observed, corrected and modeled variability compare in nine redshift bins? | [Two-DRW paper figure](../../scripts/plot_two_drw_variability.py) · [Run instructions](#two-drw-paper-figure) |
 | How do the measured and fitted continua vary across all redshifts? | [Normalized variability, absolute RMS and wavelength slopes](#two-drw-paper-figure) |
 | Which lines cross the filters as the observed and fitted colors change? | [Color ratios, residuals and transmission maps](../../scripts/variability_colors.py) · [Run instructions](#two-drw-paper-figure) |
+| Which AGNs constrain individual line lags and responsivities? | [BLR versus luminosity and redshift](../../src/qvc/hubble/blr_diagnostics.py) · [Run instructions](#individual-blr-figures) |
 | How does the host and line correction affect the wavelength dependence? | [Continuum rms versus wavelength](../../scripts/plot_continuum_rms_vs_wavelength.py) |
 | Does the wavelength dependence change with luminosity at fixed redshift? | [Continuum rms versus luminosity](../../scripts/plot_continuum_rms_luminosity.py) |
 | How do the light-curve models compare on the same bands? | [Timescale and slope comparisons](../../scripts/plot_continuum_timescales.py) |
@@ -72,6 +73,36 @@ median fitted exponent. White symbols show medians with 68% intervals
 from resampling plates. Their small horizontal offsets are for display.
 The unbinned curves use local fits to individual measurements.
 
+## Individual BLR figures
+
+The Hubble diagnostics also draw lags and responsivities against both
+luminosity and redshift. They save four PNG and PDF figures named
+`blr_{lag,responsivity}_vs_{luminosity,redshift}`, a four-page
+`blr_individual.pdf` and the slopes in `blr_fitted_lines.csv`. All figures
+match the Hubble fit by AGN ID and check redshifts. A missing matched-night
+RMS measurement excludes that band only from the wavelength diagnostics.
+
+Put `two_drw_groups.csv` beside `two_drw_bands.csv`. The two files belong
+to one light-curve run. The group table may also be supplied alone in the
+Hubble run directory. Supply one row per AGN and response group with
+`oid, plate, z, group, log_l2500, numerical_pass`. The six group names
+are Mg II, C IV, C III], Other lines, Fe II and Balmer continuum. Luminosities
+are log₁₀ of λLλ in erg s⁻¹. Supply native `log_l3000` and `log_l1350`
+for the Mg II and C IV Shen et al. comparison bands.
+
+For each prefix `lag_d` and `eta`, include `_q50`, `_prior_q16`,
+`_prior_q50`, `_prior_q84`, `_prior_sd_dex`, `_posterior_sd_dex`
+and `_eligible`. Quantiles are in days or dimensionless responsivity.
+Use actual prior quantiles and dispersions after truncation. Supply the
+fit's prior family and scale metadata for the prior labels. The Boolean
+eligibility flag records spectral coverage and agreement between independent
+integrations for that parameter. The figure also requires a successful
+numerical check. Highlighting requires at least a 20% reduction in the
+standard deviation of the log parameter relative to its prior, separately
+for each quantity and group. Only these AGNs enter each panel's medians
+and straight line. Differences use each AGN's own prior median. These
+slopes describe a selected subset and do not estimate a population law.
+
 ## Hubble diagram companion figures
 
 AGN Hubble outputs from the standard and JAX fitters include the
@@ -99,7 +130,9 @@ from the Hubble run directory or QVC data directory. Set
 table from the same spectral and light-curve fits as the Hubble run. The
 plotter matches by object ID, checks redshifts, and reports the number of
 matched objects. Redshift panels with insufficient coverage are left empty.
-The run reports a missing table and continues with the other diagnostics.
+Both fitters report missing inputs and continue with the other diagnostics. Keep
+both tables together when moving a run. A run-specific pair takes precedence
+over generic files so diagnostics cannot silently mix the two sources.
 
 To recreate the standalone MAP figure, provide the saved deterministic
 LF grid and full MAP spectral catalog. This applies the host and dust

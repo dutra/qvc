@@ -149,42 +149,66 @@ def plot_amplitude_ratios(sample, amplitudes, output):
         _save(fig, output)
 
 
-def _write_wavelength_diagnostic(sample, plot_path):
-    """Render all continuum, RMS and color figures together for the fitted AGNs."""
+def _fit_table(sample, plot_path, *, groups=False):
+    """Resolve the matched experiment once per table, without mixing runs."""
     import os
-    import subprocess
-    import sys
 
     import pandas as pd
 
-    from .hubble_utils import QVC_ROOT, resolve_qvc_data_path
+    from .hubble_utils import resolve_qvc_data_path
     from .subtraction_test import _norm_id
 
-    path = os.environ.get("QVC_TWO_DRW_BAND_TABLE")
-    if path is None:
-        run_table = Path(plot_path) / "two_drw_bands.csv"
-        path = run_table.resolve() if run_table.is_file() else "two_drw_bands.csv"
-    try:
-        path = resolve_qvc_data_path(path)
-    except FileNotFoundError as exc:
-        raise FileNotFoundError(
-            f"Provide the matched {path} in the run directory or set QVC_TWO_DRW_BAND_TABLE"
-        ) from exc
-    bands = pd.read_csv(path, dtype={"oid": str})
-    if not {"oid", "z"}.issubset(bands.columns):
-        raise ValueError("The two-DRW band table needs oid and z columns")
+    stem = "two_drw_groups.csv" if groups else "two_drw_bands.csv"
+    configured = os.environ.get("QVC_TWO_DRW_BAND_TABLE")
+    folder = Path(plot_path)
+    if configured:
+        band_path = Path(resolve_qvc_data_path(configured))
+        path = band_path.with_name(stem) if groups else band_path
+    elif (folder / "two_drw_bands.csv").is_file() or (folder / "two_drw_groups.csv").is_file():
+        path = folder / stem
+    else:
+        try:
+            path = Path(resolve_qvc_data_path(stem))
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                f"Provide the matched {stem} in the run directory or beside QVC_TWO_DRW_BAND_TABLE"
+            ) from exc
+
+    frame = pd.read_csv(path, dtype={"oid": str})
+    if not {"oid", "z"}.issubset(frame.columns):
+        raise ValueError(f"{path.name} needs oid and z columns")
     selected = sample.assign(object_id=sample.object_id.map(_norm_id)).set_index("object_id").z
     if not selected.index.is_unique:
         raise ValueError("Duplicate fitted quasar IDs")
-    bands["oid"] = bands.oid.map(_norm_id)
-    bands = bands[bands.oid.isin(selected.index)]
-    if bands.empty:
-        raise ValueError("No fitted quasars match the two-DRW band table")
-    if not np.allclose(bands.z, bands.oid.map(selected), rtol=0, atol=1e-5):
-        raise ValueError("Redshifts disagree between the band table and Hubble sample")
-    print(
-        f"Wavelength diagnostic matched {bands.oid.nunique():,} of {len(selected):,} fitted quasars"
+    frame["oid"] = frame.oid.map(_norm_id)
+    frame = frame[frame.oid.isin(selected.index)]
+    if frame.empty:
+        raise ValueError(f"No fitted quasars match {path.name}")
+    if not np.allclose(frame.z, frame.oid.map(selected), rtol=0, atol=1e-5):
+        raise ValueError(f"Redshifts disagree between {path.name} and Hubble sample")
+    print(f"{path.name} matched {frame.oid.nunique():,} of {len(selected):,} fitted quasars")
+    return frame
+
+
+def _write_blr_diagnostics(sample, plot_path):
+    """Keep line measurements independent of the matched-night band mask."""
+    groups = _fit_table(sample, plot_path, groups=True)
+    from .blr_diagnostics import write_blr_diagnostics
+    from .hubble_plotting import _SHEN_2024_LAG_LUMINOSITY_RELATIONS
+
+    write_blr_diagnostics(
+        groups, Path(plot_path) / "diagnostics", _SHEN_2024_LAG_LUMINOSITY_RELATIONS
     )
+
+
+def _write_wavelength_diagnostic(sample, plot_path):
+    """Render all continuum, RMS and color figures together for the fitted AGNs."""
+    import subprocess
+    import sys
+
+    from .hubble_utils import QVC_ROOT
+
+    bands = _fit_table(sample, plot_path)
     output = Path(plot_path).resolve() / "diagnostics" / "variability_vs_wavelength"
     script = QVC_ROOT / "scripts" / "plot_two_drw_variability.py"
     if not script.is_file():
@@ -236,6 +260,10 @@ def write_hubble_diagnostics(sample, plot_path, completeness_params):
         _write_wavelength_diagnostic(sample, plot_path)
     except (FileNotFoundError, ValueError) as exc:
         warnings.warn(f"Wavelength diagnostic unavailable: {exc}", stacklevel=2)
+    try:
+        _write_blr_diagnostics(sample, plot_path)
+    except (FileNotFoundError, ValueError) as exc:
+        warnings.warn(f"Individual BLR diagnostics unavailable: {exc}", stacklevel=2)
     archive = os.environ.get("QVC_BAND_AMPLITUDES")
     try:
         try:
