@@ -228,3 +228,10 @@ arcsec at each redshift with Planck 2018. Before, the prior was
 ln(R / arcsec) ~ Normal(ln 3, 1) at every redshift, about 25 kpc at z = 1.
 QVC sets the prior for each fit, so the JAXSEDFit default is unchanged. Saved
 fits keep the prior they were made with. State which size prior older fits used.
+
+## 2026-12-26 — Default host stellar mass prior
+
+Decided by Isaque. New joint spectrum and SED fits use log10(M* / Msun) ~
+Normal(10.8, 0.5) for the total host stellar mass, the same width on both sides
+and no limits. Before, QVC set no prior and used the JAXSEDFit default. Saved
+fits keep the prior they were made with. State which mass prior older fits used.

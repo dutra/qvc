@@ -67,6 +67,8 @@ def test_default_full_response(tmp_path):
     assert cfg.galaxy.psf_host_response == "gaussian_fit"
     size = cfg.prior_config.likelihood.log_host_capture_scale_arcsec
     np.testing.assert_allclose([size.loc, size.scale], [np.log(0.607), 0.25 * np.log(10.0)], atol=0.01)  # z = 1
+    mass = cfg.prior_config.stellar_mass
+    np.testing.assert_allclose([mass.loc, mass.scale], [10.8, 0.5])
     assert not cfg.agn.host_screen_on_agn and cfg.agn.disk_ebv_half_t_scale == 0.03
     for prior, loc, scale, low, high in (
         (cfg.prior_config.agn.pl_slope, -2.33, 0.30, -2.7, -1.0),
@@ -94,21 +96,28 @@ def test_host_size_prior_is_five_kpc_at_every_redshift():
             joint.host_size_prior(z)
 
 
-def test_host_size_prior_is_kept_by_saved_fits(tmp_path):
-    """A saved fit restores its own size prior; one saved without it keeps the JAXSEDFit default."""
+@pytest.mark.parametrize("section, name", [
+    ("likelihood", "log_host_capture_scale_arcsec"),
+    (None, "stellar_mass"),
+])
+def test_host_priors_are_kept_by_saved_fits(tmp_path, section, name):
+    """A saved fit restores its own prior; one saved without it keeps the JAXSEDFit default."""
     import h5py
     from jaxsedfit import JAXSEDFit
     from jaxsedfit.config import fit_config_from_mapping, serialize_config
     from jaxsedfit.model.priors import _prior_distribution
 
-    name, default = "log_host_capture_scale_arcsec", joint.dist.Normal(np.log(3.0), 1.0)
+    def holder(config):
+        return config.prior_config if section is None else getattr(config.prior_config, section)
+
+    default = joint.dist.Normal(-7.0, 3.0)  # stands for the default used when no prior is saved
     cfg = _build(tmp_path)[0]
-    for prior in (cfg.prior_config.likelihood.log_host_capture_scale_arcsec, None):
-        cfg.prior_config.likelihood.log_host_capture_scale_arcsec = prior
+    for prior in (getattr(holder(cfg), name), None):
+        setattr(holder(cfg), name, prior)
         with h5py.File(tmp_path / f"{prior is None}.h5", "w") as handle:
             JAXSEDFit._write_hdf5_node(handle, "config", serialize_config(cfg))
             restored = fit_config_from_mapping(JAXSEDFit._read_hdf5_node(handle, "config"))
-        saved = getattr(restored.prior_config.likelihood, name)
+        saved = getattr(holder(restored), name)
         assert (saved is None) == (prior is None)
         used = _prior_distribution({} if saved is None else {name: saved}, name, default)
         expected = default if prior is None else prior

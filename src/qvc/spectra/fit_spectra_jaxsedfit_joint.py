@@ -1492,6 +1492,9 @@ def add_qvc_psf_photometry(rec, phot):
 # Prior on the host half-light radius of every new fit: normal in log10(R / kpc).
 HOST_SIZE_PRIOR_KPC = 5.0
 HOST_SIZE_PRIOR_SIGMA_DEX = 0.25
+# Prior on the total host stellar mass of every new fit: normal in log10(M* / Msun), no limits.
+HOST_MASS_PRIOR_LOG_MSUN = 10.8
+HOST_MASS_PRIOR_SIGMA_DEX = 0.5
 
 
 def host_size_prior(redshift):
@@ -1692,6 +1695,7 @@ def build_joint_config(
         raise RuntimeError("QVC fits need a JAXSEDFit with galaxy.psf_host_response (Gaussian PSF host response).")
     config.galaxy.psf_host_response = "gaussian_fit"
     config.prior_config.likelihood.log_host_capture_scale_arcsec = host_size_prior(rec["z"])
+    config.prior_config.stellar_mass = dist.Normal(HOST_MASS_PRIOR_LOG_MSUN, HOST_MASS_PRIOR_SIGMA_DEX)
     config.galaxy.host_sfh_model = "delayed_burst"
     config.prior_config.host.log_sfh_burst_age_gyr = dist.Uniform(
         np.log(0.01), np.log(0.5)
