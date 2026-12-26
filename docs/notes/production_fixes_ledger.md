@@ -162,3 +162,26 @@ agrees with the research grids to 1e-5 for five real light curves.
 
 Not included: the two-DRW light-curve model and the adaptive light-curve
 integration that build the numerator tables.
+
+## 2026-12-26 — Selection correction for quality cuts, and the expected bias of the Hubble plot
+
+Requested by Isaque. All of this is off unless a caller passes cuts. No cut is
+adopted and no default threshold exists.
+
+- `src/qvc/hubble/host_cut.py`: pass probability of the host-fraction cut, in
+  four forms (from local branch `claude/host-cut-correction`, unchanged).
+- `src/qvc/hubble/quality_cuts.py`: any set of cuts. Host fraction, A2500 and
+  spectrum chi-square change both integrals. Light-curve S/N changes only the
+  normalization, because the light curve itself fixes the label.
+- `src/qvc/hubble/expected_bias.py`: Delta per AGN for the plotted distance. It
+  is a plotting quantity and does not enter the Ωm likelihood. Its light-curve
+  term assumes a Gaussian light-curve likelihood.
+
+Checks on the saved NUTS inputs of 23 Dec (1,858 AGNs), kept outside Git.
+Four-start refits return the saved Ωm: 0.482 for S/N >= 5 and spectrum
+chi-square <= 1.3, 0.570 for host fraction < 0.2 (logistic form), 0.449 without
+cuts. Delta agrees with the research code to 1e-8 mag.
+
+**Not reliable:** the combined host fraction and A2500 cut. With the S/N and
+spectrum cuts, its corrected Ωm sits at the 0.99 limit, a larger rise than in
+any of 228 mocks. Cause not established. Do not quote that Ωm as a result.
