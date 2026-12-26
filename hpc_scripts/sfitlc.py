@@ -696,6 +696,7 @@ for OBJECT_ID in "${{OBJECT_IDS[@]}}"; do
   echo "Starting object $((OBJECT_INDEX + 1))/${{#OBJECT_IDS[@]}}: $OBJECT_ID (SUFFIX=$SUFFIX)"
 
   python -m qvc.light_curve.fit_light_curves \\
+   --model_variant shared_latent_blr \\
    --filter_object_id "$OBJECT_ID" \\
    {build_flag_lines(base_flags)}
 

@@ -160,12 +160,18 @@ saved per-object sample file under `results/samples/<PREFIX>/`.
 
 ### Light Curve Fitting
 
+The production default is `two_drw_independent`, the per-object model with six
+fitted lags and responsivities. Use `--model_variant two_drw_fixed` for a single
+68-day echo. See [Two-DRW input, inference and EIV handoff](docs/notes/two_drw.md).
+The published demo below explicitly selects its original shared-driver model.
+
 Fits the demo AGN light curve for SDSS J233151.91+003258.3, object `1448770` with reduced SVI/NUTS sampling and writes the local light-curve result files and plots.
 
 Expected output: results under `results/data/demo/` and figures under `plots/multiband/demo/`.
 
 ```bash
 PREFIX=demo SUFFIX=demo python -m qvc.light_curve.fit_light_curves \
+  --model_variant shared_latent_blr \
   --filter_object_id 1448770 \
   --svi_steps 100 \
   --nwarm 100 \

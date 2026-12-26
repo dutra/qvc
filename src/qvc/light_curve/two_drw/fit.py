@@ -1,0 +1,195 @@
+"""Independent object fit and compressed likelihood handoff to population inference."""
+
+from pathlib import Path
+import tempfile
+import warnings
+
+import numpy as np
+from scipy.special import expit, logsumexp, ndtri, softmax
+from scipy.stats import qmc
+
+from .likelihood import Likelihood
+from .priors import DEFAULT_MODEL, LN10, MODELS, continuum
+from . import sampler
+
+
+def diagnostics(log_mass, ancestors=None):
+    """Two independent scrambles. Resampled copies count as one original parent."""
+    if (
+        log_mass.ndim != 2
+        or log_mass.shape[0] != 2
+        or not np.all(np.isfinite(logsumexp(log_mass, axis=1)))
+    ):
+        raise ValueError("expected mass in each of two independent streams")
+    prob = softmax(log_mass, axis=1)
+    if ancestors is not None:
+        if (
+            ancestors.shape != prob.shape
+            or np.min(ancestors) < 0
+            or np.max(ancestors) >= prob.shape[1]
+        ):
+            raise ValueError("invalid SMC ancestry")
+        prob = np.stack(
+            [
+                np.bincount(a, weights=w, minlength=len(w))
+                for a, w in zip(ancestors, prob)
+            ]
+        )
+    return np.array(
+        [
+            np.ptp(logsumexp(log_mass, axis=1)),
+            1.0 / np.max(np.sum(prob * prob, axis=1)),
+            prob.max(),
+        ]
+    )
+
+
+def reliable(stats):
+    gap, ess, peak = stats
+    return bool(gap < 0.10 and ess >= 150.0 and peak < 0.045)
+
+
+def likelihood_table(prior, X, W):
+    """Remove the full three-coordinate interim density *once* per draw."""
+    if W.shape != X.shape[:-1] or W.ndim != 2:
+        raise ValueError("unexpected integration shape")
+    log_mass = W - prior.log_interim(X) - np.log(W.size)
+    return np.concatenate([prior.coordinates(X), log_mass[..., None]], axis=-1)
+
+
+def targeting_table(model, seed, index, power):
+    """Independent design integral, with the same responses, bounds and nuisance law."""
+    if not len(model.targets):
+        # Empty table requests the population integral over its finite support.
+        return np.empty((2, 0, 4))
+    prior = model.prior
+    tables = []
+    for stream in (0, 1):
+        k = int(np.random.default_rng([78754, index, seed, stream]).integers(2**32))
+        u = qmc.Sobol(len(prior.center), scramble=True, seed=k).random_base2(power)
+        x = prior.physical(
+            prior.center + ndtri(np.clip(u, 1e-14, 1.0 - 1e-14)) @ prior.root.T
+        )
+        tables.append((x, model.log_target(x)))
+    return likelihood_table(prior, *map(np.stack, zip(*tables)))
+
+
+def direct_weights(prior, X, W, J):
+    """The stand-alone prior is distinct from the interim law used to do SMC."""
+    if prior.fixed:
+        return W
+    q = prior.coordinates(X)
+    # Restore the original colour prior, replace only the first two marginals.
+    return (
+        W
+        - prior.log_interim(X)
+        - 0.5 * q[..., 2] ** 2
+        - 0.5 * ((X[..., 1] - np.log(900.0)) / (0.55 * LN10)) ** 2
+        + J
+    )
+
+
+def summarize(model, X, W, roots):
+    p = model.prior
+    J = np.zeros_like(W) if p.fixed else model.log_jeffreys(X)
+    lw = direct_weights(p, X, W, J)
+    prob = softmax(lw.ravel())
+    values = continuum(X, p.name)
+    if p.fixed:
+        values["lag_days"] = np.full_like(W, 68.0)
+    else:
+        values.update(
+            lag_days=np.exp(X[..., 3:9]),
+            responsivity=np.exp(X[..., 9:15]),
+            slow_fraction=expit(X[..., 15]),
+            timescale_ratio=1 + np.exp(X[..., 16]),
+            disk_days=np.exp(X[..., 24]),
+            color_contrast=X[..., 25],
+        )
+    cols = X.reshape(W.size, -1)
+    mean = prob @ cols
+    cov = ((cols - mean).T * prob) @ (cols - mean)
+    return dict(
+        post_mean=mean,
+        post_cov=cov,
+        lc_nodes=likelihood_table(p, X, W),
+        ancestor=roots,
+        log_jeffreys=J,
+        log_direct=lw - logsumexp(lw),
+        direct_stats=diagnostics(lw, roots),
+        interim_stats=diagnostics(W, roots),
+        **values,
+    )
+
+
+def fit(
+    design, *, model=DEFAULT_MODEL, seed=610726, index=None, power=10, max_power=13
+):
+    """Fit one calibrated Design. Four MAP starts and two fresh SMC paths per budget."""
+    if model not in MODELS:
+        raise ValueError(f"unknown two-DRW model {model}")
+    if not (6 <= power <= max_power <= 18):
+        raise ValueError("expected 6 <= power <= max_power <= 18")
+    if index is None:
+        index = int(design.object_id)
+    data = design.clean()
+    gp = Likelihood(data, model)
+    p = gp.prior
+    z, C, info = sampler.search(gp)
+    if not np.any(info["ok"]) or not np.isfinite(info["loss"]).all():
+        raise ArithmeticError(
+            f"{data.object_id} has no reliable MAP guide: {info['loss']}"
+        )
+    # Match the survey refinement sequence, including the first fourfold increase.
+    for pw in sorted({power, max_power, *range(power + 2, max_power)}):
+        X, W, anc = sampler.draw(gp, z, C, index, seed, pw)
+        result = summarize(gp, X, W, anc)
+        if reliable(result["direct_stats"]) and reliable(result["interim_stats"]):
+            break
+    ok = all(reliable(result[k]) for k in ("interim_stats", "direct_stats"))
+    if not ok:
+        warnings.warn(
+            f"{data.object_id} has unresolved light-curve integration diagnostics",
+            RuntimeWarning,
+        )
+    return dict(
+        schema="qvc.two-drw.v1",
+        object_id=data.object_id,
+        redshift=data.redshift,
+        reference_angstrom=2500.0,
+        time_unit="rest day",
+        sigma_unit="fractional flux",
+        model=model,
+        seed=seed,
+        index=index,
+        power=pw,
+        nobs=len(data.time),
+        removed=data.removed,
+        n_target=len(gp.targets),
+        target_nodes=targeting_table(gp, seed, index, pw),
+        population_pivot=p.pivot,
+        population_units=p.units,
+        integration_ok=ok,
+        **info,
+        **result,
+    )
+
+
+def save(result, path):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        tmp = Path(folder) / "fit.npz"
+        np.savez_compressed(tmp, **result)
+        tmp.replace(path)
+
+
+def load(path, *, model=DEFAULT_MODEL):
+    with np.load(path, allow_pickle=False) as f:
+        if (
+            str(f["schema"]) != "qvc.two-drw.v1"
+            or str(f["model"]) != model
+            or model not in MODELS
+        ):
+            raise ValueError("incompatible two-DRW model or table schema")
+        return dict(f)

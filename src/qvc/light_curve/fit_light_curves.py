@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-object multiband light-curve fitter using the DHO+BC+BLR model."""
+"""Single-object multiband fits with independent two-DRW responses by default."""
 
 import json
 import os
@@ -6121,13 +6121,17 @@ def apply_only_light_curve_plot_policy(args):
     return args
 
 def main():
+    from qvc.light_curve.two_drw import DEFAULT_MODEL, MODELS
+    from qvc.light_curve.two_drw import cli as two_drw_cli
+
     logging.basicConfig(
         format="%(asctime)s - %(message)s",
         level=logging.INFO,
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    parser = argparse.ArgumentParser(description="Fit quasars one-by-one with the DHO+BLR light-curve model.")
+    parser = argparse.ArgumentParser(description="Fit one quasar at a time with two DRWs or an explicit DHO kernel.")
+    two_drw_cli.add_arguments(parser)
     parser.add_argument("--filter_object_id", nargs="+", help="List of object IDs to filter.")
     parser.add_argument("--N", type=int, help="Number of objects to process.")
     parser.add_argument("--skip", type=int, help="Number of objects to skip.")
@@ -6364,10 +6368,11 @@ def main():
     )
     parser.add_argument(
         "--model_variant",
-        choices=FLUX_LINEARIZED_MODEL_VARIANTS,
-        default=SHARED_LATENT_BLR_VARIANT,
+        choices=(*MODELS, *FLUX_LINEARIZED_MODEL_VARIANTS),
+        default=DEFAULT_MODEL,
         help=(
-            "Causal-Erlang light-curve model (default: shared_latent_blr). "
+            "The default two_drw_independent fits six lags and responses. "
+            "two_drw_fixed uses one 68-day echo. Both take --design and --output-fit. "
             "'shared_latent_blr' uses one "
             "wavelength-independent DHO driver with wavelength-scaled disk "
             "convolutions and bandwise unit-RMS delayed responses; its "
@@ -6473,6 +6478,12 @@ def main():
         help="JSON file with the prior centers of 'tuned-file' (required there, refused elsewhere).",
     )
     args = parser.parse_args()
+    if args.model_variant in MODELS:
+        # Reparse the small two-DRW argument set so an unrelated CLI option
+        # (especially host subtraction, NUTS or a different data source) fails.
+        return two_drw_cli.main()
+    if args.design is not None or args.output_fit is not None:
+        parser.error("--design and --output-fit require a two-DRW kernel")
     try:
         apply_only_light_curve_plot_policy(args)
     except ValueError as exc:

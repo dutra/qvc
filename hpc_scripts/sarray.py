@@ -160,6 +160,7 @@ echo "object_ids: $IDS"
 # --- Run ---
 
 python -m qvc.light_curve.fit_light_curves \
+ --model_variant shared_latent_blr \
  --filter_object_id $IDS \
  --plot \
  --disable_trace_plot --disable_correlation_plot --disable_histogram_plot \

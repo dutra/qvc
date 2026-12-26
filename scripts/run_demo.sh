@@ -73,6 +73,7 @@ run_light_curve() {
 
   log "running light-curve fit for object ${DEMO_LIGHT_CURVE_OBJECT_ID}"
   python -m qvc.light_curve.fit_light_curves \
+    --model_variant shared_latent_blr \
     --filter_object_id "${DEMO_LIGHT_CURVE_OBJECT_ID}" \
     --svi_steps 100 \
     --nwarm 100 \
