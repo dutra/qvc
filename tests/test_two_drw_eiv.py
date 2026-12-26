@@ -393,3 +393,85 @@ def test_fold_trained_selection_on_whole_parent(monkeypatch):
         hd.fit_samples(sp, ids, rows, start, standalone={int(k): {} for k in ids})
     with pytest.raises(ValueError, match="independent"):
         hd.fit_samples(sp, ids, rows, start, samples={"wrong": [loocv, spectral]})
+
+
+@pytest.mark.parametrize("tilted", [False, True])
+def test_defensive_targeting_over_physical_rectangle(tilted):
+    """Closed-form check with a pass law, a nuisance and distant populations."""
+    g = guide()
+    p = prior()
+    # Independent nuisance in the calibrated noise prior.
+    k = 17
+    assert np.count_nonzero(p.root[k]) == 1
+
+    class Analytic:
+        prior = p
+
+        @staticmethod
+        def log_target(x):
+            # A nonconstant targeting likelihood, including nuisance dependence.
+            v = (x[:, k] - p.center[k]) / p.root[k, k]
+            return -0.5 * v**2
+
+    gp = Analytic()
+    proposal = eiv._tilted_targeting if tilted else eiv._targeting
+    a = proposal(gp, g, 7097, 34, 13)
+    orig = a.copy()
+    y = eiv._cover_targeting(gp, g, 7097, 34, a, tilted=tilted)
+    np.testing.assert_array_equal(orig, a)
+    assert y.shape == (2, 8192 + 4096, 4)
+    assert np.isfinite(y).all()
+    lo, hi = (p.bounds[:, :2] - p.pivot[:2]) / p.units[:2]
+    assert (y[..., :2] >= lo).all() and (y[..., :2] <= hi).all()
+    for mu in (np.array([0.02, 0.54, -0.2]), np.array([-1.23, -1.69, 1.25])):
+        sd = np.array([0.25, 0.44, 0.92])
+        pop = eiv.Guide(mu, np.diag(sd**2))
+        check = eiv.Check(pop, lambda q, side: np.log(ndtr(q[..., 2])))
+        exact = (ndtr((hi - mu[:2]) / sd[:2]) - ndtr((lo - mu[:2]) / sd[:2])).prod()
+        exact *= ndtr(mu[2] / np.sqrt(1 + sd[2] ** 2)) / np.sqrt(2)
+        mass = np.exp(logsumexp(y[..., 3] + check.density(y, "targeting")))
+        assert mass == pytest.approx(exact, rel=0.045)
+        if mu[0] < -1:
+            # Reweighting the local samples alone gives a false tiny denominator.
+            narrow = np.exp(logsumexp(a[..., 3] + check.density(a, "targeting")))
+            assert abs(mass - exact) < abs(narrow - exact) / 10
+
+
+
+def test_only_failed_targeting_is_replaced(monkeypatch):
+    data = example().clean()
+    g = guide()
+    checks = [eiv.Check(g)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        pilot = eiv.integrate(data, checks, seed=8162, max_power=11)
+    # A verified numerator and a degenerate reference targeting integral.
+    n = 512
+    q = np.broadcast_to(g.mean, (2, n, 3))
+    pilot.update(
+        lc_nodes=eiv.table(q, np.zeros((2, n))),
+        ancestor=np.tile(np.arange(n), (2, 1)),
+        target_nodes=eiv.table(q, np.pad(np.full((2, 1), 200.0), ((0, 0), (0, n - 1)))),
+    )
+    up, down = eiv.audit(pilot, checks)
+    assert reliable(up[0]) and not reliable(down[0])
+
+    def unexpected(*args):
+        pytest.fail("a targeting-only failure must not refit the light curve")
+
+    monkeypatch.setattr(eiv, "_search", unexpected)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        result = eiv.integrate(data, checks, seed=9128, previous=pilot, index=5)
+    assert result["target_power"] == 14
+    assert result["target_index"] == 5
+    assert result["target_broad_per_stream"] == 2**12
+    assert result["target_seed"] == 9128 and result["lc_seed"] == 8162
+    np.testing.assert_array_equal(result["seeds_used"], [8162, 9128])
+    np.testing.assert_array_equal(result["lc_nodes"], pilot["lc_nodes"])
+    np.testing.assert_array_equal(result["ancestor"], pilot["ancestor"])
+    np.testing.assert_array_equal(result["previous_target_stats"], down)
+    assert result["target_nodes"].shape == (2, 2**14 + 2**12, 4)
+    assert result["target_stats"][0, 1] > down[0, 1]
+    with pytest.raises(ValueError, match="fresh seed"):
+        eiv.integrate(data, checks, previous=result, seed=8162)

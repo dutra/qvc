@@ -6,7 +6,7 @@ a parameter of the Hubble fit. No cuts are made on these diagnostics.
 
 from dataclasses import dataclass
 import numpy as np
-from scipy.special import ndtri, log_ndtr, ndtri_exp, softmax
+from scipy.special import log_expit, ndtr, ndtri, log_ndtr, ndtri_exp, softmax
 from scipy.stats import qmc
 from . import sampler, refinement
 from .likelihood import Likelihood
@@ -149,6 +149,51 @@ def _targeting(gp, guide, seed, index, power):
         return q, gp.log_target(x) - lprop
 
     return table(*map(np.stack, zip(run(0), run(1))))
+
+
+def _cover_targeting(gp, guide, seed, index, local, *, tilted):
+    """Protect the denominator when an optimizer leaves the local proposal.
+
+    Both integrations include the same targeting likelihood, support and
+    nuisance prior. Split the integrand, not the population. For every q the
+    two fractions sum to one, irrespective of the local nuisance tilt. Each
+    table already divides by its own number of draws. Use the *unscaled*
+    tables here, before removing any constant for storage.
+    """
+    p = gp.prior
+    lo, hi = (p.bounds[:, :2] - p.pivot[:2]) / p.units[:2]
+    # Uniform log amplitude and log time over the entire physical rectangle.
+    # A wider-than-population Gaussian keeps full support in colour.
+    sd = 1.65
+    constant = -np.log(hi - lo).sum() - 0.5 * LOG2PI - np.log(sd)
+    size = local.shape[1]
+    power = min(12, size.bit_length() - 2)
+
+    def log_broad(q):
+        return constant - 0.5 * (q[..., 2] / sd) ** 2
+
+    def run(stream):
+        z = _normal_nodes([29714, index, seed, stream, power], power, len(p.center))
+        x = p.physical(p.center + z @ p.root.T)
+        q = z[:, :3].copy()
+        q[:, :2] = lo + (hi - lo) * ndtr(q[:, :2])
+        q[:, 2] *= sd
+        x[:, :3] = p.pivot + q * p.units
+        return q, gp.log_target(x) - log_broad(q)
+
+    broad = table(*map(np.stack, zip(run(0), run(1))))
+    combined = np.concatenate([local, broad], axis=1)
+    q = combined[..., :3]
+    # The untruncated guide here only sets the partition. The local table
+    # still uses the exact sequentially truncated density for its proposal.
+    # With an adaptive tilt only one eighth of the local net uses the
+    # nuisance prior. In that case let the broad, untilted stratum take
+    # over farther into the tails to avoid isolated large central weights.
+    odds = (broad.shape[1] / size) * (0.125 if tilted else 1.0)
+    ratio = guide.log_density(q) - log_broad(q) - np.log(odds)
+    combined[:, :size, 3] += log_expit(ratio[:, :size])
+    combined[:, size:, 3] += log_expit(-ratio[:, size:])
+    return combined
 
 
 def _tilted_targeting(gp, guide, seed, index, power):
@@ -345,6 +390,21 @@ def _assess(result, checks):
     return result
 
 
+def _report_targeting(gp, guide, seed, index, power):
+    local = _targeting if power == 11 else _tilted_targeting
+    a = local(gp, guide, seed, index, power)
+    b = _cover_targeting(gp, guide, seed, index, a, tilted=power != 11)
+    return dict(
+        target_nodes=b,
+        target_power=power,
+        target_broad_per_stream=b.shape[1] - a.shape[1],
+        target_mean=guide.mean,
+        target_covariance=guide.covariance,
+        target_seed=seed,
+        target_index=index,
+    )
+
+
 def integrate(design, checks, *, seed=610726, index=None, max_power=15, previous=None):
     """Build the two fixed integration tables used by the Hubble fit.
 
@@ -355,8 +415,9 @@ def integrate(design, checks, *, seed=610726, index=None, max_power=15, previous
     Design, posterior for standalone diagnostics and predictions stay separate.
 
     For previously flagged objects, pass the previous EIV table and final
-    checks. Four NUTS pilots then learn a nonlinear proposal. No chain draws or
-    previous reporting draws enter the new likelihood. Refit all samples.
+    checks. If only targeting fails, replace those nodes and preserve the
+    verified light-curve integral exactly. Otherwise four NUTS pilots learn
+    a nonlinear proposal for two new reporting streams. Refit all samples.
     """
     checks = tuple(checks)
     if not checks or not all(isinstance(c, Check) for c in checks):
@@ -372,6 +433,27 @@ def integrate(design, checks, *, seed=610726, index=None, max_power=15, previous
     refs = [c.population for c in checks]
     guide = Guide.envelope(refs, 1.10)
     target_guide = Guide.envelope(refs, 1.12)
+    if previous is not None:
+        old_up, old_down = audit(previous, checks)
+        # The two expectations have independent numerical designs. A rare
+        # targeting contrast does not require another light-curve fit.
+        if all(map(reliable, old_up)) and not all(map(reliable, old_down)):
+            tw = min(
+                max_power,
+                max(_budget(old_down, "targeting"), int(previous["target_power"]) + 1),
+            )
+            refreshed = dict(previous)
+            refreshed.update(
+                previous_seed=previous["seed"],
+                previous_lc_stats=old_up,
+                previous_target_stats=old_down,
+                target_pilot_stats=old_down,
+                seed=seed,
+                lc_seed=previous.get("lc_seed", previous["seed"]),
+                seeds_used=np.r_[previous.get("seeds_used", previous["seed"]), seed],
+                **_report_targeting(gp, target_guide, seed, index, tw),
+            )
+            return _assess(refreshed, checks)
     guided = Guided(gp, guide)
     z, C, meta = _search(guided)
     a, ancestry = _up(guided, z, C, index, seed, 10)
@@ -384,7 +466,6 @@ def integrate(design, checks, *, seed=610726, index=None, max_power=15, previous
     if previous is None:
         a, ancestry = _up(guided, z, C, index, seed, pw)
     else:
-        old_up, old_down = audit(previous, checks)
         difficulty = _difficulty(old_up)
         meta.update(
             previous_seed=previous["seed"],
@@ -415,8 +496,6 @@ def integrate(design, checks, *, seed=610726, index=None, max_power=15, previous
         q = gp.prior.coordinates(x)
         a = table(q, w - guide.log_density(q))
         meta.update(**notice, **details)
-    proposal = _targeting if tw == 11 else _tilted_targeting
-    b = proposal(gp, target_guide, seed, index, tw)
     # If no targeting contrast was measured the marginal likelihood equals
     # one, but integration over bounded support (and any cuts) is still needed.
     result = dict(
@@ -434,16 +513,14 @@ def integrate(design, checks, *, seed=610726, index=None, max_power=15, previous
         population_units=gp.prior.units,
         lc_nodes=a,
         ancestor=ancestry,
-        target_nodes=b,
         source="smc",
         power=pw,
-        target_power=tw,
+        lc_seed=seed,
         lc_pilot_stats=up,
         target_pilot_stats=down,
         guide_mean=guide.mean,
         guide_covariance=guide.covariance,
-        target_mean=target_guide.mean,
-        target_covariance=target_guide.covariance,
+        **_report_targeting(gp, target_guide, seed, index, tw),
         **meta,
     )
     return _assess(result, checks)

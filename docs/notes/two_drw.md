@@ -173,6 +173,22 @@ $L_y(q)g(q)$ with the light-curve nuisances retained. Its base weights divide
 out $g(q)$ once. The targeting integral draws the same physical support,
 using the product of the **conditional** truncated-normal widths in the
 proposal density, including for objects without targeting contrasts.
+The local proposal can miss the tails when the optimizer tries a very
+different population. This can underestimate the denominator and inflate
+the likelihood. We therefore also sample a broad proposal over the full
+log-amplitude and log-timescale rectangle and a wider Gaussian in colour.
+For targeting integrand $f$, proposals $g_1,g_2$ and a fixed function
+$0<w(q)<1$, we use
+\[
+ Z = E_{g_1}\!\left[\frac{w f}{g_1}\right]
+   + E_{g_2}\!\left[\frac{(1-w) f}{g_2}\right].
+\]
+Here $w$ is largest near the local guide. Any fixed partition of this form
+gives the same integral. Each contribution uses its own proposal density
+and draw count. A nuisance tilt in the first proposal is included in its
+weights. This is one targeting correction. A distant candidate population
+still needs an independent accuracy check with proposals centred there.
+
 The reporting integration draws are independent of the budget pilots.
 Never renormalize the two reporting streams separately. Freeze their
 coordinates and weights during all four optimizations.
@@ -220,8 +236,10 @@ can miss a common mode and does not certify the physical model.
 The two checks answer different questions. For a Hubble fit, an object
 contributes a ratio of two integrals. The numerator includes its measured
 light curve. The denominator averages over possible light curves conditional
-on the observed targeting data. Both include the same pass probability. A
-standalone distance uses the light curve alone with the reporting prior.
+on the observed targeting data. A separate spectral or host measurement
+contributes its pass probability to both integrals. A deterministic cut on
+the fitted light curve contributes a probability only to the denominator
+for a retained AGN. A standalone distance uses the light curve alone with the reporting prior.
 Increasing the number of Hubble parameter samples cannot recover an
 undersampled object integral.
 
@@ -263,7 +281,13 @@ requests refinement when the stream means differ by more than 0.2 mag or
 one tenth of the total prediction standard deviation. No light curve is
 excluded for a numerical discrepancy.
 
-The replay first explores the shape of difficult posteriors from four
+When the targeting integral alone is weak, the replay keeps the verified
+light-curve table, increases the targeting budget up to the supplied limit
+and draws both targeting streams again. The stored seeds identify which
+integral changed. This avoids repeating a costly light-curve fit because of
+a failure in the selection denominator.
+
+For a weak light-curve integral, the replay explores the posterior from four
 independently optimized starting points. NUTS or importance pilots inform
 the proposal only. In a transformed coordinate $x$, let $h(x)$ be the
 frozen mixture proposal and $f(x)$ the target including the Jacobian.
