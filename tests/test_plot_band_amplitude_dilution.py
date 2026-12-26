@@ -49,3 +49,16 @@ def test_toy_lyman_alpha_dilutes_u_more_than_r_at_z_two():
     # Fully responsive lines and no Fe II or Balmer continuum give no dilution.
     no_dilution = toy.log_dilution({**params, "r_line": 1.0})
     assert np.allclose(no_dilution.to_numpy(), 0.0)
+
+
+def test_toy_feii_has_unit_uv_equivalent_width_and_optical_flux():
+    pytest.importorskip("jaxsedfit")
+    toy = script.DilutionToy(script.jaxsedfit_resource_dir(), [1.0])
+    uv = (toy.wave >= 2200.0) & (toy.wave <= 3090.0)
+    optical = (toy.wave >= 4434.0) & (toy.wave <= 4684.0)
+    fe = toy.components["fe"]
+    assert np.isfinite(fe).all()
+    ratio = fe[uv] / toy.components["cont"][uv]
+    assert np.trapezoid(ratio, toy.wave[uv]) == pytest.approx(1.0)
+    assert np.trapezoid(fe[optical], toy.wave[optical]) > 0
+    assert np.all(fe >= 0)
