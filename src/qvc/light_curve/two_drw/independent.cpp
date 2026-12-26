@@ -108,13 +108,15 @@ template<int N,bool Grad,bool Sim> double run(int n,int k,const double*obs,const
  Model model(x,args);
  Vec<N> m{},E{},B{},C{},h{};
  Mat<N> S{};
+ Vec<ND> offsets[NB];
+ for(int b=0;b<NB;b++)offsets[b]=mv(model.P,model.band[b]);
  double ll=0.;
  for(int j=ND;j<N;j++)E[j]=1.;
  for(int i=0;i<n;i++){
   const double *row=obs+(k+6)*i;const int band=int(row[1]);
   std::copy_n(model.band[band].v,ND,h.v);std::copy_n(row+6,k,h.v+ND);
   Vec<N> q;
-  for(int j=0;j<ND;j++)q[j]=dot(model.P[j],model.band[band])-dot(S[j],h);
+  for(int j=0;j<ND;j++)q[j]=offsets[band][j]-dot(S[j],h);
   for(int j=ND;j<N;j++)q[j]=h[j]-dot(S[j],h);
   double d=row[2]+row[4]*model.jit[int(row[5])]+dot(q,h);
   if(!(d>0.)||!std::isfinite(d))return 1.e100;
@@ -134,6 +136,9 @@ template<int N,bool Grad,bool Sim> double run(int n,int k,const double*obs,const
    for(int l=0;l<N;l++)S[j][l]+=q[j]*v*q[l];
   }
   if constexpr(Grad){mem[i].S=S;mem[i].m=m;}
+  // Simultaneous observations still update the filter. Their time
+  // transition is the identity, so it contributes no time derivative.
+  if(row[0]==0.)continue;
   const Vec<N> U=S[0],V=S[1];
   const double m0=m[0],m1=m[1];
   for(int j=0;j<N;j++){
@@ -152,32 +157,47 @@ template<int N,bool Grad,bool Sim> double run(int n,int k,const double*obs,const
    const auto&w=mem[i];const auto&e=w.e;const auto&b=w.b;const auto&c=w.c;const auto&Z=w.S;
    const double*row=obs+(k+6)*i;int band=int(row[1]);
    std::copy_n(model.band[band].v,ND,h.v);std::copy_n(row+6,k,h.v+ND);
-   for(int j=0;j<ND;j++){
-    double de=g[j]*w.m[j],db=g[j]*w.m[0],dc=g[j]*w.m[1];
+   if(row[0]!=0.){
+    // Accumulate the transition derivative by column. Only the last
+    // filtered state couples to the second independent driver. Preserve
+    // summation order even when the floating-point covariance has skew.
+    Vec<ND> de0,db0;
+    double dc0=g[slow_idx]*w.m[1];
+    for(int j=0;j<ND;j++){
+     de0[j]=g[j]*w.m[j];
+     db0[j]=g[j]*w.m[0];
+    }
     for(int l=0;l<N;l++){
-     double v=2.*G[j][l];
-     de+=v*(e[l]*Z[l][j]+b[l]*Z[0][j]+c[l]*Z[1][j]);
-     db+=v*(e[l]*Z[l][0]+b[l]*Z[0][0]+c[l]*Z[1][0]);
-     dc+=v*(e[l]*Z[l][1]+b[l]*Z[0][1]+c[l]*Z[1][1]);
+     double H0=e[l]*Z[l][0]+b[l]*Z[0][0]+c[l]*Z[1][0];
+     double H1=e[l]*Z[l][1]+b[l]*Z[0][1]+c[l]*Z[1][1];
+     dc0+=2.*G[slow_idx][l]*H1;
+     for(int j=0;j<ND;j++){
+      double v=2.*G[j][l];
+      de0[j]+=v*(e[l]*Z[l][j]+b[l]*Z[0][j]+c[l]*Z[1][j]);
+      db0[j]+=v*H0;
+     }
     }
-    dt[j]+=de*e[j]*row[0]/model.tau[j];
-    if(j>=2){
-     derive(model.tau[j],model.tau[0],row[0],e[0],e[j],model.fast[j],db,b[j],dt[0],dt[j]);
-     if(j==slow_idx)derive(model.tau[j],model.tau[1],row[0],e[1],e[j],model.slow[j],dc,c[j],dt[1],dt[j]);
+    for(int j=0;j<ND;j++){
+     double de=de0[j],db=db0[j],dc=dc0;
+     dt[j]+=de*e[j]*row[0]/model.tau[j];
+     if(j>=2){
+      derive(model.tau[j],model.tau[0],row[0],e[0],e[j],model.fast[j],db,b[j],dt[0],dt[j]);
+      if(j==slow_idx)derive(model.tau[j],model.tau[1],row[0],e[1],e[j],model.slow[j],dc,c[j],dt[1],dt[j]);
+     }
     }
+    Vec<N> gb=mv(G,b),gc=mv(G,c);
+    double g0=dot(g,b),g1=dot(g,c);
+    for(int j=0;j<N;j++){
+     g[j]*=e[j];for(int l=0;l<N;l++)G[j][l]*=e[j]*e[l];
+    }
+    g[0]+=g0;g[1]+=g1;
+    for(int j=0;j<N;j++){
+     G[j][0]+=e[j]*gb[j];G[0][j]+=e[j]*gb[j];
+     G[j][1]+=e[j]*gc[j];G[1][j]+=e[j]*gc[j];
+    }
+    G[0][0]+=dot(b,gb);G[1][1]+=dot(c,gc);
+    double cross=dot(b,gc);G[0][1]+=cross;G[1][0]+=cross;
    }
-   Vec<N> gb=mv(G,b),gc=mv(G,c);
-   double g0=dot(g,b),g1=dot(g,c);
-   for(int j=0;j<N;j++){
-    g[j]*=e[j];for(int l=0;l<N;l++)G[j][l]*=e[j]*e[l];
-   }
-   g[0]+=g0;g[1]+=g1;
-   for(int j=0;j<N;j++){
-    G[j][0]+=e[j]*gb[j];G[0][j]+=e[j]*gb[j];
-    G[j][1]+=e[j]*gc[j];G[1][j]+=e[j]*gc[j];
-   }
-   G[0][0]+=dot(b,gb);G[1][1]+=dot(c,gc);
-   double cross=dot(b,gc);G[0][1]+=cross;G[1][0]+=cross;
    Vec<N> gq=mv(G,w.q);
    double iv=1./w.d,riv=w.r*iv,v=dot(g,w.q);
    double dr=riv+v*iv,dd=.5*(iv-riv*riv)-v*riv*iv-dot(gq,w.q)*iv*iv;
@@ -316,7 +336,9 @@ void widefilter(int n,int k,const double *obs,const double*args,const double*x,d
 
 template<int N> void batch(int n,int k,const double* obs,const double* args,int count,const double*x,double*out,int mode){
  if(mode==1){
-  std::vector<Step<N>> steps(n);
+  // Each thread overwrites all n active records before the reverse sweep.
+  static thread_local std::vector<Step<N>> steps;
+  if(steps.size()<static_cast<std::size_t>(n))steps.resize(n);
   std::fill_n(out+1,NP,0.);
   out[0]=run<N,true,false>(n,k,obs,args,x,out+1,steps.data());
  } else if(mode==2)out[n]=run<N,false,true>(n,k,obs,args,x,out,nullptr);
@@ -363,7 +385,9 @@ template<int L> void project(int n,const double*obs,const double*args,
     for(int l=0;l<L;++l){U[L*j+l]+=w[j]*V[l];U[L*l+j]+=w[j]*V[l];}
     for(int k=0;k<ND;++k)H[j][k]+=ph[b][k]*w[j];
    }
-   if(row[0]==0.)continue;
+   // Simultaneous observations still update the filter. Their time
+  // transition is the identity, so it contributes no time derivative.
+  if(row[0]==0.)continue;
    Vec<ND> e,cf{},cs{};
    for(int k=0;k<ND;++k)e[k]=exp(-row[0]/mod.tau[k]);
    for(int k=2;k<ND;++k){
@@ -460,7 +484,9 @@ template<int N> void full(int n, int k,const double*obs, const double*args, cons
         Vtt[j][l]+=D*gt*Kt[l]-lt*K[l]-g*tt0[l];
       }
     }
-    if(row[0]==0.)continue;
+    // Simultaneous observations still update the filter. Their time
+  // transition is the identity, so it contributes no time derivative.
+  if(row[0]==0.)continue;
     for(int i=0;i<ND;i++)e[i]=exp(-row[0]/m.tau[i]);
     dw[0]=e[0]*row[0]/m.tau[0];dv[1]=e[1]*row[0]/m.tau[1];
     for(int i=2;i<ND;i++){

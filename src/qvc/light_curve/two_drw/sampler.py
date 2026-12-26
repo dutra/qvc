@@ -249,54 +249,81 @@ def bridge(model, z, C, seed):
 
 
 def anneal(proposal, target, key, power):
-    """Temper from the proposal to the posterior using reversible pCN moves."""
-    loc, L = proposal
-    n = 2**power
+    """Two changes of measure, one invariant transition.
+
+    In whitened coordinates use a scale mixture h of concentric normals.
+    A Gibbs draw of its scale, followed by a partial normal refresh, is
+    reversible for h. Thus the Metropolis ratio for the bridged distribution
+    h (f/h)**beta needs only the change in beta * log(f/h). The Jacobian of
+    the triangular transport is already in target. No reporting weight is
+    clipped. Record ancestry through every resampling step.
+    """
+    scales = (0.97, 1.18, 1.62)
+    fractions = (0.6875, 0.25, 0.0625)
+    steps = 10 + 2 * max(0, power - 11)
+    m, L = proposal
+    n, d = 2**power, len(m)
     rng = np.random.default_rng(key)
-    u = qmc.Sobol(
-        len(loc), scramble=True, seed=int(rng.integers(2**32))
-    ).random_base2(power)
-    y = ndtri(np.clip(u, 1.0e-14, 1.0 - 1.0e-14))
+    u = qmc.Sobol(d + 1, scramble=True, seed=int(rng.integers(2**32))).random_base2(
+        power
+    )
+    sig = np.array(scales, float)
+    prob = np.array(fractions, float)
+    y = (
+        ndtri(np.clip(u[:, 1:], 1.0e-14, 1.0 - 1.0e-14))
+        * sig[np.searchsorted(np.cumsum(prob), u[:, 0]), None]
+    )
+    constants = np.log(prob) - d * np.log(sig)
+    invvar = -0.5 / sig**2
     logdet = np.log(np.diag(L)).sum()
 
-    def evaluate(y):
-        x = loc + y @ L.T
-        return target(x) + 0.5 * np.sum(y * y - x * x, 1) + logdet
+    def mixture(x):
+        return constants + (x * x).sum(1)[:, None] * invvar
 
-    r = evaluate(y)
-    bounds = np.linspace(0.0, 1.0, 9) ** 1.5
+    def score(x):
+        xy = m + x @ L.T
+        return (
+            target(xy) - 0.5 * (xy * xy).sum(1) - logsumexp(mixture(x), axis=1) + logdet
+        )
+
+    r = score(y)
     w = np.zeros(n)
-    ancestors = np.arange(n)
-    logz = 0.0
+    anc = np.arange(n)
+    z = 0.0
+    bounds = 0.5 - 0.5 * np.cos(np.linspace(0, np.pi, steps + 1))
     for j, (a, b) in enumerate(zip(bounds[:-1], bounds[1:]), 1):
         w += (b - a) * r
-        if b == 1.0:
+        if j == steps:
             break
-        if j % 2 == 0:
-            logz += logsumexp(w) - np.log(n)
-            cdf = np.cumsum(softmax(w))
+        if j in (steps // 3, 2 * steps // 3, steps - 2):
+            z += logsumexp(w) - np.log(n)
+            cdf = softmax(w).cumsum()
             cdf[-1] = 1.0
             ix = np.searchsorted(cdf, (np.arange(n) + rng.random(n)) / n)
-            y, ancestors, r = y[ix], ancestors[ix], r[ix]
-            w = np.zeros(n)
-        step = min(0.97, 0.62 / np.sqrt(0.16 + b))
-        u = np.sqrt(1.0 - step**2) * y + step * rng.normal(size=y.shape)
-        rp = evaluate(u)
-        ok = np.log(rng.random(n)) < b * (rp - r)
-        y[ok] = u[ok]
-        r[ok] = rp[ok]
-    return loc + y @ L.T, logz + w, ancestors
+            y, r, anc = y[ix], r[ix], anc[ix]
+            w.fill(0.0)
+        # Gibbs sample mixture component, then a reversible move given that component.
+        cdf = softmax(mixture(y), axis=1).cumsum(1)
+        k = (rng.random((n, 1)) > cdf[:, :-1]).sum(1)
+        rho = min(0.96, 0.51 / np.sqrt(0.12 + b))
+        ynew = np.sqrt(1.0 - rho * rho) * y + rho * sig[k, None] * rng.normal(
+            size=y.shape
+        )
+        v = score(ynew)
+        ok = np.log(rng.random(n)) < b * (v - r)
+        y[ok] = ynew[ok]
+        r[ok] = v[ok]
+    return m + y @ L.T, z + w, anc
 
 
 def draw(model, z, C, index, seed, power):
     if not 6 <= power <= 18:
         raise ValueError("SMC power must be in [6,18]")
-    prop, target, convert = bridge(
-        model, z, C, [120401, seed, index, (power - 12) % 65536]
-    )
     result = []
     for stream in range(2):
-        key = [seed, index, stream, power, 1, 293021]
+        # A shared pilot can make the two paths agree on a missed mode.
+        key = [seed, index, stream, power, 23971]
+        prop, target, convert = bridge(model, z, C, [55095, *key])
         x, w, anc = anneal(prop, target, key, power)
         u = model.prior.center + convert(x)[0] @ model.prior.root.T
         result.append((model.prior.physical(u), w, anc))

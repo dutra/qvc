@@ -37,7 +37,12 @@ columns, sorted by increasing rest-frame time. Simultaneous visits are allowed.
   C IV, C III], other broad lines, Fe II and Balmer continuum in that order.
   Use `spectral_response` with aligned posterior draws and four filter-integrated
   broad-line shares per band. Subtract narrow flux draw by draw before taking
-  medians. The host and narrow lines produce no echo.
+  medians. The host and narrow lines produce no echo. In the independent
+  4,990-object fits the calibrated design has one additional response factor
+  per band. Multiply the output of `spectral_response` by
+  `band_factor[:, None]` exactly once, before saving the design. This factor
+  scales the variable terms only. A row of the resulting response matrix
+  can sum to more than one. Do not rescale the data, the errors or the host.
 * The four contrast columns apply within-band SDSS targeting minus reference
   mean weights. Each sums to zero. Use zero columns for unavailable contrasts.
   `extra_variance` gives the added variance for one common 1% imaging
@@ -114,3 +119,98 @@ Never multiply the population likelihood by the standalone prior or
 condition on the same targeting measurements a second time. Combine streams
 in linear integral units. A common object-specific constant cancels when
 comparing cosmologies for a fixed light-curve model.
+
+## Hubble likelihood and sample selection
+
+Use the independent light curves, with the same calibrated observations in
+all analyses. Let $x$ contain the measured spectral inputs and design,
+$y$ the light curve, and $t=t(y)$ the observed targeting contrasts. For
+a retained object write $f_\theta(q\mid x)$ for the conditional population
+from the spectral measurements and luminosity function. Use one population
+law throughout the redshift range. The light-curve density $L_y(q)$ and its
+marginal $L_t(q)$ average over the same nuisance parameters. Define
+$a(q,x,t)$ as the probability of passing all separate measurements given
+these variables, and $b(q,x,t)$ as the probability of passing the light-curve
+requirements given the separate cuts. Then
+
+$$
+  p_\theta(y\mid x,t,\mathrm{pass})\ \propto\
+  \frac{\int_{\mathcal Q} f_\theta(q\mid x)L_y(q)\,a(q,x,t)\,dq}
+       {\int_{\mathcal Q} f_\theta(q\mid x)L_t(q)\,a(q,x,t)b(q,x,t)\,dq}.
+$$
+
+Here $\mathcal Q$ is the physical support. This expression assumes that
+once $x,t,q$ are given, the separate measurements add no information about
+the rest of $y$ beyond their pass probabilities. If the measurement used
+to cut is already fully conditioned on, it requires no extra factor.
+If the measured label shares additional noise with $y$, the numerator needs
+the conditional pass probability given $y$. Calling a cut spectral does
+not establish conditional independence. The implemented gate design is
+a working approximation. Validate it for each new set of cuts.
+
+* A pass probability independent of $q$ for a separate measurement
+  cancels exactly. The measured light curve already determines its own
+  pass label. Counting that probability in the numerator would be incorrect.
+* Multiply **conditional** probabilities in sequence. Train later cuts on
+  earlier survivors. After each separate cut update the weights of the
+  possible $q$ values for training. Earlier light-curve cuts are known once
+  the light curve is given. They restrict membership only.
+* Fit train-only populations and pass probabilities with all objects on
+  the same plate in the same fold. Check prediction on held-out plates
+  against gates that use observed covariates alone. Refit the calibration
+  or propagate its score when estimating uncertainty on differences between
+  fits. Individual cut samples and the parent overlap.
+* A good match to the pass rate or a smaller fitted matter density does not
+  validate a cut. Test paired recovery, bias, redshift structure and sensitivity
+  to shared measurement errors independently of the preferred cosmology.
+
+### Computing both integrals
+
+The independent model has a dedicated Hubble handoff. A Gaussian guide $g$
+constructed from trial populations puts integration samples where the Hubble
+likelihood needs them. The numerator samples a density proportional to
+$L_y(q)g(q)$ with the light-curve nuisances retained. Its base weights divide
+out $g(q)$ once. The targeting integral draws the same physical support,
+using the product of the **conditional** truncated-normal widths in the
+proposal density, including for objects without targeting contrasts.
+The reporting integration draws are independent of the budget pilots.
+Never renormalize the two reporting streams separately. Freeze their
+coordinates and weights during all four optimizations.
+
+The following calls take calibrated designs, a matching `SpectralInputs`
+catalogue, its unique numeric IDs in the same order, pilot parameter vectors
+in `conditional_population.NAMES` order and at least four distinct Hubble
+starting points. Construct the pass labels on the entire parent list before
+selecting anything.
+
+~~~python
+from qvc.light_curve.two_drw.integration import integrate
+from qvc.hubble.quality_cuts import Cut
+from qvc.hubble.two_drw import population_checks, fit_samples
+
+checks = population_checks(spectra, pilot_parameters)
+rows = [integrate(d, c) for d, c in zip(designs, checks, strict=True)]
+spectral = Cut("spectrum", spectrum_passes)
+host = Cut("host", host_passes)
+lc = Cut("LC quality", light_curve_passes, "light_curve")
+runs = fit_samples(
+    spectra, ids, rows, starts,
+    samples={"quality": (spectral, lc), "with_host": (spectral, host, lc)},
+    plate=plate, survey=survey,
+)
+~~~
+
+Each call to `integrate` is independent. Save one record per AGN and reuse
+the same records for paired fits. The result of `fit_samples` records the
+retained masks, optimizer starts and solutions, plate folds, training fits,
+gates and final diagnostics. With no samples specified it fits just the parent.
+The direct light-curve prediction continues to come from the standalone fit.
+
+Inspect `integration_ok` on each result. Audit both likelihood integrals at
+the **fitted** population and actual cut probabilities. Each stream must have
+at least 150 effective original parents, with no parent carrying 4.5% or more
+of its weight. The absolute log-integral split must be below 0.10.
+These numerical tests apply per AGN. A failed check requires improved
+integration and a new Hubble fit with the same membership, including the
+training folds. Keep unresolved results provisional. Agreement of two streams
+can miss a common mode and does not certify the physical model.

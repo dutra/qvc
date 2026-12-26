@@ -149,16 +149,29 @@ def latent_draws(p, spectra, light_curve, rng, draws=96):
     """
     table = np.asarray(light_curve, float)
     mean, cov, *_ = population_moments(p, spectra.arrays())
-    out = np.empty((len(table), draws, 3))
-    for start in range(0, len(table), 100):
+    if table.ndim != 3 or table.shape[:2] != (len(mean), 4) or np.any(table[:, 3] < 0):
+        raise ValueError("Need one nonnegative light-curve table per spectrum")
+    with np.errstate(divide="ignore"):
+        log_weight = np.log(table[:, 3])
+    return stratified_draws(mean, cov, table[:, :3], log_weight, rng, draws)
+
+
+def stratified_draws(mean, cov, nodes, log_weight, rng, draws):
+    """Resample at the training population. Preserve the relative mass of both streams."""
+    n = len(mean)
+    if (draws < 1 or nodes.shape != (n, 3, log_weight.shape[-1])
+            or log_weight.shape != (n, nodes.shape[-1]) or not nodes.shape[-1]
+            or not np.all(np.isfinite(nodes)) or not np.isfinite(log_weight.max(axis=1)).all()):
+        raise ValueError("Need finite nodes and a nonempty mass for each light curve")
+    out = np.empty((n, draws, 3))
+    for start in range(0, n, 100):
         k = slice(start, start + 100)
-        r = np.linalg.solve(np.linalg.cholesky(cov[k]), table[k, :3] - mean[k, :, None])
-        with np.errstate(divide="ignore"):
-            cdf = softmax(np.log(table[k, 3]) - .5 * (r**2).sum(1), axis=1).cumsum(1)
+        r = np.linalg.solve(np.linalg.cholesky(cov[k]), nodes[k] - mean[k, :, None])
+        cdf = softmax(log_weight[k] - .5 * (r**2).sum(1), axis=1).cumsum(1)
         cdf /= cdf[:, -1:]
         level = (np.arange(draws) + rng.random((len(cdf), draws))) / draws
         ix = np.array([np.searchsorted(a, b) for a, b in zip(cdf, level)])
-        out[k] = _scaled(np.take_along_axis(table[k, :3], ix[:, None], 2))
+        out[k] = _scaled(np.take_along_axis(nodes[k], ix[:, None], 2))
     return out
 
 
@@ -217,6 +230,41 @@ def keep_all(cuts):
     return np.logical_and.reduce([c.passed for c in cuts])
 
 
+def _check_order(kinds):
+    measured = False
+    for kind in kinds:
+        if kind not in KINDS:
+            raise ValueError("Unknown cut kind")
+        if measured and kind == "independent":
+            raise ValueError("Place all independent cuts before the light-curve cuts")
+        measured |= kind == "light_curve"
+
+
+def log_selection(pairs, x, nodes, side, vary_slopes=False):
+    """Log probability to multiply into one integral, before normalization.
+
+    Use held-out gates for one fold. Nodes are unscaled EIV coordinates
+    with shape (AGN, nodes, 3). The actual light curve already determines
+    any cuts made on the light curve itself.
+    """
+    if side not in ("light_curve", "targeting"):
+        raise ValueError("Expected light_curve or targeting")
+    x, nodes = np.asarray(x, float), np.asarray(nodes, float)
+    if x.ndim != 2 or nodes.ndim != 3 or nodes.shape[0] != len(x) or nodes.shape[2] != 3:
+        raise ValueError("Expected one design row per block of 3D nodes")
+    pairs = tuple(pairs)
+    _check_order(k for k, _ in pairs)
+    q = latent_features(x, (nodes - _CENTER) / _WIDTH, vary_slopes)
+    logp = np.zeros(nodes.shape[:2])
+    for kind, gate in pairs:
+        if kind == "independent" or side == "targeting":
+            value = np.asarray(gate.log_pass(x, q), float)
+            if value.shape != logp.shape or not np.isfinite(value).all() or (value > 0.).any():
+                raise ValueError("Invalid fitted log pass probability")
+            logp += value
+    return logp
+
+
 def fit_gates(cuts, x, draws, folds, vary_slopes=False):
     """Fit every pass probability without the fold it will be used for.
 
@@ -225,6 +273,7 @@ def fit_gates(cuts, x, draws, folds, vary_slopes=False):
     product of the gates is the probability to pass all of them. Give the same
     ``vary_slopes`` to ``correct_tables``.
     """
+    _check_order(c.kind for c in cuts)
     n, folds = len(x), np.asarray(folds)
     if not cuts or any(len(c.passed) != n for c in cuts) or len(folds) != n:
         raise ValueError("Cuts, design and folds must cover the same AGNs")
@@ -260,12 +309,11 @@ def correct_tables(gates, x, folds, light_curve, targeting, vary_slopes=False):
     if not len(a) == len(t) == len(x) == len(folds):
         raise ValueError("Tables, design and folds must cover the same AGNs")
     top, bottom = np.zeros((len(a), a.shape[2])), np.zeros((len(t), t.shape[2]))
+    if not np.issubdtype(folds.dtype, np.integer) or (folds < 0).any() or (folds >= len(gates)).any():
+        raise ValueError("Invalid held-out fold")
     for f in np.unique(folds):
         i = np.flatnonzero(folds == f)
-        up, down = (latent_features(x[i], _scaled(v[i, :3]), vary_slopes) for v in (a, t))
-        for kind, g in gates[f]:
-            bottom[i] += g.log_pass(x[i], down)
-            if kind == "independent":
-                top[i] += g.log_pass(x[i], up)
+        top[i] = log_selection(gates[f], x[i], a[i, :3].transpose(0, 2, 1), "light_curve", vary_slopes)
+        bottom[i] = log_selection(gates[f], x[i], t[i, :3].transpose(0, 2, 1), "targeting", vary_slopes)
     a[:, 3], t[:, 4] = condition_packed(a[:, 3], t[:, 4], top, bottom)
     return a, t

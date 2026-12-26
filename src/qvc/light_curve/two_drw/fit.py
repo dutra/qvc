@@ -23,8 +23,10 @@ def diagnostics(log_mass, ancestors=None):
         raise ValueError("expected mass in each of two independent streams")
     prob = softmax(log_mass, axis=1)
     if ancestors is not None:
+        ancestors = np.asarray(ancestors)
         if (
-            ancestors.shape != prob.shape
+            not np.issubdtype(ancestors.dtype, np.integer)
+            or ancestors.shape != prob.shape
             or np.min(ancestors) < 0
             or np.max(ancestors) >= prob.shape[1]
         ):
@@ -46,7 +48,12 @@ def diagnostics(log_mass, ancestors=None):
 
 def reliable(stats):
     gap, ess, peak = stats
-    return bool(gap < 0.10 and ess >= 150.0 and peak < 0.045)
+    return bool(
+        np.isfinite(stats).all()
+        and 0.0 <= gap < 0.10
+        and ess >= 150.0
+        and 0.0 < peak < 0.045
+    )
 
 
 def likelihood_table(prior, X, W):
@@ -136,7 +143,12 @@ def fit(
     gp = Likelihood(data, model)
     p = gp.prior
     z, C, info = sampler.search(gp)
-    if not np.any(info["ok"]) or not np.isfinite(info["loss"]).all():
+    if (
+        not np.isfinite(info["loss"]).all()
+        or not np.isfinite(info["grad"][info["winner"]])
+        or info["grad"][info["winner"]] > 0.001
+        or min(info["loss"]) >= 1.0e69
+    ):
         raise ArithmeticError(
             f"{data.object_id} has no reliable MAP guide: {info['loss']}"
         )
