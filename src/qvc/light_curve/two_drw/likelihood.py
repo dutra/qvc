@@ -1,5 +1,6 @@
 """Exact signed-flux likelihood and its marginal for the targeting observations."""
 
+from functools import cached_property
 import numpy as np
 from scipy.interpolate import RectBivariateSpline
 
@@ -132,37 +133,40 @@ class Likelihood:
             )
         return ll
 
-    def log_jeffreys(self, params):
-        """Expected information for log RMS and log T with nominal nuisance parameters.
-
-        The interpolation is checked against the exact recurrence at withheld
-        coordinates. This factor is for standalone prediction only.
-        """
+    def _exact_jeffreys(self, x):
         if self.prior.fixed:
             raise ValueError("requires the independent response kernel")
         obs = native.doubles(np.c_[self.obs, MEAN_CHOL[self.design.band]])
         obs[:, 3] = 0.0
 
-        def exact(x):
-            at = np.tile(self.prior.physical(self.prior.center), (len(x), 1))
-            at[:, :2] = x
-            a, b, c = native.information(obs, self.band, at).T
-            det = a * c - b * b
-            if np.any(det <= 0.0) or not np.isfinite(det).all():
-                raise ArithmeticError(
-                    "non-positive amplitude/time information determinant"
-                )
-            return 0.5 * np.log(det)
+        at = np.tile(self.prior.physical(self.prior.center), (len(x), 1))
+        at[:, :2] = x
+        a, b, c = native.information(obs, self.band, at).T
+        det = a * c - b * b
+        if np.any(det <= 0.0) or not np.isfinite(det).all():
+            raise ArithmeticError("non-positive amplitude/time information determinant")
+        return 0.5 * np.log(det)
 
-        x = np.asarray(params)[..., :2].reshape(-1, 2)
-        if len(x) < 800:
-            return exact(x).reshape(params.shape[:-1])
+    @cached_property
+    def jeffreys_spline(self):
+        """Guide for direct prediction. The same guide must be divided out."""
         s, t = np.linspace(-6.5, 2.0, 23), np.linspace(-1.0, 12.0, 33)
         grid = np.stack(np.meshgrid(s, t, indexing="ij"), axis=-1)
-        logj = RectBivariateSpline(
-            s, t, exact(grid.reshape(-1, 2)).reshape(len(s), len(t))
-        ).ev(*x.T)
-        test = np.linspace(0, len(x) - 1, 24, dtype=int)
-        if np.max(abs(logj[test] - exact(x[test]))) > 0.002:
-            logj = exact(x)
+        return RectBivariateSpline(
+            s, t, self._exact_jeffreys(grid.reshape(-1, 2)).reshape(len(s), len(t))
+        )
+
+    def log_jeffreys(self, params):
+        """Expected information for log RMS and log T with nominal nuisance parameters.
+
+        Validate interpolation at withheld coordinates. Only use this factor
+        for the standalone prediction, never the population likelihood.
+        """
+        x = np.asarray(params)[..., :2].reshape(-1, 2)
+        if len(x) < 800:
+            return self._exact_jeffreys(x).reshape(params.shape[:-1])
+        logj = self.jeffreys_spline.ev(*x.T)
+        test = np.linspace(0, len(x) - 1, 72, dtype=int)
+        if np.max(abs(logj[test] - self._exact_jeffreys(x[test]))) > 0.002:
+            logj = self._exact_jeffreys(x)
         return logj.reshape(params.shape[:-1])

@@ -214,3 +214,62 @@ These numerical tests apply per AGN. A failed check requires improved
 integration and a new Hubble fit with the same membership, including the
 training folds. Keep unresolved results provisional. Agreement of two streams
 can miss a common mode and does not certify the physical model.
+
+### Repeating a weak integral
+
+The two checks answer different questions. For a Hubble fit, an object
+contributes a ratio of two integrals. The numerator includes its measured
+light curve. The denominator averages over possible light curves conditional
+on the observed targeting data. Both include the same pass probability. A
+standalone distance uses the light curve alone with the reporting prior.
+Increasing the number of Hubble parameter samples cannot recover an
+undersampled object integral.
+
+Pass the standalone records keyed by numeric ID to `fit_samples` as
+`standalone=` to audit the plotted estimator too. The records and likelihood
+tables must describe the same cleaned inputs. Older records without the
+design fingerprint can be read, but must be regenerated for a linked replay.
+The following replaces only the affected tables. The seeds must be fresh.
+
+~~~python
+from qvc.hubble.two_drw import refinement_checks
+from qvc.light_curve.two_drw.integration import refine_prediction
+
+need = refinement_checks(runs, spectra, ids)
+for i, oid in enumerate(ids):
+    if oid in need:
+        rows[i] = integrate(
+            designs[i], need[oid], previous=rows[i], seed=next_eiv_seed
+        )
+
+# If standalone was supplied, include every sample in the precision request.
+weak = {}
+for a in runs.get("predictions", {}).values():
+    for oid, stats, flag in zip(a["object_id"], a["stats"], a["flagged"], strict=True):
+        if flag:
+            weak.setdefault(oid, []).append(stats)
+for i, oid in enumerate(ids):
+    if oid in weak:
+        standalone[oid] = refine_prediction(
+            designs[i], standalone[oid], weak[oid], seed=next_prediction_seed
+        )
+~~~
+
+Repeat `fit_samples` with the same parent, cuts and starts after updating EIV
+tables. Read `integration_ok` separately in each fit and prediction. For
+a prediction-only update, `prediction_audit` can check the existing solution
+directly using spectra in the retained order. The additional distance check
+requests refinement when the stream means differ by more than 0.2 mag or
+one tenth of the total prediction standard deviation. No light curve is
+excluded for a numerical discrepancy.
+
+The replay first explores the shape of difficult posteriors from four
+independently optimized starting points. NUTS or importance pilots inform
+the proposal only. In a transformed coordinate $x$, let $h(x)$ be the
+frozen mixture proposal and $f(x)$ the target including the Jacobian.
+Two fresh sequential Monte Carlo runs bridge $h$ to $f$ through
+$h^{1-b}f^b$. The weight increment is $(f/h)^{\Delta b}$. Accumulate
+the mean weight at each resampling and track ancestry through all steps.
+Remove the guide density exactly once from the resulting measure before
+evaluating the population or applying the measurement prior. The observed
+frequency of modes in the pilot does not enter the Hubble likelihood.

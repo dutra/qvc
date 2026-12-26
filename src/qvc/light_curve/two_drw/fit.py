@@ -168,6 +168,7 @@ def fit(
         schema="qvc.two-drw.v1",
         object_id=data.object_id,
         redshift=data.redshift,
+        design_digest=data.fingerprint(),
         reference_angstrom=2500.0,
         time_unit="rest day",
         sigma_unit="fractional flux",

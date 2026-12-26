@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.special import ndtri, log_ndtr, ndtri_exp, softmax
 from scipy.stats import qmc
-from . import sampler
+from . import sampler, refinement
 from .likelihood import Likelihood
 from .priors import INDEPENDENT
 import warnings
@@ -275,10 +275,58 @@ def _budget(stats, side):
     return 11
 
 
+def _search(guided):
+    z, C, meta = sampler.search(guided)
+    best = meta["winner"]
+    if (
+        not np.isfinite(meta["loss"]).all()
+        or meta["loss"][best] >= 1.0e69
+        or not np.isfinite(meta["grad"][best])
+        or meta["grad"][best] > 0.001
+        or meta["eig"].min() <= 0.0
+    ):
+        raise ArithmeticError(f"{guided.design.object_id}: unsuitable MAP mode for SMC")
+    return z, C, meta
+
+
 def _up(guided, z, C, index, seed, power):
     x, w, anc = sampler.draw(guided, z, C, index, seed, power)
     q = guided.prior.coordinates(x)
     return table(q, w - guided.guide.log_density(q)), anc
+
+
+def _difficulty(stats):
+    stats = np.asarray(stats, dtype=float)
+    if not stats.size or stats.shape[-1:] != (3,) or not np.isfinite(stats).all():
+        raise ValueError("Need the split, effective parents, and peak mass")
+    gap, ess, peak = stats.reshape(-1, 3).T
+    if (
+        np.any(gap < 0)
+        or np.any(ess <= 0)
+        or np.any((peak <= 0) | (peak > 1.0 + 1.0e-10))
+    ):
+        raise ValueError("Invalid integration diagnostics")
+    return float(max(gap.max() / 0.10, 150.0 / ess.min(), peak.max() / 0.045))
+
+
+def _validate_previous(gp, previous, seed, schema):
+    if not (
+        str(previous["schema"]) == schema
+        and str(previous["model"]) == INDEPENDENT
+        and int(previous["object_id"]) == gp.design.object_id
+        and str(previous.get("design_digest", "")) == gp.design.fingerprint()
+        and len(gp.design.time) == int(previous["nobs"])
+        and np.isclose(gp.design.redshift, previous["redshift"], rtol=0.0, atol=1.0e-9)
+    ):
+        raise ValueError("Previous integration is not for this design")
+    if seed in np.atleast_1d(previous.get("seeds_used", previous["seed"])):
+        raise ValueError("Use a fresh seed for a precision replay")
+
+
+def _explore(guided, z, C, meta, index, seed):
+    from .exploration import explore
+
+    return explore(guided.model, guided.guide, z, C, meta["modes"], [seed, index])
 
 
 def _assess(result, checks):
@@ -297,7 +345,7 @@ def _assess(result, checks):
     return result
 
 
-def integrate(design, checks, *, seed=610726, index=None, max_power=14):
+def integrate(design, checks, *, seed=610726, index=None, max_power=15, previous=None):
     """Build the two fixed integration tables used by the Hubble fit.
 
     Pass one or more Check objects constructed at pilot population fits.
@@ -305,6 +353,10 @@ def integrate(design, checks, *, seed=610726, index=None, max_power=14):
     numbers. Only the pilot determines the number of particles. The guide is
     removed even when the pilot equals the fitted population. The original
     Design, posterior for standalone diagnostics and predictions stay separate.
+
+    For previously flagged objects, pass the previous EIV table and final
+    checks. Four NUTS pilots then learn a nonlinear proposal. No chain draws or
+    previous reporting draws enter the new likelihood. Refit all samples.
     """
     checks = tuple(checks)
     if not checks or not all(isinstance(c, Check) for c in checks):
@@ -315,20 +367,13 @@ def integrate(design, checks, *, seed=610726, index=None, max_power=14):
     if index is None:
         index = int(data.object_id)
     gp = Likelihood(data, INDEPENDENT)
+    if previous is not None:
+        _validate_previous(gp, previous, seed, "qvc.two-drw.eiv.v1")
     refs = [c.population for c in checks]
     guide = Guide.envelope(refs, 1.10)
     target_guide = Guide.envelope(refs, 1.12)
     guided = Guided(gp, guide)
-    z, C, meta = sampler.search(guided)
-    best = meta["winner"]
-    if (
-        not np.isfinite(meta["loss"]).all()
-        or meta["loss"][best] >= 1.0e69
-        or not np.isfinite(meta["grad"][best])
-        or meta["grad"][best] > 0.001
-        or meta["eig"].min() <= 0.0
-    ):
-        raise ArithmeticError(f"{data.object_id}: unsuitable MAP mode for SMC")
+    z, C, meta = _search(guided)
     a, ancestry = _up(guided, z, C, index, seed, 10)
     up = _check_side(a, checks, "light_curve", ancestry)
     # A distinct pilot scramble controls both the tilt and the targeting budget.
@@ -336,7 +381,40 @@ def integrate(design, checks, *, seed=610726, index=None, max_power=14):
     down = _check_side(b, checks, "targeting")
     pw = min(max_power, _budget(up, "light_curve"))
     tw = min(max_power, _budget(down, "targeting"))
-    a, ancestry = _up(guided, z, C, index, seed, pw)
+    if previous is None:
+        a, ancestry = _up(guided, z, C, index, seed, pw)
+    else:
+        old_up, old_down = audit(previous, checks)
+        difficulty = _difficulty(old_up)
+        meta.update(
+            previous_seed=previous["seed"],
+            seeds_used=np.r_[previous.get("seeds_used", previous["seed"]), seed],
+            previous_lc_stats=old_up,
+            previous_target_stats=old_down,
+        )
+        tw = min(
+            max_power,
+            max(tw, _budget(old_down, "targeting"), int(previous["target_power"])),
+        )
+        if not all(reliable(row) for row in old_down):
+            tw = min(max_power, max(tw, int(previous["target_power"]) + 1))
+        cloud, notice = _explore(guided, z, C, meta, index, seed)
+        wanted, steps = (
+            (15, 24)
+            if difficulty >= 10.0
+            else (14, 20) if difficulty >= 2.0 else (13, 16)
+        )
+        if "pilot_seeds" in previous:
+            wanted = max(wanted, int(previous["power"]) + 1)
+        if len(refinement.transport._split(cloud)[0]) > 1:
+            wanted, steps = max(wanted, 15), max(steps, 24)
+        pw = min(max_power, wanted)
+        x, w, ancestry, details = refinement.draw(
+            gp, guide, cloud, index, seed, pw, steps
+        )
+        q = gp.prior.coordinates(x)
+        a = table(q, w - guide.log_density(q))
+        meta.update(**notice, **details)
     proposal = _targeting if tw == 11 else _tilted_targeting
     b = proposal(gp, target_guide, seed, index, tw)
     # If no targeting contrast was measured the marginal likelihood equals
@@ -346,6 +424,7 @@ def integrate(design, checks, *, seed=610726, index=None, max_power=14):
         object_id=data.object_id,
         model=INDEPENDENT,
         redshift=data.redshift,
+        design_digest=data.fingerprint(),
         index=index,
         seed=seed,
         nobs=len(data.time),
@@ -368,3 +447,109 @@ def integrate(design, checks, *, seed=610726, index=None, max_power=14):
         **meta,
     )
     return _assess(result, checks)
+
+
+class _PredictionGuide:
+    """Proposal for the light curve alone, with no luminosity information.
+
+    The spline makes the bridge efficient. Its own value is subtracted in
+    full, even when the final Jeffreys evaluation requires a direct recurrence.
+    """
+
+    def __init__(self, model, time_center, time_width):
+        self.prior = model.prior
+        self.spline = model.jeffreys_spline
+        self.t0 = time_center
+        self.width = time_width
+
+    def log_density(self, q):
+        x = q[..., :2] * self.prior.units[:2] + self.prior.pivot[:2]
+        return (
+            self.spline.ev(x[..., 0], x[..., 1])
+            - 0.5 * ((q[..., 1] - self.t0) / self.width) ** 2
+            - 0.5 * (q[..., 2] / 1.05) ** 2
+        )
+
+
+def refine_prediction(design, previous, stats, *, seed, index=None):
+    """New LC-only prediction table for a failed standalone precision check.
+
+    stats contains (split, parent ESS, peak) for the relevant distance
+    estimators. Only precision diagnostics determine the computational
+    budget. No fitted distance, absolute magnitude or Hubble residual enters
+    this object fit. Audit the returned table with prediction_audit.
+    """
+    from .fit import summarize
+    from qvc.hubble.conditional_population import (
+        TAU_PIVOT,
+        TAU_POPULATION_DAYS,
+        TAU_POPULATION_DEX,
+    )
+
+    data = design.clean()
+    gp = Likelihood(data, INDEPENDENT)
+    p = gp.prior
+    _validate_previous(gp, previous, seed, "qvc.two-drw.v1")
+    if index is None:
+        index = int(previous["index"])
+    t0 = np.log10(TAU_POPULATION_DAYS / TAU_PIVOT)
+    proxy = Guide(
+        np.array([0.0, t0, 0.0]), np.diag(np.square([0.53, TAU_POPULATION_DEX, 1.05]))
+    )
+    guided = Guided(gp, proxy)
+    z, C, meta = _search(guided)
+    level = _difficulty(stats)
+    if level >= 3.0 or "refinement_level" in previous:
+        cloud, extra = _explore(guided, z, C, meta, index, seed)
+        meta.update(extra)
+        power, steps = (15, 26) if level >= 6.0 else (14, 21)
+        if "pilot_seeds" in previous:
+            power = min(18, max(power, int(previous["power"]) + 1))
+    else:
+        standard, mass, root = sampler.draw_standard(guided, z, C, index, seed, 11)
+        pilot = diagnostics(mass, root)
+        cloud = refinement.pilot_points(p, standard, mass, [seed, index, 48016])
+        meta.update(shape_stats=pilot)
+        level = max(level, _difficulty(pilot))
+        power, steps = (
+            (14, 21) if level >= 3.0 else (13, 17) if level >= 1.25 else (12, 15)
+        )
+    bridge = _PredictionGuide(gp, t0, TAU_POPULATION_DEX)
+    x, w, roots, extra = refinement.draw(gp, bridge, cloud, index, seed, power, steps)
+    # summarize expects weights including the interim law, which it removes
+    # before storing the data likelihood or applying a direct distance prior.
+    w = w - bridge.log_density(p.coordinates(x)) + p.log_interim(x)
+    summary = summarize(gp, x, w, roots)
+    ok = all(reliable(summary[k]) for k in ("interim_stats", "direct_stats"))
+    if not ok:
+        warnings.warn(
+            f"{data.object_id} has unresolved standalone integration diagnostics",
+            RuntimeWarning,
+        )
+    return dict(
+        schema="qvc.two-drw.v1",
+        object_id=data.object_id,
+        redshift=data.redshift,
+        design_digest=data.fingerprint(),
+        reference_angstrom=2500.0,
+        time_unit="rest day",
+        sigma_unit="fractional flux",
+        model=INDEPENDENT,
+        seed=seed,
+        index=index,
+        power=power,
+        nobs=len(data.time),
+        removed=data.removed,
+        n_target=len(gp.targets),
+        target_nodes=previous["target_nodes"],
+        target_seed=previous.get("target_seed", previous["seed"]),
+        population_pivot=p.pivot,
+        population_units=p.units,
+        previous_seed=previous["seed"],
+        seeds_used=np.r_[previous.get("seeds_used", previous["seed"]), seed],
+        refinement_level=level,
+        integration_ok=ok,
+        **meta,
+        **extra,
+        **summary,
+    )

@@ -1,6 +1,7 @@
 """The handoff is calibrated, signed *total* PSF flux in chronological order."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+import hashlib
 from pathlib import Path
 import numpy as np
 
@@ -168,6 +169,21 @@ class Design:
     @property
     def bands(self):
         return doubles(np.c_[np.log(self.wavelength / 2500.0), self.response])
+
+    def fingerprint(self):
+        """Identify the exact inputs, including PSF fractions and targeting contrasts."""
+        digest = hashlib.sha256()
+        for item in fields(self):
+            val = getattr(self, item.name)
+            kind = (
+                "<i8"
+                if item.name in ("object_id", "band", "survey", "removed")
+                else "<f8"
+            )
+            arr = np.asarray(val, dtype=kind)
+            digest.update(f"{item.name}:{arr.shape}:".encode())
+            digest.update(arr.tobytes())
+        return digest.hexdigest()
 
     def clean(self):
         """Apply once after the field and colour tests. Never alter the target statistic."""

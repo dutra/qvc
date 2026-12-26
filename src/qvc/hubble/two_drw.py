@@ -243,6 +243,7 @@ def fit_samples(
     survey=None,
     draws=96,
     seed=50637,
+    standalone=None,
 ):
     """Run the uncut sample and named cuts on a single parent catalogue.
 
@@ -250,6 +251,10 @@ def fit_samples(
     the five training populations just once. Preserve IDs, calibration records,
     all optimizer solutions and final numerical checks. A provisional training
     integral also makes every sample using that fold provisional.
+
+    Pass the standalone object fits keyed by AGN ID for Hubble plots. Their
+    diagnostics are evaluated at each fitted colour law. Fitting the population
+    does not require these tables and does not depend on them.
     """
     from . import quality_cuts as qc
 
@@ -292,7 +297,17 @@ def fit_samples(
         if not np.isfinite(x).all():
             raise ValueError("Invalid cut design")
         result.update(fold=fold, design=x, seed=seed, draws=draws)
+    if standalone is not None:
+        for oid, row in zip(ids, rows, strict=True):
+            digest = str(row.get("design_digest", ""))
+            prediction = standalone[int(oid)]
+            if not digest or digest != str(prediction.get("design_digest", "")):
+                raise ValueError(f"Prediction and EIV designs differ for AGN {oid}")
     result["fits"]["all"] = solve(masks["all"])
+    if standalone is not None:
+        result["predictions"] = {
+            "all": prediction_audit(result["fits"]["all"], standalone, spectra=spectra)
+        }
     if not samples:
         return result
     projections = []
@@ -321,4 +336,128 @@ def fit_samples(
         fit.update(own_integration_ok=fit["integration_ok"], training_ok=calibrated)
         fit["integration_ok"] &= calibrated
         result["fits"][name] = fit
+        if standalone is not None:
+            result["predictions"][name] = prediction_audit(
+                fit, standalone, spectra=spectra.take(np.flatnonzero(retained))
+            )
     return result
+
+
+def refinement_checks(runs, spectra, object_ids):
+    """Collect target densities for flagged objects across all fits and training folds."""
+    ids = np.asarray(object_ids)
+    if len(spectra.z) != len(ids) or len(set(ids)) != len(ids):
+        raise ValueError("Expected the whole parent sample in spectral order")
+    flagged = set()
+    for fit in [*runs["fits"].values(), *runs["training"]]:
+        flagged.update(fit["object_id"][fit["flagged"]])
+    out = defaultdict(list)
+
+    def include(fit, indices, selection=None):
+        if not np.array_equal(ids[indices], fit["object_id"]):
+            raise ValueError("Parent order disagrees with the fitted sample")
+        chosen = np.array([i for i in indices if ids[i] in flagged], dtype=int)
+        if not len(chosen):
+            return
+        checks = population_checks(
+            spectra.take(chosen),
+            [fit["p"]],
+            selection=None if selection is None else [selection(k) for k in chosen],
+        )
+        for k, item in zip(chosen, checks, strict=True):
+            out[int(ids[k])].extend(item)
+
+    for name, fit in runs["fits"].items():
+
+        def selection(i):
+            return Selection(
+                tuple(runs["gates"][name][runs["fold"][i]]), runs["design"][i]
+            )
+
+        include(
+            fit,
+            np.flatnonzero(runs["keep"][name]),
+            None if name == "all" else selection,
+        )
+    for f, tr in enumerate(runs["training"]):
+        include(tr, np.flatnonzero(runs["fold"] != f))
+    return {k: tuple(v) for k, v in out.items()}
+
+
+def prediction_audit(
+    fit, standalone, prior_name="jeffreys_tau_population", *, spectra=None
+):
+    """Check distances actually reported at the fitted colour law.
+
+    A standalone prediction uses the two light-curve streams with the
+    measurement prior, never the EIV posterior or the Hubble magnitude.
+    Supply a mapping from AGN ID to standalone fit or refined table.
+    """
+    from .conditional_population import prediction_log_prior, prediction_residual
+    from scipy.special import softmax
+
+    pars, ids = fit["p"], np.asarray(fit["object_id"])
+    stats = np.empty((len(ids), 3))
+    halves = np.empty((len(ids), 2))
+    term = np.empty(len(ids))
+    variance = np.empty(len(ids))
+    for i, oid in enumerate(ids):
+        r = standalone[int(oid)]
+        if (
+            str(r["model"]) != INDEPENDENT
+            or str(r["schema"]) != "qvc.two-drw.v1"
+            or int(r["object_id"]) != oid
+        ):
+            raise ValueError(f"Unmatched standalone prediction for {oid}")
+        a = np.asarray(r["lc_nodes"], float)
+        j = np.asarray(r["log_jeffreys"], float)
+        if a.ndim != 3 or a.shape[0] != 2 or a.shape[2] != 4 or j.shape != a.shape[:2]:
+            raise ValueError(f"Invalid standalone nodes for {oid}")
+        s, t, u, m = np.moveaxis(a, -1, 0)
+        w = m + prediction_log_prior(pars, t, u, j, prior_name)
+        if not np.isfinite(a).all() or not np.isfinite(w).all():
+            raise ValueError(f"Nonfinite standalone nodes for {oid}")
+        stats[i] = diagnostics(w, r["ancestor"])
+        v = pars[2] * s + pars[3] * t
+        halves[i] = (softmax(w, axis=1) * v).sum(axis=1)
+        prob = softmax(w)
+        term[i] = np.sum(prob * v)
+        variance[i] = np.sum(prob * (v - term[i]) ** 2)
+    flagged = np.array([not reliable(row) for row in stats], dtype=bool)
+    if flagged.any():
+        warnings.warn(
+            f"Unresolved direct predictions for {sum(flagged)} of {len(ids)} AGNs. "
+            "Refine the standalone integrals independently of the Hubble likelihood.",
+            RuntimeWarning,
+        )
+    split = np.ptp(halves, axis=1)
+    out = dict(
+        object_id=ids.copy(),
+        stats=stats,
+        stream_terms=halves,
+        split_mag=split,
+        term=term,
+        variance=variance,
+        flagged=flagged,
+        integration_ok=not flagged.any(),
+        prior=prior_name,
+    )
+    if spectra is not None:
+        if len(spectra.z) != len(ids):
+            raise ValueError("Need aligned spectra for the direct prediction")
+        _, total = prediction_residual(pars, spectra, out)
+        if not np.all(np.isfinite(total) & (total > 0)):
+            raise ValueError("Invalid total prediction uncertainty")
+        # A split in a posterior mean can be large even if normalizers agree.
+        # This is an extra request for precision, never a mask on objects.
+        drift = (split > 0.2) | (split > 0.10 * np.sqrt(total))
+        out.update(large_split=drift, total_variance=total)
+        if np.any(drift & ~flagged):
+            warnings.warn(
+                f"Large distance split in {sum(drift & ~flagged)} additional AGNs. "
+                "Refine their standalone integrals.",
+                RuntimeWarning,
+            )
+        out["integration_ok"] &= not drift.any()
+        out["flagged"] = flagged | drift
+    return out

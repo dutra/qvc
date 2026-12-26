@@ -316,7 +316,8 @@ def anneal(proposal, target, key, power):
     return m + y @ L.T, z + w, anc
 
 
-def draw(model, z, C, index, seed, power):
+def draw_standard(model, z, C, index, seed, power):
+    """Keep the unsquashed nuisance coordinates when training a proposal."""
     if not 6 <= power <= 18:
         raise ValueError("SMC power must be in [6,18]")
     result = []
@@ -325,9 +326,14 @@ def draw(model, z, C, index, seed, power):
         key = [seed, index, stream, power, 23971]
         prop, target, convert = bridge(model, z, C, [55095, *key])
         x, w, anc = anneal(prop, target, key, power)
-        u = model.prior.center + convert(x)[0] @ model.prior.root.T
-        result.append((model.prior.physical(u), w, anc))
+        result.append((convert(x)[0], w, anc))
     X, W, roots = map(np.stack, zip(*result))
     if not np.isfinite(X).all() or not np.isfinite(W).all():
         raise ArithmeticError("nonfinite SMC integral")
     return X, W, roots
+
+
+def draw(model, z, C, index, seed, power):
+    standard, w, anc = draw_standard(model, z, C, index, seed, power)
+    p = model.prior
+    return p.physical(p.center + standard @ p.root.T), w, anc

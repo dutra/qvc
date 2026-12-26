@@ -352,6 +352,8 @@ def test_fold_trained_selection_on_whole_parent(monkeypatch):
             agree=4,
             starts=[dict(converged=True) for _ in starts],
             integration_ok=len(fits) != 3,
+            object_id=self.object_ids,
+            flagged=(np.arange(len(self.object_ids)) == 0) & (len(fits) == 3),
         )
 
     monkeypatch.setattr(hd.IndependentPopulationFit, "fit", solve)
@@ -379,5 +381,15 @@ def test_fold_trained_selection_on_whole_parent(monkeypatch):
     assert out["fits"]["all"]["integration_ok"]
     assert out["fits"]["both"]["own_integration_ok"]
     assert not out["fits"]["both"]["integration_ok"]
+    checks = hd.refinement_checks(out, sp, ids)
+    oid = fits[2][0]
+    assert set(checks) == {oid}
+    expected = sum(oid in q for q in fits)
+    assert len(checks[oid]) == expected
+    assert sum(c.log_pass is None for c in checks[oid]) == qc.FOLDS
+    with pytest.raises(ValueError, match="Parent order"):
+        hd.refinement_checks(out, sp, ids[::-1])
+    with pytest.raises(ValueError, match="designs differ"):
+        hd.fit_samples(sp, ids, rows, start, standalone={int(k): {} for k in ids})
     with pytest.raises(ValueError, match="independent"):
         hd.fit_samples(sp, ids, rows, start, samples={"wrong": [loocv, spectral]})

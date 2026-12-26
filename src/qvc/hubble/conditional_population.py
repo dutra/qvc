@@ -171,15 +171,42 @@ class ConditionalPopulationFit:
             value, grad = self.loss(y * SCALE)
             return value, grad * SCALE
 
+        if not np.isfinite(starts).all():
+            raise ValueError("Starting points must be finite")
+        actual = np.clip(starts, BOUNDS[:, 0], BOUNDS[:, 1])
+        if len(np.unique(actual, axis=0)) < 4:
+            raise ValueError("Need four distinct starts after applying the parameter bounds")
         records = []
-        for x in starts:
+        for x in actual:
             r = minimize(scaled, x / SCALE, jac=True, method="L-BFGS-B", bounds=BOUNDS / SCALE[:, None],
                          options=dict(maxcor=60, ftol=2e-15, gtol=3e-6, maxls=55, maxiter=1250))
-            records.append(dict(start=x, p=r.x * SCALE, loss=float(r.fun), converged=bool(r.success),
-                                message=str(r.message)))
+            # L-BFGS-B may declare convergence on function change alone.
+            # At an active bound the outward gradient is not an error.
+            lb, ub = (BOUNDS / SCALE[:, None]).T
+            pg = np.max(np.abs(r.x - np.clip(r.x - r.jac, lb, ub)))
+            valid = np.isfinite(r.fun) and np.isfinite(pg)
+            records.append(dict(start=x, p=r.x * SCALE, loss=float(r.fun) if valid else np.inf,
+                                converged=bool(r.success and valid and pg <= 1e-3),
+                                projected_gradient=float(pg), iterations=int(r.nit), message=str(r.message)))
+        if not any(np.isfinite(r["loss"]) for r in records):
+            raise ArithmeticError("No finite Hubble solution")
         best = int(np.argmin([r["loss"] for r in records]))
         agree = sum(r["converged"] and r["loss"] - records[best]["loss"] < tolerance for r in records)
         return dict(p=records[best]["p"], loss=records[best]["loss"], best=best, agree=agree, starts=records)
+
+
+def prediction_log_prior(p, t, u, log_jeffreys, prior="jeffreys_tau_population"):
+    """Log density to apply to the likelihood-only nodes for a direct distance.
+
+    t is log10(T/200 days) and u is the standardized colour exponent.
+    The additive constant cancels in both stream ratios and posterior means.
+    """
+    if prior not in SUMMARY_PRIORS:
+        raise ValueError(f"prior must be one of {SUMMARY_PRIORS}")
+    lw = -.5 * ((u - p[8]) * np.exp(-p[9]))**2 + np.asarray(log_jeffreys, dtype=float)
+    if prior == "jeffreys_tau_population":
+        lw = lw - .5 * ((t - np.log10(TAU_POPULATION_DAYS / TAU_PIVOT)) / TAU_POPULATION_DEX)**2
+    return lw
 
 
 def light_curve_summary(p, light_curve, log_jeffreys, prior="jeffreys_tau_population"):
@@ -191,15 +218,11 @@ def light_curve_summary(p, light_curve, log_jeffreys, prior="jeffreys_tau_popula
     distribution centered on 940 d with a scatter of 0.55 dex. No magnitude or
     distance enters either choice.
     """
-    if prior not in SUMMARY_PRIORS:
-        raise ValueError(f"prior must be one of {SUMMARY_PRIORS}")
     table = np.asarray(light_curve, dtype=float)
-    alpha, beta, mu, ln_su = p[2], p[3], p[8], p[9]
+    alpha, beta = p[2:4]
     s, t, u, mass = np.moveaxis(table, 1, 0)
     with np.errstate(divide="ignore"):
-        lw = np.log(mass) - .5 * ((u - mu) * np.exp(-ln_su))**2 + np.asarray(log_jeffreys, dtype=float)
-    if prior == "jeffreys_tau_population":
-        lw = lw - .5 * ((t - np.log10(TAU_POPULATION_DAYS / TAU_PIVOT)) / TAU_POPULATION_DEX)**2
+        lw = np.log(mass) + prediction_log_prior(p, t, u, log_jeffreys, prior)
     w = softmax(lw, axis=1)
     term = alpha * s + beta * t
     mean = (w * term).sum(1)
