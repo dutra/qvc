@@ -185,3 +185,37 @@ cuts. Delta agrees with the research code to 1e-8 mag.
 **Not reliable:** the combined host fraction and A2500 cut. With the S/N and
 spectrum cuts, its corrected Ωm sits at the 0.99 limit, a larger rise than in
 any of 228 mocks. Cause not established. Do not quote that Ωm as a result.
+
+## 2026-12-26 — Selection correction for light-curve LOO and SED chi-square cuts
+
+Requested by Isaque. Off unless a caller gives a limit. No cut is adopted.
+
+- `fit_quality_cuts(table, loo_max=None, sed_max=None)` in
+  `src/qvc/hubble/quality_cuts.py` cuts on `loo_chi2_eff` and
+  `sed_reduced_chi2_ref`. SED chi-square changes both integrals. LOO changes
+  only the normalization, because the light curve itself fixes the label.
+- `vary_slopes=True` lets the dependence of passing on variability change with
+  magnitude, redshift and number of epochs. Off by default.
+
+| Limit | Status |
+|---|---|
+| LOO <= 1.1 | Usable. Corrected Ωm within 0.01 of no cut in simulated light curves. |
+| SED chi-square <= 5 | Usable. The change on the real sample is within random removal. |
+| LOO <= 1 | Not usable. Rejects 44% of light curves that follow the model exactly. |
+| SED chi-square <= 1.5 | Not usable. Real Ωm rises from 0.45 to 0.65 or more after the correction, cause not established. |
+
+The SED simulations were simplified: the pass label came from assumed
+dependences on variability and the m2500 error, and the SED fits were not
+simulated. The LOO simulations have no optical targeting.
+
+**Still open:** a made-up mismatch between the light curves and the model
+lowered the median simulated Ωm from about 0.33 to 0.12 without any cut (extra
+nightly scatter of 5% of sigma, true errors 5% below the quoted ones on average
+with 10% scatter). It was tuned to give LOO values like the real ones. Whether
+the real light curves have a mismatch that biases Ωm is being tested. The cuts
+and this correction do not address it.
+
+Checks on the saved NUTS inputs of 23 Dec (1,858 AGNs), kept outside Git: tables
+for the S/N and spectrum cuts are identical to those of the previous commit.
+Four-start refits return the saved Ωm, 0.449 without cuts and 0.482 with the S/N
+and spectrum cuts. With the new cuts they return the research values.

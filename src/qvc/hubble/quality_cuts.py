@@ -24,8 +24,28 @@ errors shared by the host fraction, A2500 and the magnitude.
 WARNING. The combined host fraction and A2500 cut is NOT reliable on the real
 sample. Omega_m rises far more than in any mock, also after the correction, and
 the cause is not established. Do not quote its corrected Omega_m as a result.
-A cut on leave-one-out chi-square is not reliable either: the correction moved
-Omega_m the wrong way in mocks.
+
+Limits tested on 26 Dec 2026 with 1,858 AGNs. No limit is a default.
+
+usable      LOO chi-square <= 1.1 and SED chi-square <= 5.
+not usable  LOO chi-square <= 1 and SED chi-square <= 1.5.
+
+LOO is the leave-one-out chi-square of the light-curve fit. It was tested with
+light curves simulated at the real dates, then fitted and cut like the data,
+without optical targeting. At <= 1.1 the corrected Omega_m stays within 0.01 of
+the fit without cuts, and the cut alone also moves it by less than 0.01. A limit
+of 1 rejects 44 percent of light curves that follow the model exactly, and the
+corrected Omega_m can come out 0.05 low.
+
+SED chi-square <= 5 changes the real Omega_m by no more than removing as many
+AGNs at random. With <= 1.5 the real Omega_m rises from 0.45 to 0.72, and to 0.65
+to 0.73 after the correction. The cause is not established, so do not quote it.
+The SED simulations were simplified. They drew the pass label from assumed
+dependences on variability and on the m2500 error, at the rate of the 1.5 limit.
+The SED fits themselves were not simulated.
+
+Open: a made-up light-curve mismatch lowered the simulated Omega_m from about
+0.33 to 0.12 without any cut. See docs/notes/production_fixes_ledger.md.
 """
 import hashlib
 from dataclasses import dataclass
@@ -39,6 +59,7 @@ from qvc.hubble.host_cut import condition_packed, fit_gate
 
 KINDS = ("independent", "light_curve")
 FOLDS = 5
+_SLOPE_COLUMNS = (1, 3, 6)  # magnitude, redshift and epochs in ``design``
 _CENTER, _WIDTH = np.array([0., .4, 0.]), np.array([.2, .45, 1.])
 
 
@@ -64,6 +85,29 @@ def light_curve_snr(flux, error):
     return float(np.median(np.asarray(flux, float) / np.asarray(error, float)))
 
 
+def fit_quality_cuts(table, loo_max=None, sed_max=None):
+    """Cuts on the SED fit and on the light-curve fit, none by default.
+
+    ``sed_max`` limits ``sed_reduced_chi2_ref``, a separate measurement.
+    ``loo_max`` limits ``loo_chi2_eff``, the mean squared standardized
+    leave-one-out residual. The light curve fixes that label, so it changes
+    only the normalization. The SED cut comes first, as ``fit_gates`` expects.
+
+    An AGN without a fit has no value to cut on. It raises here, and must be
+    handled before the cuts.
+    """
+    cuts = []
+    for column, limit, kind in (("sed_reduced_chi2_ref", sed_max, "independent"),
+                                ("loo_chi2_eff", loo_max, "light_curve")):
+        if limit is None:
+            continue
+        value = np.asarray(table[column], float)
+        if not np.isfinite(value).all():
+            raise ValueError(f"{column} is missing for {(~np.isfinite(value)).sum()} AGNs")
+        cuts.append(Cut(f"{column} <= {limit:g}", value <= limit, kind))
+    return cuts
+
+
 def plate_folds(plate):
     """Fold of each AGN. A spectroscopic plate is never split between folds."""
     def fold(p):
@@ -84,6 +128,18 @@ def design(z, magnitude, epochs, survey):
 
 def _scaled(nodes):
     return (nodes.transpose(0, 2, 1) - _CENTER) / _WIDTH
+
+
+def latent_features(x, q, vary=False):
+    """Latent terms of the pass probability, (n, nodes, features).
+
+    By default the three scaled values of q. With ``vary`` their slopes may also
+    change with magnitude, redshift and number of epochs. A light curve with few
+    epochs says little about q, so passing then follows q less closely.
+    """
+    if not vary:
+        return q
+    return np.concatenate([q] + [q * x[:, j, None, None] for j in _SLOPE_COLUMNS], axis=2)
 
 
 def latent_draws(p, spectra, light_curve, rng, draws=96):
@@ -161,12 +217,13 @@ def keep_all(cuts):
     return np.logical_and.reduce([c.passed for c in cuts])
 
 
-def fit_gates(cuts, x, draws, folds):
+def fit_gates(cuts, x, draws, folds, vary_slopes=False):
     """Fit every pass probability without the fold it will be used for.
 
     ``draws[f]`` holds draws for all AGNs from a population fitted without fold
     f. Each cut is trained on the AGNs that pass the cuts before it, so the
-    product of the gates is the probability to pass all of them.
+    product of the gates is the probability to pass all of them. Give the same
+    ``vary_slopes`` to ``correct_tables``.
     """
     n, folds = len(x), np.asarray(folds)
     if not cuts or any(len(c.passed) != n for c in cuts) or len(folds) != n:
@@ -175,6 +232,7 @@ def fit_gates(cuts, x, draws, folds):
         raise ValueError("Give latent draws of every AGN for every fold")
     out = []
     for f, q in enumerate(draws):
+        q = latent_features(x, q, vary_slopes)
         left, log_pass, gates = folds != f, np.zeros(q.shape[:2]), []
         for c in cuts:
             # Draws given the light curve and the earlier independent cuts.
@@ -192,7 +250,7 @@ def fit_gates(cuts, x, draws, folds):
     return out
 
 
-def correct_tables(gates, x, folds, light_curve, targeting):
+def correct_tables(gates, x, folds, light_curve, targeting, vary_slopes=False):
     """Integration tables of kept AGNs with the pass probabilities included.
 
     Pass the result to ``ConditionalPopulationFit`` in place of the originals.
@@ -204,7 +262,7 @@ def correct_tables(gates, x, folds, light_curve, targeting):
     top, bottom = np.zeros((len(a), a.shape[2])), np.zeros((len(t), t.shape[2]))
     for f in np.unique(folds):
         i = np.flatnonzero(folds == f)
-        up, down = _scaled(a[i, :3]), _scaled(t[i, :3])
+        up, down = (latent_features(x[i], _scaled(v[i, :3]), vary_slopes) for v in (a, t))
         for kind, g in gates[f]:
             bottom[i] += g.log_pass(x[i], down)
             if kind == "independent":

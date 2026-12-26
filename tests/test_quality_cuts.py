@@ -102,6 +102,47 @@ def test_light_curve_cut_correction_recovers_a_known_mean():
     assert abs(fixed) < .03
 
 
+def test_fit_quality_cuts_are_off_by_default_and_know_their_kind():
+    table = dict(loo_chi2_eff=[.9, 1.2, 1.], sed_reduced_chi2_ref=[.3, 1., 7.])
+    assert qc.fit_quality_cuts(table) == []
+    sed, loo = qc.fit_quality_cuts(table, loo_max=1., sed_max=5.)
+    assert (sed.kind, loo.kind) == ("independent", "light_curve")
+    np.testing.assert_array_equal(sed.passed, [True, True, False])
+    np.testing.assert_array_equal(loo.passed, [True, False, True])
+    with pytest.raises(ValueError, match="missing for 1"):
+        qc.fit_quality_cuts(dict(loo_chi2_eff=[1., np.nan]), loo_max=1.)
+
+
+def test_varying_slopes_match_a_hand_built_gate(sample):
+    s, up, dn, x, folds, draws, label = sample
+    for kind in qc.KINDS:
+        gates = qc.fit_gates([qc.Cut("c", label, kind)], x, draws, folds, vary_slopes=True)
+        a, t = qc.correct_tables(gates, x, folds, up, dn, vary_slopes=True)
+        i, g = 7, gates[folds[7]][0][1]
+        q = qc._scaled(dn[i:i + 1, :3])[0]
+        b, slope = g.theta[:x.shape[1]], g.theta[x.shape[1]:].reshape(4, 3)
+        slope = slope[0] + x[i, 1] * slope[1] + x[i, 3] * slope[2] + x[i, 6] * slope[3]
+        expected = np.log(expit(x[i] @ b + q @ slope))
+        with np.errstate(divide="ignore"):
+            got = np.log(t[i, 4] / dn[i, 4])
+        np.testing.assert_allclose(got - got[0], expected - expected[0], atol=1e-9)
+        assert np.isfinite(cp.ConditionalPopulationFit(s, a, t).per_object(P0)[0]).all()
+
+
+def test_varying_slopes_follow_the_epochs():
+    """Passing follows the measured value, and few epochs measure q badly."""
+    rng = np.random.default_rng(2)
+    n = 6000
+    x = np.zeros((n, 10))
+    x[:, 0], x[:, 6] = 1., rng.choice([-1., 1.], n)
+    q = rng.normal(size=(n, 1, 3))
+    passed = rng.random(n) < expit(.5 + (1 + x[:, 6]) * q[:, 0, 0])
+    folds = np.arange(n) % qc.FOLDS
+    cuts = [qc.Cut("c", passed, "light_curve")]
+    slope = qc.fit_gates(cuts, x, [q] * qc.FOLDS, folds, vary_slopes=True)[0][0][1].theta[10:]
+    assert abs(slope[0] - 1) < .15 and abs(slope[9] - 1) < .15
+
+
 def test_invalid_cuts_raise(sample):
     *_, x, folds, draws, label = sample
     with pytest.raises(ValueError, match="kind"):
