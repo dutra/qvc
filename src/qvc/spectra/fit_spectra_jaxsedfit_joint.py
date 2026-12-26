@@ -1547,6 +1547,12 @@ def build_joint_config(
         from jaxsedfit.data.filters import load_filter_curves
         from jaxsedfit.spectral.defaults import build_default_bal_components
 
+    try:
+        from jaxsedfit.spectral.reparameterization import SplitNormal
+    except ImportError as error:
+        raise RuntimeError("QVC fits need a JAXSEDFit with the SplitNormal prior.") from error
+    if not hasattr(AGNConfig, "narrow_line_spatial"):
+        raise RuntimeError("QVC fits need a JAXSEDFit with agn.narrow_line_spatial (point-source narrow lines).")
     del JAXSEDFit  # imported here as an early API/version check
     phot = add_qvc_psf_photometry(rec, phot)
     if len(phot) == 0:
@@ -1686,7 +1692,8 @@ def build_joint_config(
         ),
     )
     # Common to every newly built QVC fit. Saved bundles restore their own config.
-    config.prior_config.agn.pl_slope = dist.TruncatedNormal(-2.33, 0.30, low=-2.7, high=-1.0)
+    config.prior_config.agn.pl_slope = SplitNormal(-2.33, 0.15, 0.30)  # narrower on the blue side, no limits
+    config.prior_config.agn.hot_lam = dist.LogNormal(float(np.log(2.0)), 0.35)  # hot dust peak, micron
     config.prior_config.agn.pl_bend_loc = dist.TruncatedNormal(900.0, 500.0, low=500.0, high=1500.0)
     config.prior_config.agn.log_pl_bend_width = dist.TruncatedNormal(
         np.log(0.9), 0.70, low=np.log(0.1), high=np.log(10.0)
@@ -1694,6 +1701,8 @@ def build_joint_config(
     if not hasattr(config.galaxy, "psf_host_response"):
         raise RuntimeError("QVC fits need a JAXSEDFit with galaxy.psf_host_response (Gaussian PSF host response).")
     config.galaxy.psf_host_response = "gaussian_fit"
+    # Narrow lines as a point source: captured like the nucleus, not like the host.
+    config.agn.narrow_line_spatial = "point_like"
     config.prior_config.likelihood.log_host_capture_scale_arcsec = host_size_prior(rec["z"])
     config.prior_config.stellar_mass = dist.Normal(HOST_MASS_PRIOR_LOG_MSUN, HOST_MASS_PRIOR_SIGMA_DEX)
     config.galaxy.host_sfh_model = "delayed_burst"

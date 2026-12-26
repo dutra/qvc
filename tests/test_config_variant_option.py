@@ -67,11 +67,15 @@ def test_default_full_response(tmp_path):
     assert cfg.galaxy.psf_host_response == "gaussian_fit"
     size = cfg.prior_config.likelihood.log_host_capture_scale_arcsec
     np.testing.assert_allclose([size.loc, size.scale], [np.log(0.607), 0.25 * np.log(10.0)], atol=0.01)  # z = 1
+    assert cfg.agn.narrow_line_spatial == "point_like"
+    slope, hot = cfg.prior_config.agn.pl_slope, cfg.prior_config.agn.hot_lam
+    np.testing.assert_allclose([slope.loc, slope.scale_low, slope.scale_high], [-2.33, 0.15, 0.30])
+    assert isinstance(hot, joint.dist.LogNormal)
+    np.testing.assert_allclose([hot.loc, hot.scale], [np.log(2.0), 0.35])
     mass = cfg.prior_config.stellar_mass
     np.testing.assert_allclose([mass.loc, mass.scale], [10.8, 0.5])
     assert not cfg.agn.host_screen_on_agn and cfg.agn.disk_ebv_half_t_scale == 0.03
     for prior, loc, scale, low, high in (
-        (cfg.prior_config.agn.pl_slope, -2.33, 0.30, -2.7, -1.0),
         (cfg.prior_config.agn.pl_bend_loc, 900., 500., 500., 1500.),
         (cfg.prior_config.agn.log_pl_bend_width, np.log(0.9), 0.70, np.log(0.1), np.log(10.)),
     ):
@@ -99,6 +103,8 @@ def test_host_size_prior_is_five_kpc_at_every_redshift():
 @pytest.mark.parametrize("section, name", [
     ("likelihood", "log_host_capture_scale_arcsec"),
     (None, "stellar_mass"),
+    ("agn", "pl_slope"),
+    ("agn", "hot_lam"),
 ])
 def test_host_priors_are_kept_by_saved_fits(tmp_path, section, name):
     """A saved fit restores its own prior; one saved without it keeps the JAXSEDFit default."""
@@ -121,7 +127,8 @@ def test_host_priors_are_kept_by_saved_fits(tmp_path, section, name):
         assert (saved is None) == (prior is None)
         used = _prior_distribution({} if saved is None else {name: saved}, name, default)
         expected = default if prior is None else prior
-        np.testing.assert_allclose([used.loc, used.scale], [expected.loc, expected.scale])
+        points = np.array([0.5, 1.0, 2.0, 5.0])
+        np.testing.assert_allclose(used.log_prob(points), expected.log_prob(points), rtol=1e-6)
 
 
 def _import_flags(env_extra, code):

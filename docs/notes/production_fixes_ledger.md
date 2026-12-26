@@ -235,3 +235,22 @@ Decided by Isaque. New joint spectrum and SED fits use log10(M* / Msun) ~
 Normal(10.8, 0.5) for the total host stellar mass, the same width on both sides
 and no limits. Before, QVC set no prior and used the JAXSEDFit default. Saved
 fits keep the prior they were made with. State which mass prior older fits used.
+
+## 2026-12-26 — Point-source narrow lines, hot dust and slope priors
+
+Decided by Isaque, for new joint spectrum and SED fits. QVC sets all three, so
+the JAXSEDFit defaults for other users are unchanged and saved fits keep their
+own settings.
+
+- `agn.narrow_line_spatial = "point_like"`. Narrow lines are captured like the
+  nucleus, no longer like the host, so they stop setting the host size. Total
+  narrow-line fluxes such as [O III] now assume no light outside the fiber
+  beyond the PSF. On 31 AGNs at z < 0.8 the total [O III] is about half the
+  earlier value and the flux inside the fiber is unchanged.
+- `hot_lam` (hot dust peak, micron) ~ LogNormal(ln 2.0, 0.35), no limits.
+  Before, uniform from 1.0 to 5.5. The running test uses a center of 2.35.
+- `pl_slope` ~ normal centered on -2.33 with width 0.15 on the blue side and
+  0.30 on the red side, no limits. Before, Normal(-2.33, 0.30) cut at -2.7 and
+  -1. Same form as the running test of the slope prior.
+
+Needs JAXSEDFit with `agn.narrow_line_spatial` and `SplitNormal`.
