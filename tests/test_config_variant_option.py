@@ -68,6 +68,8 @@ def test_default_full_response(tmp_path):
     size = cfg.prior_config.likelihood.log_host_capture_scale_arcsec
     np.testing.assert_allclose([size.loc, size.scale], [np.log(0.607), 0.25 * np.log(10.0)], atol=0.01)  # z = 1
     assert cfg.agn.narrow_line_spatial == "point_like"
+    assert cfg.agn.balmer_velocity_sigma_high == 0.3
+    assert (cfg.agn.balmer_continuum_ratio_limit, cfg.agn.balmer_continuum_ratio_sigma) == (0.3, 0.35)
     slope, hot = cfg.prior_config.agn.pl_slope, cfg.prior_config.agn.hot_lam
     np.testing.assert_allclose([slope.loc, slope.scale_low, slope.scale_high], [-2.33, 0.15, 0.30])
     assert isinstance(hot, joint.dist.LogNormal)
@@ -129,6 +131,18 @@ def test_host_priors_are_kept_by_saved_fits(tmp_path, section, name):
         expected = default if prior is None else prior
         points = np.array([0.5, 1.0, 2.0, 5.0])
         np.testing.assert_allclose(used.log_prob(points), expected.log_prob(points), rtol=1e-6)
+
+
+def test_balmer_and_narrow_line_options_are_kept_by_saved_fits(tmp_path):
+    """A saved fit restores its own options; one saved before them keeps the old treatment."""
+    from jaxsedfit.config import fit_config_from_mapping, serialize_config
+
+    saved = serialize_config(_build(tmp_path)[0])
+    names = ("narrow_line_spatial", "balmer_velocity_sigma_high", "balmer_continuum_ratio_limit")
+    assert [getattr(fit_config_from_mapping(saved).agn, n) for n in names] == ["point_like", 0.3, 0.3]
+    for name in (*names, "balmer_continuum_ratio_sigma"):
+        del saved["agn"][name]
+    assert [getattr(fit_config_from_mapping(saved).agn, n) for n in names] == ["extended", None, None]
 
 
 def _import_flags(env_extra, code):

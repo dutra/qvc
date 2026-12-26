@@ -1551,8 +1551,9 @@ def build_joint_config(
         from jaxsedfit.spectral.reparameterization import SplitNormal
     except ImportError as error:
         raise RuntimeError("QVC fits need a JAXSEDFit with the SplitNormal prior.") from error
-    if not hasattr(AGNConfig, "narrow_line_spatial"):
-        raise RuntimeError("QVC fits need a JAXSEDFit with agn.narrow_line_spatial (point-source narrow lines).")
+    for option in ("narrow_line_spatial", "balmer_velocity_sigma_high", "balmer_continuum_ratio_limit"):
+        if not hasattr(AGNConfig, option):
+            raise RuntimeError(f"QVC fits need a JAXSEDFit with agn.{option}.")
     del JAXSEDFit  # imported here as an early API/version check
     phot = add_qvc_psf_photometry(rec, phot)
     if len(phot) == 0:
@@ -1703,6 +1704,11 @@ def build_joint_config(
     config.galaxy.psf_host_response = "gaussian_fit"
     # Narrow lines as a point source: captured like the nucleus, not like the host.
     config.agn.narrow_line_spatial = "point_like"
+    # Balmer continuum: velocity prior of width 0.4 below and 0.3 above its center (in ln, no limit),
+    # and a soft limit at 0.3 times the disk flux at rest 3000 Angstrom.
+    config.agn.balmer_velocity_sigma_high = 0.3
+    config.agn.balmer_continuum_ratio_limit = 0.3
+    config.agn.balmer_continuum_ratio_sigma = 0.35
     config.prior_config.likelihood.log_host_capture_scale_arcsec = host_size_prior(rec["z"])
     config.prior_config.stellar_mass = dist.Normal(HOST_MASS_PRIOR_LOG_MSUN, HOST_MASS_PRIOR_SIGMA_DEX)
     config.galaxy.host_sfh_model = "delayed_burst"

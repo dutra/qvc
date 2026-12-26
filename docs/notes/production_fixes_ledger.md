@@ -254,3 +254,14 @@ own settings.
   -1. Same form as the running test of the slope prior.
 
 Needs JAXSEDFit with `agn.narrow_line_spatial` and `SplitNormal`.
+
+## 2026-12-26 — Balmer continuum strength and velocity priors
+
+Decided by Isaque, for new joint spectrum and SED fits. Set by QVC; off by
+default in JAXSEDFit, so saved fits and other users are unchanged.
+
+- Strength: soft limit on the Balmer continuum flux over the disk flux at rest
+  3000 Angstrom (or the nearest pixel of the spectrum), both as observed. No
+  penalty below 0.3; above, a half-normal penalty of width 0.35 in ln(ratio).
+- Velocity: log-normal with the same center, width 0.4 below and 0.3 above in
+  ln. The earlier hard limit at 4,247 km/s is removed.
