@@ -37,9 +37,7 @@ def load_tables(directory):
     rows = mask.loc[mask.keep].merge(
         bands, on=["oid", "band"], how="left", validate="1:1", suffixes=("", "_band")
     )
-    if not rows.plate.equals(rows.plate_band) or not np.allclose(
-        rows.z, rows.z_band, atol=1e-9, rtol=0
-    ):
+    if not rows.plate.equals(rows.plate_band) or not np.allclose(rows.z, rows.z_band, atol=1e-9, rtol=0):
         raise ValueError("Missing band or mismatched plate/redshift in source tables")
     return rows[FIELDS]
 
@@ -69,7 +67,10 @@ def cell_indices(x):
     while len(groups) > 4 and min(map(len, groups)) < 15:
         i = int(np.argmin(list(map(len, groups))))
         neighbors = [j for j in [i - 1, i + 1] if 0 <= j < len(groups)]
-        j = min(neighbors, key=lambda k: abs(np.median(x[groups[k]]) - np.median(x[groups[i]])))
+        j = min(
+            neighbors,
+            key=lambda k: abs(np.median(x[groups[k]]) - np.median(x[groups[i]])),
+        )
         start = min(i, j)
         groups[start : start + 2] = [np.r_[groups[start], groups[start + 1]]]
     return groups
@@ -102,6 +103,33 @@ def analyze_bin(q, draws, seed, *, comparison=None, return_reference=False):
     x = np.log(q.rf.to_numpy() / PIVOT)
     if not (x.min() < 0 < x.max()):
         raise ValueError("Wavelength coverage must straddle 2500 Å across the bin")
+    obs = q.obs.to_numpy()
+    second = obs / q.k_current.to_numpy() if comparison is None else q[comparison].to_numpy()
+    cells, summary, _, pairs, reference = measure_spectra(
+        q,
+        np.column_stack([obs, second]),
+        draws,
+        seed,
+        return_reference=return_reference,
+    )
+    if summary["normalization"] != "spline":
+        raise ValueError("Insufficient wavelength coverage for the two bends in a plate resample")
+    if return_reference:
+        return cells, summary, pairs, reference
+    return cells, summary
+
+
+def measure_spectra(q, paired, draws, seed, *, return_reference=False):
+    """Fit matched corrected, model, and optional total spectra with identical plate draws.
+
+    Compute all slopes from individual measurements. Interpolate the log RMS at the
+    pivot with two hinges when supported, otherwise use the fitted power law and
+    flag any extrapolation. Return individual normalized points as well as cells.
+    """
+    x = np.log(q.rf.to_numpy() / PIVOT)
+    bracket = x.min() < 0 < x.max()
+    if paired.shape not in ((len(q), 2), (len(q), 3)):
+        raise ValueError("Expected two or three matched spectra")
     ids, first, idx, n = np.unique(q.oid, return_index=True, return_inverse=True, return_counts=True)
     plates, plate = np.unique(q.plate, return_inverse=True)
     p = len(plates)
@@ -122,9 +150,6 @@ def analyze_bin(q, draws, seed, *, comparison=None, return_reference=False):
     # have zero value at x=0 so the per-object intercept is log RMS(2500).
     knots = np.log(np.array([BANDS["g"], BANDS["r"]]) / (1 + np.median(q.z.to_numpy()[first])) / PIVOT)
     design = np.column_stack([x] + [np.maximum(x - k, 0) - max(-k, 0) for k in knots])
-    obs = q.obs.to_numpy()
-    second = obs / q.k_current.to_numpy() if comparison is None else q[comparison].to_numpy()
-    paired = np.column_stack([obs, second])
     if not np.isfinite(paired).all() or np.any(paired <= 0):
         raise ValueError("Both spectra require positive finite amplitudes")
     y = np.log(paired)
@@ -133,15 +158,29 @@ def analyze_bin(q, draws, seed, *, comparison=None, return_reference=False):
     dy = y - mean_by_object(y)[idx]
     gram = resample(dx[:, :, None] * dx[:, None, :])
     rhs = resample(dx[:, :, None] * dy[:, None, :])
-    if (np.linalg.matrix_rank(gram) < 3).any():
-        raise ValueError("Insufficient wavelength coverage for the two bends in a plate resample")
+    spline = bracket and (np.linalg.matrix_rank(gram) == 3).all()
+    if not spline:
+        gram, rhs, mu = gram[:, :1, :1], rhs[:, :1], mu[:, :1]
+        if np.any(gram[:, 0, 0] <= 0):
+            raise ValueError("Insufficient wavelength coverage for a power-law slope")
     coefficients = np.linalg.solve(gram, rhs)
 
     # The displayed single power law is independent of the bend coefficients.
-    observed, continuum = (rhs[:, 0, :] / gram[:, 0, 0, None]).T
-    lc = repeated_median(q.eta.to_numpy()[first], weights[:, plate[first]])
+    observed, continuum, *total = (rhs[:, 0, :] / gram[:, 0, 0, None]).T
+
+    # Avoid a draws x catalogue array for the full-redshift figure.
+    def chunks(size):
+        chunk = max(1, 1_000_000 // size)
+        for start in range(0, len(weights), chunk):
+            yield slice(start, start + chunk)
+
+    lc = np.concatenate(
+        [repeated_median(q.eta.to_numpy()[first], weights[t][:, plate[first]]) for t in chunks(len(ids))]
+    )
     coverage = q.groupby("oid").rf.agg(["min", "max"])
     summary = {
+        "normalization": "spline" if spline else "power_law",
+        "extrapolated": not bracket,
         "n": len(ids),
         "points": len(x),
         "plates": p,
@@ -156,6 +195,11 @@ def analyze_bin(q, draws, seed, *, comparison=None, return_reference=False):
         summary[key] = est[0]
         summary[key + "_se"] = est[1:].std(ddof=1)
 
+    if total:
+        summary["total"] = total[0][0]
+        summary["total_se"] = total[0][1:].std(ddof=1)
+
+    normalized = np.exp(dy + mu[idx] @ coefficients[0])
     cells = []
     paired_medians, reference = [], []
     for i in cell_indices(x):
@@ -168,10 +212,17 @@ def analyze_bin(q, draws, seed, *, comparison=None, return_reference=False):
         for b in BANDS:
             cell["n" + b] = int(np.sum(q.band.to_numpy()[i] == b))
         pair = []
-        for j, prefix in enumerate(["obs_", ""]):
+        for j, prefix in enumerate(["obs_", "", "total_"][: paired.shape[1]]):
             # Normalize the observations afresh in every plate resample.
-            log_ratio = dy[i, j][None, :] + coefficients[:, :, j] @ mu[idx[i]].T
-            medians = repeated_median(np.exp(log_ratio), weights[:, plate[i]])
+            medians = np.concatenate(
+                [
+                    repeated_median(
+                        np.exp(dy[i, j] + coefficients[t, :, j] @ mu[idx[i]].T),
+                        weights[t][:, plate[i]],
+                    )
+                    for t in chunks(len(i))
+                ]
+            )
             if return_reference:
                 pair.append(medians)
             cell[prefix + "y"] = medians[0]
@@ -181,9 +232,14 @@ def analyze_bin(q, draws, seed, *, comparison=None, return_reference=False):
             center = repeated_median(x[i], weights[:, plate[i]])
             reference.append(np.exp(lc * center))
         cells.append(cell)
-    if return_reference:
-        return cells, summary, np.asarray(paired_medians).transpose(2, 0, 1), np.column_stack(reference)
-    return cells, summary
+    pairs = np.asarray(paired_medians).transpose(2, 0, 1) if return_reference else None
+    return (
+        cells,
+        summary,
+        normalized,
+        pairs,
+        np.column_stack(reference) if return_reference else None,
+    )
 
 
 def analyze(table, draws=900, seed=722477):
@@ -296,7 +352,17 @@ def _render(s, h, component):
         ax.vlines(x, a.lo.values, a.hi.values, color=red, lw=1.55, zorder=4)
         for v in [a.lo.values, a.hi.values]:
             ax.hlines(v, x * 0.99, x * 1.01, color=red, lw=1.55, zorder=4)
-        ax.plot(x, y, marker="o", ms=7.6, ls="none", mec="white", mfc=red, mew=0.76, zorder=5)
+        ax.plot(
+            x,
+            y,
+            marker="o",
+            ms=7.6,
+            ls="none",
+            mec="white",
+            mfc=red,
+            mew=0.76,
+            zorder=5,
+        )
         ax.set_title(labs[j], loc="left", fontsize=14, pad=30, color="#162844")
         ax.set_title(f"{int(g.n):,} quasars", loc="right", fontsize=11.4, pad=30, color="#4C5B71")
         for u, v, label, col, align in [
@@ -329,15 +395,28 @@ def _render(s, h, component):
             label="Observed · noise removed",
         ),
         Line2D(
-            [], [], lw=1.5, marker="o", ms=8.2, color=red, mec="white", label=corrected_label
+            [],
+            [],
+            lw=1.5,
+            marker="o",
+            ms=8.2,
+            color=red,
+            mec="white",
+            label=corrected_label,
         ),
         Line2D(
-            [], [], color=navy if classic else comparison_color,
-            ls=(0, (4, 3) if classic else (3, 2)), lw=1.6,
+            [],
+            [],
+            color=navy if classic else comparison_color,
+            ls=(0, (4, 3) if classic else (3, 2)),
+            lw=1.6,
             label="Corrected power law" if classic else "Original correction",
         ),
         Line2D(
-            [], [], color=teal, lw=2.0,
+            [],
+            [],
+            color=teal,
+            lw=2.0,
             label="Light-curve slope at 2500 Å" if mix else "Light-curve fit",
         ),
     ]
@@ -352,7 +431,12 @@ def _render(s, h, component):
         fontsize=13.65 if classic else 12.6,
     )
     f.text(
-        0.526, 0.026, r"Rest-frame wavelength  ($\mathrm{\AA}$)", ha="center", va="center", fontsize=15
+        0.526,
+        0.026,
+        r"Rest-frame wavelength  ($\mathrm{\AA}$)",
+        ha="center",
+        va="center",
+        fontsize=15,
     )
     f.text(
         0.014,
@@ -371,7 +455,9 @@ def main(argv=None):
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--input", type=Path, help="Selected long CSV with " + ", ".join(FIELDS))
     source.add_argument(
-        "--tables", type=Path, help="Directory with power606_source.csv and zeta623_obj.csv"
+        "--tables",
+        type=Path,
+        help="Directory with power606_source.csv and zeta623_obj.csv",
     )
     parser.add_argument(
         "--output",

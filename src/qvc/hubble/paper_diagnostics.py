@@ -150,7 +150,7 @@ def plot_amplitude_ratios(sample, amplitudes, output):
 
 
 def _write_wavelength_diagnostic(sample, plot_path):
-    """Render the paper plot for fitted IDs with a prepared two-DRW band table."""
+    """Render all continuum, RMS and color figures together for the fitted AGNs."""
     import os
     import subprocess
     import sys
@@ -164,10 +164,18 @@ def _write_wavelength_diagnostic(sample, plot_path):
     if path is None:
         run_table = Path(plot_path) / "two_drw_bands.csv"
         path = run_table.resolve() if run_table.is_file() else "two_drw_bands.csv"
-    bands = pd.read_csv(resolve_qvc_data_path(path), dtype={"oid": str})
+    try:
+        path = resolve_qvc_data_path(path)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Provide the matched {path} in the run directory or set QVC_TWO_DRW_BAND_TABLE"
+        ) from exc
+    bands = pd.read_csv(path, dtype={"oid": str})
     if not {"oid", "z"}.issubset(bands.columns):
         raise ValueError("The two-DRW band table needs oid and z columns")
     selected = sample.assign(object_id=sample.object_id.map(_norm_id)).set_index("object_id").z
+    if not selected.index.is_unique:
+        raise ValueError("Duplicate fitted quasar IDs")
     bands["oid"] = bands.oid.map(_norm_id)
     bands = bands[bands.oid.isin(selected.index)]
     if bands.empty:
@@ -190,6 +198,8 @@ def _write_wavelength_diagnostic(sample, plot_path):
     )
     if result.returncode:
         raise ValueError(result.stderr.strip() or f"Plotter exited with status {result.returncode}")
+    if result.stdout:
+        print(result.stdout.strip())
     if result.stderr:
         print(result.stderr.strip())
 
