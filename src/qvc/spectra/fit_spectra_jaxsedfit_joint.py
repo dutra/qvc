@@ -1782,7 +1782,10 @@ def build_joint_config(
     )
     # Common to every newly built QVC fit. Saved bundles restore their own config.
     config.prior_config.agn.pl_slope = SplitNormal(-2.33, 0.15, 0.30)  # narrower on the blue side, no limits
-    config.prior_config.agn.hot_lam = dist.LogNormal(float(np.log(2.0)), 0.35)  # hot dust peak, micron
+    # Hot dust peak in micron: narrower toward short wavelengths, where the component would
+    # otherwise replace Balmer continuum or starlight. No limits.
+    config.prior_config.agn.hot_lam = None
+    config.prior_config.agn.log_hot_lam = SplitNormal(float(np.log(2.0)), 0.15, 0.35)
     config.prior_config.agn.pl_bend_loc = dist.TruncatedNormal(900.0, 500.0, low=500.0, high=1500.0)
     config.prior_config.agn.log_pl_bend_width = dist.TruncatedNormal(
         np.log(0.9), 0.70, low=np.log(0.1), high=np.log(10.0)

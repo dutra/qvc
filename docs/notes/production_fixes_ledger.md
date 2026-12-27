@@ -313,3 +313,19 @@ data, so they stay outside Git. Join them to any QVC table by `object_id`.
   lacking one SDSS band. `reason_missing` in STATUS gives the reason.
 - A record of the fit inputs. No code reads it by default; the fitter still
   takes its table from `--sed-photometry-path`.
+
+## 2026-12-26 — Tighter hot dust prior on the short side
+
+Decided by Isaque, for new joint spectrum and SED fits. The hot dust peak is now
+a split normal in ln(micron): center ln 2.0, width 0.15 toward short wavelengths
+and 0.35 toward long ones, no limits. It replaces LogNormal(ln 2.0, 0.35) of the
+same day. The sampled site is `log_hot_lam`; `hot_lam` is derived from it.
+
+With the wider prior the peak fell below 1 micron in about 7% of 1,907 AGNs,
+where the component stood in for Balmer continuum (z > 0.5) or starlight
+(z < 0.5). In best fits of those AGNs the tighter side leaves 1 of 23 below 1
+micron at z > 0.5 and 6 of 18 at z < 0.5; 19 normal AGNs do not change. In 5 of
+the 23, dust reddening rises instead.
+
+Use a JAXSEDFit with "Skip diverged MAP starts": before it, one diverged start
+could end the whole fit.

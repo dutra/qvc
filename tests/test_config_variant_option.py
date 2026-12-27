@@ -70,10 +70,10 @@ def test_default_full_response(tmp_path):
     assert cfg.agn.narrow_line_spatial == "point_like"
     assert cfg.agn.balmer_velocity_sigma_high == 0.3
     assert (cfg.agn.balmer_continuum_ratio_limit, cfg.agn.balmer_continuum_ratio_sigma) == (0.3, 0.35)
-    slope, hot = cfg.prior_config.agn.pl_slope, cfg.prior_config.agn.hot_lam
+    slope, hot = cfg.prior_config.agn.pl_slope, cfg.prior_config.agn.log_hot_lam
     np.testing.assert_allclose([slope.loc, slope.scale_low, slope.scale_high], [-2.33, 0.15, 0.30])
-    assert isinstance(hot, joint.dist.LogNormal)
-    np.testing.assert_allclose([hot.loc, hot.scale], [np.log(2.0), 0.35])
+    assert cfg.prior_config.agn.hot_lam is None
+    np.testing.assert_allclose([hot.loc, hot.scale_low, hot.scale_high], [np.log(2.0), 0.15, 0.35])
     mass = cfg.prior_config.stellar_mass
     np.testing.assert_allclose([mass.loc, mass.scale], [10.8, 0.5])
     assert not cfg.agn.host_screen_on_agn and cfg.agn.disk_ebv_half_t_scale == 0.03
@@ -106,7 +106,7 @@ def test_host_size_prior_is_five_kpc_at_every_redshift():
     ("likelihood", "log_host_capture_scale_arcsec"),
     (None, "stellar_mass"),
     ("agn", "pl_slope"),
-    ("agn", "hot_lam"),
+    ("agn", "log_hot_lam"),
 ])
 def test_host_priors_are_kept_by_saved_fits(tmp_path, section, name):
     """A saved fit restores its own prior; one saved without it keeps the JAXSEDFit default."""
