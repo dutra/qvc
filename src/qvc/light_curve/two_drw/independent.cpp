@@ -149,6 +149,10 @@ template<int N,bool Grad,bool Sim> double run(int n,int k,const double*obs,const
     S[j][l]=(E[j]*S[j][l]+B[j]*U[l]+C[j]*V[l])*E[l]+u*B[l]+v2*C[l];
   }
  }
+ // A visit marginal needs only the saved innovations, without the reverse sweep.
+ if constexpr(Grad) {
+  if(!out)return .5*ll;
+ }
  if constexpr(Grad){
   Mat<N> G{};Vec<N> g{};
   Mat<ND> dP{};Vec<ND> dH[4]{},dt{};
@@ -520,4 +524,137 @@ extern "C" int infoqt(int n,int k,const double* obs,const double*args,int count,
   else full<ND+28>(n,k,obs,args,x+26*j,out+3*j);
  }
  return 0;
+}
+
+// Sparse, independent visit indicators. E selects the eligible band rows.
+// With a ~ N(0, I) the extra flux is s E a on active visits. Whitening E
+// with the SAME innovations as the data gives H = I + s^2 E' C^-1 E
+// and h = s E' C^-1 (y - mu). A visit contributes either no columns, or
+// all its selected columns. Each branch includes its Gaussian determinant.
+namespace {
+struct VisitTree {
+ int m, stride;
+ const int *group;
+ double log_odds;
+ std::vector<double> work;
+
+ VisitTree(int count, const int *g, double odds):
+   m(count), stride(m*(m+1)), group(g), log_odds(std::log(odds)),
+   work((2*m+1)*(stride+m)) {}
+
+ // H has m rows, with h appended. For gradients return E[a] in column m
+ // and E[a a'] in the upper triangle of moments. The lower triangle is unused.
+ double sum(int i,const double *H,double *moments) {
+  if(i==m)return 0.;
+  bool first=!i || group[i]!=group[i-1];
+  int skip=i+1;
+  while(skip<m && group[skip]==group[i])++skip;
+  double *next=work.data()+i*stride;
+  double *off=work.data()+m*stride+i*(stride+m);
+  double clean=first ? sum(skip,H,moments?off:nullptr) : 0.;
+
+  // Gaussian elimination for this band's independent additive flux.
+  const double *p=H+i*(m+1);
+  double v=1./p[i], a=p[m]*v;
+  for(int j=i+1;j<m;++j)
+   for(int l=j;l<=m;++l){
+    int k=j*(m+1)+l;
+    next[k]=H[k]-p[j]*v*p[l];
+   }
+  double on=sum(i+1,next,moments)+.5*(p[m]*a-std::log(p[i]));
+  if(moments) {
+   // Conditional add-back: a_i | a_{>i} has variance v and a linear mean.
+   double *u=moments+i*(m+1);
+   u[m]=a;
+   for(int j=i+1;j<m;++j)u[m]-=v*p[j]*moments[j*(m+1)+m];
+   u[i]=v+a*u[m];
+   for(int j=i+1;j<m;++j){
+    double cross=a*moments[j*(m+1)+m];
+    for(int l=i+1;l<m;++l)
+     cross-=v*p[l]*moments[std::min(j,l)*(m+1)+std::max(j,l)];
+    u[j]=cross;
+    u[i]-=v*p[j]*cross;
+   }
+  }
+  if(!first)return on;
+  on+=log_odds;
+  double top=std::max(clean,on);
+  double c=std::exp(clean-top),b=std::exp(on-top);
+  if(moments){
+   // Per-visit posterior probabilities, repeated for its flagged rows.
+   for(int j=i;j<skip;++j)moments[stride+j]=b/(b+c);
+   for(int j=skip;j<m;++j)
+    moments[stride+j]=(b*moments[stride+j]+c*off[stride+j])/(b+c);
+   for(int j=i;j<m;++j)
+    for(int l=j;l<=m;++l){
+     int k=j*(m+1)+l;
+     moments[k]=(b*moments[k]+(j>=skip ? c*off[k] : 0.))/(b+c);
+    }
+  }
+  return top+std::log(b+c);
+ }
+};
+
+template<int N> int visit_batch(int n,int k,const double *obs,const double *args,
+ int count,const double *x,const int *ix,const int *group,int m,int ng,
+ double scale,double odds,double *out,double *moments) {
+ std::vector<Step<N>> rows(n);
+ std::vector<Vec<N>> col(m);
+ VisitTree tree(m,group,odds);
+ std::vector<double> H(tree.stride),signal(m);
+ std::vector<int> basis(n,-1);
+ for(int a=0;a<m;++a){
+  if(basis[ix[a]]!=-1)return 1;
+  basis[ix[a]]=a;
+ }
+ for(int h=0;h<count;++h,x+=NP){
+  double loss=run<N,true,false>(n,k,obs,args,x,nullptr,rows.data());
+  if(!(loss<1.e95)){
+   out[h]=1.e100;
+   continue;
+  }
+  std::fill(H.begin(),H.end(),0.);
+  std::fill(col.begin(),col.end(),Vec<N>{});
+  for(int a=0;a<m;++a)H[a*(m+1)+a]=1.;
+  Model model(x,args);
+  Vec<N> design{};
+  int used=0;
+  for(int i=0;i<n;++i){
+   used=std::max(used,basis[i]+1);
+   if(!used)continue;
+   const auto& step=rows[i];
+   const double *row=obs+i*(k+6);
+   std::copy_n(model.band[int(row[1])].v,ND,design.v);
+   std::copy_n(row+6,k,design.v+ND);
+   for(int a=0;a<used;++a){
+    auto& v=col[a];
+    signal[a]=(a==basis[i]?scale:0.)-dot(design,v);
+    double weight=signal[a]/step.d;
+    for(int j=0;j<N;++j)v[j]+=step.q[j]*weight;
+    if(row[0]!=0.){
+     double s0=v[0],s1=v[1];
+     for(int j=0;j<ND;++j)v[j]=step.e[j]*v[j]+step.b[j]*s0+step.c[j]*s1;
+    }
+    H[a*(m+1)+m]+=weight*step.r;
+    for(int b=0;b<=a;++b)H[b*(m+1)+a]+=weight*signal[b];
+   }
+  }
+  out[h]=loss+ng*std::log1p(odds)-tree.sum(0,H.data(),moments);
+ }
+ return 0;
+}
+} // namespace
+
+extern "C" int visit_likelihood(int n,int k,const double *o,const double *b,
+ int count,const double *x,const int *ix,const int *g,int m,int ng,
+ double scale,double odds,double *out,double *moments) {
+ if(m<1||m>64||ng<1||ng>20||k<0||k>24||!(scale>0&&odds>0)
+    ||(moments&&count!=1)||g[0]!=0||g[m-1]!=ng-1)return 1;
+ for(int j=0;j<m;++j)
+  if(ix[j]<0||ix[j]>=n||(j&&(g[j]<g[j-1]||g[j]-g[j-1]>1)))return 1;
+ if(k==0)return visit_batch<ND>(n,k,o,b,count,x,ix,g,m,ng,scale,odds,out,moments);
+ if(k<=4)return visit_batch<ND+4>(n,k,o,b,count,x,ix,g,m,ng,scale,odds,out,moments);
+ if(k<=10)return visit_batch<ND+10>(n,k,o,b,count,x,ix,g,m,ng,scale,odds,out,moments);
+ if(k<=16)return visit_batch<ND+16>(n,k,o,b,count,x,ix,g,m,ng,scale,odds,out,moments);
+ return visit_batch<ND+24>(n,k,o,b,count,x,ix,g,m,ng,scale,odds,out,moments);
 }

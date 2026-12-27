@@ -6,6 +6,7 @@ from scipy.interpolate import RectBivariateSpline
 
 from . import _native as native
 from .priors import DEFAULT_MODEL, MAG, MEAN_CHOL, prior
+from .visits import VisitNoise, VISIT_ODDS, EXTRA_NOISE
 
 
 def _gaussian(delta, covariance):
@@ -27,6 +28,7 @@ class Likelihood:
             raise ValueError("invalid survey or band index")
         self.design = design
         self.prior = p = prior(model)
+        self.visits = None if p.fixed else VisitNoise(design)
         obs = design.rows
         self.band = design.bands
         if p.fixed:
@@ -92,6 +94,8 @@ class Likelihood:
         def evaluate(table):
             if self.prior.fixed:
                 return native.fixed_likelihood(table, x, gradient)
+            if self.visits:
+                return self.visits.evaluate(table, self.band, x, gradient)
             return native.evaluate(table, self.band, x, gradient)
 
         y = evaluate(self.laws[0])
@@ -126,12 +130,47 @@ class Likelihood:
         y = np.broadcast_to(self.dev, (len(x), len(self.targets)))
         if not self.prior.fixed:
             y = y - np.expm1(x[:, 20:24]) @ self.levels.T
-        ll = _gaussian(y, C)
-        if self.mixture:
-            ll = np.logaddexp(
-                np.log(0.99) + ll, np.log(0.01) + _gaussian(y, C + self.extra)
-            )
-        return ll
+
+        def projected(cov):
+            ll = _gaussian(y, cov)
+            if self.mixture:
+                ll = np.logaddexp(
+                    np.log(0.99) + ll, np.log(0.01) + _gaussian(y, cov + self.extra)
+                )
+            return ll
+
+        if self.visits and self.visits.target_terms:
+            return self.visits.targeting(projected, C)
+        return projected(C)
+
+    def visit_record(self, z):
+        """Store the exact eligibility and the probability conditional on this MAP."""
+        if not self.visits:
+            return {}
+        v = self.visits
+        x = self.prior.physical(self.prior.center + self.prior.root @ z)
+        return dict(
+            visit_rows=v.rows,
+            visit_ids=v.ids,
+            visit_groups=v.group,
+            visit_scores=v.score,
+            visit_odds=VISIT_ODDS,
+            visit_extra_sigma=EXTRA_NOISE,
+            visit_p_extra_map=v.probabilities(self, self._matrix(x)),
+        )
+
+    def matches_visits(self, result):
+        """Older unweighted products remain valid when no eligible rows changed."""
+        if not self.visits:
+            return np.size(result.get("visit_rows", [])) == 0
+        v = self.visits
+        return (
+            np.array_equal(v.rows, result.get("visit_rows"))
+            and np.array_equal(v.group, result.get("visit_groups"))
+            and np.array_equal(v.ids, result.get("visit_ids"))
+            and result.get("visit_odds") == VISIT_ODDS
+            and result.get("visit_extra_sigma") == EXTRA_NOISE
+        )
 
     def _exact_jeffreys(self, x):
         if self.prior.fixed:

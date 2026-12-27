@@ -360,6 +360,7 @@ def _validate_previous(gp, previous, seed, schema):
         and str(previous["model"]) == INDEPENDENT
         and int(previous["object_id"]) == gp.design.object_id
         and str(previous.get("design_digest", "")) == gp.design.fingerprint()
+        and gp.matches_visits(previous)
         and len(gp.design.time) == int(previous["nobs"])
         and np.isclose(gp.design.redshift, previous["redshift"], rtol=0.0, atol=1.0e-9)
     ):
@@ -504,6 +505,7 @@ def integrate(design, checks, *, seed=610726, index=None, max_power=15, previous
         model=INDEPENDENT,
         redshift=data.redshift,
         design_digest=data.fingerprint(),
+        **gp.visit_record(z),
         index=index,
         seed=seed,
         nobs=len(data.time),
@@ -608,6 +610,7 @@ def refine_prediction(design, previous, stats, *, seed, index=None):
         object_id=data.object_id,
         redshift=data.redshift,
         design_digest=data.fingerprint(),
+        **gp.visit_record(z),
         reference_angstrom=2500.0,
         time_unit="rest day",
         sigma_unit="fractional flux",

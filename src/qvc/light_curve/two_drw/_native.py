@@ -57,6 +57,18 @@ def library(fixed=False):
     else:
         lib.eval_full.argtypes = [*spec, _INT]
         lib.eval_full.restype = None
+        lib.visit_likelihood.argtypes = [
+            *spec[:-1],
+            _PTR,
+            _PTR,
+            _INT,
+            _INT,
+            ct.c_double,
+            ct.c_double,
+            _PTR,
+            _PTR,
+        ]
+        lib.visit_likelihood.restype = _INT
         for f in (lib.project_lc, lib.infoqt):
             f.argtypes = spec
             f.restype = _INT
@@ -145,3 +157,39 @@ def fixed_likelihood(design, x, gradient=False):
     out = np.empty(len(x))
     library(True).loglike(len(x), *args, out.ctypes.data)
     return out
+
+
+def visit_likelihood(obs, band, x, ix, group, scale, odds, details):
+    """Evaluate the visit mixture and optionally return conditional offset moments."""
+    m = len(ix)
+    if (
+        not m
+        or x.shape[1:] != (26,)
+        or obs.ndim != 2
+        or not 6 <= obs.shape[1] <= 30
+        or band.shape != (4, 8)
+        or any(a.dtype != np.int32 or a.shape != (m,) for a in (ix, group))
+        or any(not a.flags.c_contiguous for a in (obs, band, x, ix, group))
+        or any(a.dtype != np.float64 for a in (obs, band, x))
+    ):
+        raise ValueError("invalid visit likelihood arrays")
+    loss = np.empty(len(x))
+    info = np.zeros(m * (m + 2)) if details else None
+    if library().visit_likelihood(
+        len(obs),
+        obs.shape[1] - 6,
+        obs.ctypes.data,
+        band.ctypes.data,
+        len(x),
+        x.ctypes.data,
+        ix.ctypes.data,
+        group.ctypes.data,
+        m,
+        int(group[-1]) + 1,
+        scale,
+        odds,
+        loss.ctypes.data,
+        info.ctypes.data if details else None,
+    ):
+        raise ValueError("invalid visit configuration or Gaussian factorization")
+    return loss, info

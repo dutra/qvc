@@ -54,6 +54,11 @@ def main(argv=None):
         seed=args.smc_seed,
     )
     save(result, args.output_fit)
+    if "visit_ids" in result:
+        print(
+            f"Visits eligible for extra noise {len(result['visit_ids'])}  "
+            f"Eligible measurements retained {len(result['visit_rows'])}"
+        )
     print(
         f"{data.object_id}  {args.model_variant}  {result['nobs']} observations  "
         f"4 MAP starts  2 x {2**result['power']} particles  "
