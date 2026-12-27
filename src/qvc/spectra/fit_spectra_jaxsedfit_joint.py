@@ -20,6 +20,7 @@ import hashlib
 import inspect
 import json
 import multiprocessing as mp
+import os
 import traceback
 import warnings
 from functools import partial
@@ -74,6 +75,8 @@ PSF_AGN_FRACTION_BANDS = tuple(legacy.SDSS_BANDS)
 QVC_PSF_HOST_CAPTURE_GROUP = "qvc_sdss_psf"
 HOST_FRACTION_REST_WAVELENGTH_ANGSTROM = 2500.0
 SDSS_TYPICAL_PSF_FWHM_ARCSEC = 1.4
+# Seeing of each spectrum's plate. The constants here are for SDSS imaging, not spectra.
+SPECTRUM_SEEING_FILE = "qvc_seeing_master.fits"
 SDSS_STATIC_PSF_FWHM_ARCSEC = {
     "u": 1.53,
     "g": 1.44,
@@ -1441,6 +1444,81 @@ def load_sdss_spectrum_selection_overrides(path):
     return frame
 
 
+def default_spectrum_seeing_path():
+    """Location of the seeing file: SPECTRUM_SEEING_FILE in QVC_DATA_DIR, else in data/."""
+    return str(Path(os.environ.get("QVC_DATA_DIR") or "data").expanduser() / SPECTRUM_SEEING_FILE)
+
+
+def load_spectrum_seeing(path):
+    """Load the seeing FWHM (arcsec) of each object's spectrum, indexed by object ID.
+
+    The CSV or FITS file needs the columns object_id, plate, mjd and seeing_fwhm.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Spectrum seeing file not found: {path}. Put {SPECTRUM_SEEING_FILE} in "
+            "QVC_DATA_DIR or pass --spectrum-seeing-path."
+        )
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        frame = pd.read_csv(path, low_memory=False)
+    elif suffix in {".fits", ".fit"}:
+        from astropy.table import Table
+
+        frame = Table.read(path, hdu=1).to_pandas()
+    else:
+        raise ValueError(f"Unsupported seeing file format {suffix!r}; use CSV or FITS.")
+    columns = ["object_id", "plate", "mjd", "seeing_fwhm"]
+    missing = sorted(set(columns) - set(frame))
+    if missing:
+        raise ValueError(f"{path} lacks seeing columns: {missing}")
+    frame = frame.loc[:, columns].copy()
+    frame["object_id"] = frame["object_id"].map(legacy.normalize_object_id)
+    if (frame["object_id"] == "").any():
+        raise ValueError(f"{path} contains an empty object_id.")
+    duplicates = frame["object_id"].duplicated()
+    if duplicates.any():
+        raise ValueError(
+            f"{path} contains duplicate object IDs: "
+            f"{frame.loc[duplicates, 'object_id'].unique().tolist()[:10]}."
+        )
+    for column in columns[1:]:
+        frame[column] = pd.to_numeric(frame[column], errors="coerce").astype(float)
+    return frame.set_index("object_id")
+
+
+def add_spectrum_seeing(records, path):
+    """Set the spectrum seeing of every record; stop if any object has no usable value."""
+    table = load_spectrum_seeing(path)
+    ids = [str(rec["object_id"]) for rec in records]
+    missing = [object_id for object_id in ids if object_id not in table.index]
+    if missing:
+        raise ValueError(
+            f"Seeing file {path} lacks {len(missing)} selected object ID(s): {missing[:10]}."
+        )
+    rows = table.loc[ids]
+    seeing = rows["seeing_fwhm"].to_numpy()
+    bad = ~(np.isfinite(seeing) & (seeing > 0.0))
+    if bad.any():
+        raise ValueError(
+            f"Seeing file {path} has no positive seeing for {int(bad.sum())} selected "
+            f"object ID(s): {rows.index[bad].tolist()[:10]}."
+        )
+    other = [
+        rec_id
+        for rec_id, rec, plate, mjd in zip(ids, records, rows["plate"], rows["mjd"])
+        if (float(rec["plate"]), float(rec["mjd"])) != (plate, mjd)
+    ]
+    if other:
+        raise ValueError(
+            f"Seeing file {path} gives another plate or MJD than the fitted spectrum for "
+            f"{len(other)} object ID(s): {other[:10]}."
+        )
+    for rec, value in zip(records, seeing):
+        rec["_joint_spectrum_seeing_arcsec"] = float(value)
+
+
 def add_qvc_psf_photometry(rec, phot):
     """Add selected ugriz fluxes with static, typical SDSS PSF FWHMs."""
     phot = phot.copy()
@@ -1555,6 +1633,11 @@ def build_joint_config(
         if not hasattr(AGNConfig, option):
             raise RuntimeError(f"QVC fits need a JAXSEDFit with agn.{option}.")
     del JAXSEDFit  # imported here as an early API/version check
+    if getattr(args, "spectrum_seeing_path", None) and "_joint_spectrum_seeing_arcsec" not in rec:
+        raise RuntimeError(
+            f"Object {rec.get('object_id')} has no spectrum seeing; call add_spectrum_seeing "
+            "on its record first."
+        )
     phot = add_qvc_psf_photometry(rec, phot)
     if len(phot) == 0:
         raise RuntimeError("No usable broadband photometry is available.")
@@ -1629,6 +1712,11 @@ def build_joint_config(
             aperture_diameter_arcsec=float(aperture_diameter_arcsec),
             epoch_mjd=float(rec["mjd"]),
             resolving_power=float(resolving_power),
+            **(
+                {"psf_fwhm_arcsec": float(rec["_joint_spectrum_seeing_arcsec"])}
+                if "_joint_spectrum_seeing_arcsec" in rec
+                else {}
+            ),
         ),
         galaxy=GalaxyConfig(
             dsps_ssp_fn=args.dsps_ssp_fn,
@@ -3361,6 +3449,8 @@ def annotate_posterior_bundle(
         ),
         "dsps_ssp": getattr(args, "dsps_ssp_fn", None),
     }
+    if getattr(args, "spectrum_seeing_path", None):
+        inputs["spectrum_seeing"] = args.spectrum_seeing_path
     if getattr(args, "config_variant", None):
         inputs["config_variant"] = args.config_variant
     record = build_run_record(
@@ -4584,6 +4674,8 @@ def build_records(args):
         # every strict, restartable local resume call. Ordinary hybrid resume
         # still prepares these inputs because it may fall back to a fresh fit.
         return records
+    if getattr(args, "spectrum_seeing_path", None):
+        add_spectrum_seeing(records, args.spectrum_seeing_path)
     phot = load_saved_sed_photometry(args.sed_photometry_path)
     grouped = (
         {str(key): value.to_dict(orient="records") for key, value in phot.groupby("source_id")}
@@ -4726,6 +4818,11 @@ def run_fit(args):
             "dr16q_catalog": args.dr16q_fits,
             "prepared_resume_records": getattr(args, "resume_records_path", None),
             **(
+                {"spectrum_seeing": args.spectrum_seeing_path}
+                if getattr(args, "spectrum_seeing_path", None)
+                else {}
+            ),
+            **(
                 {"config_variant": args.config_variant}
                 if getattr(args, "config_variant", None)
                 else {}
@@ -4780,6 +4877,25 @@ def parse_args(argv=None):
             "plate/MJD/fiber and spectrum redshift for every selected object. "
             "When supplied, these values replace the DR16Q spectrum match."
         ),
+    )
+    parser.add_argument(
+        "--spectrum-seeing-path",
+        default=default_spectrum_seeing_path(),
+        help=(
+            "CSV or FITS file with the seeing FWHM of each spectrum (columns "
+            "object_id, plate, mjd, seeing_fwhm in arcsec). Default: "
+            f"{SPECTRUM_SEEING_FILE} in QVC_DATA_DIR. The fit stops if the file is "
+            "missing, or if a selected object is missing, has no positive value or "
+            "is listed with another plate or MJD. Resumed bundles keep the seeing "
+            "they were fitted with; fresh fallback fits use this file."
+        ),
+    )
+    parser.add_argument(
+        "--no-spectrum-seeing",
+        dest="spectrum_seeing_path",
+        action="store_const",
+        const=None,
+        help="Set no spectrum seeing. Only for objects outside the parent sample, such as the demo.",
     )
     parser.add_argument("--output-dir", default="results/jaxsedfit_joint")
     parser.add_argument("--fig-dir", default="plots/jaxsedfit_joint")
@@ -5142,7 +5258,6 @@ def require_xla_memory_saving():
     The flag must be requested with QVC_XLA_MEMORY_SAVING=1 before Python starts;
     qvc.spectra.fit_spectra then adds it when it sets XLA_FLAGS, before JAX starts.
     """
-    import os
 
     flags = os.environ.get("XLA_FLAGS", "").split()
     if legacy.XLA_MEMORY_SAVING_FLAG not in flags:

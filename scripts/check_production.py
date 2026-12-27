@@ -39,6 +39,8 @@ def main():
         check(preset["likelihood.photometry_band_floor"] == {f"{b}_sdss": 0.05 for b in "ugriz"}, "Check floor")
         for path in [sed, data / Path(config.dsps_ssp_fn).name]:
             check(path.is_file() and path.stat().st_size > 0, f"Missing {path}")
+        seeing = fitter.load_spectrum_seeing(config.spectrum_seeing_path)["seeing_fwhm"]
+        check(len(seeing) and (seeing > 0).all(), "Check the spectrum seeing file")
         cache = data / "spectra_cache_all"
         check(cache.is_dir() and any(cache.iterdir()), f"Empty or missing {cache}")
         print("JAXSEDFit", jaxsedfit.__file__)

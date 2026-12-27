@@ -379,10 +379,17 @@ def test_launcher_default_command_and_record_unchanged(tmp_path, monkeypatch):
         body = re.sub(r'^export QVC_SUBMISSION_PROVENANCE_B64=.*$', "", body, flags=re.M)
         out[tag] = ([c.replace(prefix, "PREFIX") for c in command], inputs, wrapper_args, body,
                     sorted(p.name.replace(prefix, "PREFIX") for p in (root / "hpc_scripts/submit/jaxqsofit").iterdir()))
+    # Since 26 Dec 2026 every fit is given the spectrum seeing file, which is also recorded.
+    seeing = ["--spectrum-seeing-path", "data/qvc_seeing_master.fits"]
+    i = out["new"][0].index(seeing[0])
+    assert out["new"][0][i:i + 2] == seeing
+    del out["new"][0][i:i + 2]
     assert out["new"][0] == out["old"][0]
+    assert out["new"][1].pop("spectrum_seeing_path") == seeing[1]
+    assert len(out["new"][1].pop("spectrum_seeing_sha256")) == 64
     assert out["new"][1] == out["old"][1]
     assert out["new"][2] == out["old"][2]
-    assert out["new"][3] == out["old"][3]  # whole sbatch text apart from the run name and the provenance blob
+    assert out["new"][3].replace(" ".join(seeing), "") == out["old"][3]  # whole sbatch text apart from the run name and the provenance blob
     assert out["new"][4] == out["old"][4]
 
 

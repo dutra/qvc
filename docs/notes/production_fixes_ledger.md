@@ -265,3 +265,51 @@ default in JAXSEDFit, so saved fits and other users are unchanged.
   penalty below 0.3; above, a half-normal penalty of width 0.35 in ln(ratio).
 - Velocity: log-normal with the same center, width 0.4 below and 0.3 above in
   ln. The earlier hard limit at 4,247 km/s is removed.
+
+## 2026-12-26 — Input files: spectrum seeing and fit photometry
+
+Decided by Isaque. Two files hold the inputs of the spectral fits. Both are
+data, so they stay outside Git. Join them to any QVC table by `object_id`.
+
+**Spectrum seeing: `qvc_seeing_master.fits`** (also `.csv`; `README.md` with it)
+
+- One row for each of the 38,846 AGNs. Use `seeing_fwhm`, in arcsec.
+- Copies: `output/seeing_master_dec26/` in the QVC checkout, the project folder
+  on the cluster (`claude/seeing_master_dec26/`) and the QVC data directory,
+  where the code reads it. Built by `make.py` in the first folder.
+- Default for every joint spectrum and SED fit. The fitter reads it from
+  `QVC_DATA_DIR` (`--spectrum-seeing-path` for another file) and stops if the
+  file or an AGN is missing, a value is not positive, or the plate or MJD
+  differs. `hpc_scripts/sfitspectra.xsh` refuses to submit without it and
+  `scripts/check_production.py` checks it. `--no-spectrum-seeing` is only for
+  objects outside the sample, such as the demo. Resumed fits keep their own.
+- Before, the fitter set no spectrum seeing. The run scripts of December 2026
+  passed SDSS `SEEING50` themselves.
+- `seeing_flag`: 0 SDSS value (29,580); 1 no SDSS value, measured from guide
+  images (429); 2 the same for nights before 10 Feb 2010 (642), may still be up
+  to 5% too small; 3 SDSS average included zeros, corrected (634 on 8 plates);
+  4 SDSS value raised by 5% (7,561), because the guider software of 13 Feb to
+  10 Nov 2010 used a too small width factor.
+- `sdss_seeing50` keeps the original SDSS value and `seeing_used_dec26` the
+  value used by fits up to 26 December 2026.
+- SDSS imaging PSF widths (host light in the ugriz photometry, `f_host_2500`)
+  and the per-epoch seeing of the light curves are other quantities and do not
+  use this file.
+
+**Fit photometry: `fit_photometry.fits.gz`** (also `.parquet` and `.csv.gz`)
+
+- 415,339 fluxes of 38,820 AGNs, exactly as given to the fits. One row per AGN
+  and filter in PHOTOMETRY, one row per AGN in STATUS.
+- Copies: `output/fit_photometry_dec26/` in the QVC checkout and
+  `claude/fit_photometry_dec26/` on the cluster. Built by
+  `build_fit_photometry.py` there. Columns in `fit_photometry_columns.csv`.
+- Fluxes in mJy, not corrected for Galactic extinction (the fit does that).
+  Where `is_upper_limit` is true (WISE W3 and W4 below S/N 3), `flux_mjy` is
+  three times the error.
+- SDSS fluxes are epoch means on our star-based calibration. GALEX, UKIDSS,
+  VHS, 2MASS and WISE keep their published zero points. AKARI and IRAS are left
+  out.
+- 26 AGNs have no fit photometry: 22 without a usable calibrated SDSS epoch, 4
+  lacking one SDSS band. `reason_missing` in STATUS gives the reason.
+- A record of the fit inputs. No code reads it by default; the fitter still
+  takes its table from `--sed-photometry-path`.

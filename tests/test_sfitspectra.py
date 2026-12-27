@@ -142,6 +142,7 @@ def _fresh_workspace(tmp_path, csv_text="object_id\n1\n2\n"):
     (data_dir / "jul14_master_input_file_chisqgt20_bandwagon_photometry.csv").write_text(
         "object_id\n", encoding="utf-8"
     )
+    (data_dir / "qvc_seeing_master.fits").write_bytes(b"")
 
     fake_bin = root / "fake-bin"
     fake_bin.mkdir()
@@ -683,6 +684,22 @@ def test_sfitspectra_rejects_invalid_nuts_settings(tmp_path, bad):
     assert result.returncode == 2
     assert "expected a positive integer" in result.stderr
     assert _sbatch_calls(calls_path) == []
+
+
+def test_sfitspectra_passes_the_seeing_file_and_refuses_without_it(tmp_path, monkeypatch):
+    root, script_path, csv_path, calls_path, env = _fresh_workspace(tmp_path)
+    args = ("--chisq-csv", str(csv_path), "--description", "seeing")
+    result = _run_fresh(root, script_path, env, *args)
+    assert result.returncode == 0, result.stderr
+    generated = next((root / "hpc_scripts/submit/jaxqsofit").glob("submit_*.sbatch"))
+    assert "--spectrum-seeing-path data/qvc_seeing_master.fits" in generated.read_text(encoding="utf-8")
+
+    calls_path.unlink()
+    (root / "data/qvc_seeing_master.fits").unlink()
+    result = _run_fresh(root, script_path, env, *args)
+    assert result.returncode != 0
+    assert "Spectrum seeing file not found" in result.stderr
+    assert not calls_path.exists()
 
 
 def test_sfitspectra_settings_block_is_unchanged():

@@ -44,6 +44,7 @@ fit_script = "fit_spectra_jaxsedfit_joint.py"
 
 # Required only by fit_spectra_jaxsedfit_joint.py
 sed_photometry_path = "data/jul14_master_input_file_chisqgt20_bandwagon_photometry.csv"
+spectrum_seeing_path = "data/qvc_seeing_master.fits"
 
 # Optional exclusion file
 #exclude_csv = "results/data/jaxqsofit/aug28_0111pm_spectrafit_f6a63a3_chisqgt20_N8000_nested_fhostpsf_delayedburst_galexauto_successful_object_ids.csv"
@@ -1239,6 +1240,14 @@ if fit_script == "fit_spectra_jaxsedfit_joint.py":
         raise FileNotFoundError(
             f"SED photometry input not found: {sed_photometry_file}"
         )
+    # Every fit reads its spectrum seeing from this file.
+    spectrum_seeing_file = REPO_ROOT / spectrum_seeing_path
+    if not spectrum_seeing_file.is_file():
+        raise FileNotFoundError(f"Spectrum seeing file not found: {spectrum_seeing_file}")
+    spectrum_seeing_sha256 = file_sha256(spectrum_seeing_file)
+    joint_prediction_args.extend(["--spectrum-seeing-path", spectrum_seeing_path])
+else:
+    spectrum_seeing_path = spectrum_seeing_sha256 = None
 
 chisq_path = Path(cli_args.chisq_csv).expanduser()
 if not chisq_path.is_absolute():
@@ -1425,6 +1434,8 @@ submission = submission_record(
             "exclude_csv": exclude_csv,
             "sed_photometry_path": sed_photometry_path,
             "sed_photometry_sha256": sed_photometry_sha256,
+            "spectrum_seeing_path": spectrum_seeing_path,
+            "spectrum_seeing_sha256": spectrum_seeing_sha256,
             "dr16q_fits": "data/dr16q_prop_May01_2024.fits",
             "cache_dir": cache_dir,
             "sdss_spectrum_selection_path": sdss_spectrum_selection_path,

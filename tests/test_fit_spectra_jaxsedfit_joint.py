@@ -307,6 +307,7 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     assert len(used_phot) == 5
     assert config.spectroscopy.resolving_power == pytest.approx(2000.0)
     assert config.spectroscopy.aperture_diameter_arcsec == pytest.approx(2.0)
+    assert config.spectroscopy.psf_fwhm_arcsec is None
     if joint.reference_chi2_supported():
         assert config.likelihood.reference_spectrum_floor == pytest.approx(0.08)
     else:
@@ -347,6 +348,18 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
         joint.SDSS_STATIC_PSF_FWHM_ARCSEC[band] for band in "ugriz"
     ]
     assert config.photometry.aperture_diameter_arcsec == [None] * 5
+
+    config_with_seeing, _ = joint.build_joint_config(
+        {**record, "_joint_spectrum_seeing_arcsec": 1.5},
+        pd.DataFrame(),
+        lam=np.array([9000.0, 10500.0, 12000.0]),
+        flux=np.array([1.0, 1.1, 1.2]),
+        err=np.array([0.1, 0.1, 0.1]),
+        resolving_power=2000.0,
+        args=args,
+        aperture_diameter_arcsec=2.0,
+    )
+    assert config_with_seeing.spectroscopy.psf_fwhm_arcsec == pytest.approx(1.5)
 
     nir_phot = pd.DataFrame(
         {

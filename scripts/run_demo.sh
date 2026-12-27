@@ -96,6 +96,7 @@ run_spectra() {
     --mode fit \
     "results/data/spectra/${DEMO_PREFIX}.h5" \
     --sed-photometry-path "${QVC_SED_PHOTOMETRY_PATH:-${QVC_DATA_DIR}/demo_J233151.91+003258.3_sed.csv}" \
+    --no-spectrum-seeing \
     --cache-dir "${QVC_DATA_DIR}/spectra_cache_all" \
     --dr16q-fits "${QVC_DATA_DIR}/dr16q_prop_May01_2024.fits" \
     --dsps-ssp-fn "${QVC_DATA_DIR}/ssp_data_continuum_fsps_v3.2_lgmet_age.h5" \
