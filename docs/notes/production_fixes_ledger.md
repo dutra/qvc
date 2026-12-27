@@ -329,3 +329,19 @@ the 23, dust reddening rises instead.
 
 Use a JAXSEDFit with "Skip diverged MAP starts": before it, one diverged start
 could end the whole fit.
+
+## 2026-12-27 — Galaxy velocity sampled in units of its prior width
+
+Decided by Isaque, for new joint spectrum and SED fits. The prior on `gal_v_kms`
+is unchanged, Normal(0, 150) km/s. JAXSEDFit now moves it in units of 150 km/s,
+as `gal_v_kms_std`, and still saves `gal_v_kms`. No QVC setting is needed; the
+change is in JAXSEDFit cebc29c.
+
+In raw km/s the unit floor on the Laplace curvature kept NUTS steps near 1 km/s,
+so the chains did not mix, and Laplace draws of `gal_v_kms` had a width of at
+most about 1 km/s. In a test on 48 AGNs with four NUTS chains, the R-hat of
+`gal_v_kms` is above 1.05 in 1 fit instead of 47. For `m_2500_dereddened` the
+count is 7 instead of 11, with a median change of 0.000 mag. Most AGNs of that
+test were chosen for prior problems.
+
+Older fits: do not use their `gal_v_kms` width. Best-fit values are unaffected.
