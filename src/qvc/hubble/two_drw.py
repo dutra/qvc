@@ -14,7 +14,7 @@ import numpy as np
 
 from qvc.light_curve.two_drw.fit import diagnostics, reliable
 from qvc.light_curve.two_drw.integration import Check, Guide, guide_overlap
-from qvc.light_curve.two_drw.priors import INDEPENDENT, prior
+from qvc.light_curve.two_drw.priors import INDEPENDENT, prior, stored_prior_digest
 from .conditional_population import ConditionalPopulationFit, population_moments
 from .quality_cuts import log_selection, stratified_draws
 from .population_influence import diagnose_influence
@@ -58,6 +58,14 @@ def population_checks(spectra, pilots, selection=None):
         tuple(Check(Guide(m[i], C[i]), selection[i]) for m, C in references)
         for i in range(n)
     ]
+
+
+def _homogeneous_prior_digest(rows):
+    """Permit homogeneous historical physical tables, but never mix prior laws."""
+    digests = {stored_prior_digest(row, INDEPENDENT) for row in rows}
+    if len(digests) != 1:
+        raise ValueError("Mixed independent two-DRW prior digests in the archive")
+    return next(iter(digests))
 
 
 def _check_row(row, object_id, z):
@@ -109,6 +117,7 @@ def training_draws(p, spectra, object_ids, rows, rng, draws=96):
         or len(set(object_ids)) != len(rows)
     ):
         raise ValueError("Need unique, aligned IDs and one table per AGN")
+    _homogeneous_prior_digest(rows)
     mean, cov, *_ = population_moments(p, spectra.arrays())
     groups = defaultdict(list)
     for i, row in enumerate(rows):
@@ -164,6 +173,7 @@ class IndependentPopulationFit(ConditionalPopulationFit):
             s is None or isinstance(s, Selection) for s in selection
         ):
             raise ValueError("Supply one Selection or None per object")
+        self.prior_digest = _homogeneous_prior_digest(rows)
         groups = defaultdict(list)
         self._guides = []
         for i, r in enumerate(rows):
@@ -305,6 +315,7 @@ class IndependentPopulationFit(ConditionalPopulationFit):
 
     def fit(self, starts, tolerance=1.0e-3):
         result = super().fit(starts, tolerance)
+        result["prior_digest"] = self.prior_digest
         result.update(self.audit(result["p"]))
         if not result["integration_ok"]:
             warnings.warn(
@@ -369,7 +380,8 @@ def fit_samples(
             )
         return result
 
-    result = {"fits": {}, "training": [], "gates": {}, "keep": masks}
+    prior_digest = _homogeneous_prior_digest(rows)
+    result = {"fits": {}, "training": [], "gates": {}, "keep": masks, "prior_digest": prior_digest}
     if samples:
         if np.shape(plate) != (n,) or np.shape(survey) != (n,):
             raise ValueError(
@@ -386,6 +398,8 @@ def fit_samples(
         for oid, row in zip(ids, rows, strict=True):
             digest = str(row.get("design_digest", ""))
             prediction = standalone[int(oid)]
+            if stored_prior_digest(prediction, INDEPENDENT) != prior_digest:
+                raise ValueError(f"Prediction and EIV priors differ for AGN {oid}")
             if not digest or digest != str(prediction.get("design_digest", "")):
                 raise ValueError(f"Prediction and EIV designs differ for AGN {oid}")
     result["fits"]["all"] = solve(masks["all"])
@@ -498,6 +512,9 @@ def prediction_audit(
     from scipy.special import softmax
 
     pars, ids = fit["p"], np.asarray(fit["object_id"])
+    stamp = _homogeneous_prior_digest(standalone[int(oid)] for oid in ids)
+    if stamp != stored_prior_digest(fit, INDEPENDENT):
+        raise ValueError("Standalone prediction prior differs from the Hubble fit prior")
     stats = np.empty((len(ids), 3))
     halves = np.empty((len(ids), 2))
     term = np.empty(len(ids))
@@ -542,6 +559,7 @@ def prediction_audit(
         flagged=flagged,
         integration_ok=not flagged.any(),
         prior=prior_name,
+        prior_digest=stamp,
     )
     if spectra is not None:
         if len(spectra.z) != len(ids):

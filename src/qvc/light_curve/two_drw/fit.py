@@ -9,7 +9,10 @@ from scipy.special import expit, logsumexp, ndtri, softmax
 from scipy.stats import qmc
 
 from .likelihood import Likelihood
-from .priors import DEFAULT_MODEL, LN10, MODELS, continuum
+from .priors import (
+    DEFAULT_MODEL, LN10, MODELS, continuum, prior,
+    stored_prior_digest, require_current_prior,
+)
 from . import sampler
 
 
@@ -169,6 +172,7 @@ def fit(
         object_id=data.object_id,
         redshift=data.redshift,
         design_digest=data.fingerprint(),
+        prior_digest=p.fingerprint(),
         **gp.visit_record(z),
         reference_angstrom=2500.0,
         time_unit="rest day",
@@ -206,4 +210,16 @@ def load(path, *, model=DEFAULT_MODEL):
             or model not in MODELS
         ):
             raise ValueError("incompatible two-DRW model or table schema")
-        return dict(f)
+        result = dict(f)
+    p = prior(model)
+    stamp = stored_prior_digest(result, model)
+    if stamp != p.fingerprint():
+        # Historical physical draws and compressed likelihood tables remain
+        # usable as archived outputs. Do not expose their latent MAP modes
+        # or starts as though they were coordinates of the active model.
+        if not any(key in result for key in ("lc_nodes", "post_mean", "responsivity")):
+            require_current_prior(result, p)
+        result.pop("modes", None)
+        result.pop("starts", None)
+    result["prior_digest"] = stamp
+    return result

@@ -223,6 +223,7 @@ def test_forecast_replay_removes_guide_even_when_jeffreys_interpolation_is_off(
         object_id=data.object_id,
         nobs=len(data.time),
         design_digest=data.fingerprint(),
+        prior_digest=gp.prior.fingerprint(),
         index=8,
         redshift=data.redshift,
         seed=7854,
@@ -304,3 +305,43 @@ def test_bound_roundoff_preserves_a_finite_pilot():
     assert np.isfinite(state["offset"]).all()
     assert np.isfinite(fun(np.zeros(26))).all()
     assert np.all(np.abs(state["center"][:2]) < 24)
+
+
+def test_prior_stamp_prevents_old_integration_resume():
+    import qvc.light_curve.two_drw.integration as iv
+
+    data=example().clean()
+    gp=Likelihood(data)
+    old=dict(schema="qvc.two-drw.v1", model=gp.prior.name, object_id=data.object_id,
+             redshift=data.redshift, design_digest=data.fingerprint(), nobs=len(data.time), seed=19)
+    with pytest.raises(ValueError,match="prior differs"):
+        iv._validate_previous(gp,old,20,"qvc.two-drw.v1")
+    with pytest.raises(ValueError,match="prior differs"):
+        iv._validate_previous(gp,{**old,"prior_digest":"a"*64},20,"qvc.two-drw.v1")
+    with pytest.raises(ValueError,match="prior differs"):
+        iv.refine_prediction(data,old,np.array([.01,200.,.01]),seed=20)
+    guide=Guide(np.zeros(3),np.eye(3))
+    with pytest.raises(ValueError,match="prior differs"):
+        iv.integrate(data,[iv.Check(guide)],previous={**old,"schema":"qvc.two-drw.eiv.v1"},seed=20)
+    current = dict(old, prior_digest=gp.prior.fingerprint(), **gp.visit_record(np.zeros(26)))
+    iv._validate_previous(gp,current,20,"qvc.two-drw.v1")
+
+
+def test_prediction_archive_rejects_mixed_prior_laws():
+    from qvc.hubble import conditional_population as cp
+    from qvc.hubble.two_drw import prediction_audit
+
+    p=prior(); nums=np.zeros((2,256,4)); anc=np.tile(np.arange(256),(2,1))
+    base=dict(schema="qvc.two-drw.v1",model=p.name,lc_nodes=nums,log_jeffreys=np.zeros((2,256)),ancestor=anc)
+    fit=dict(p=cp.BOUNDS.mean(1),object_id=np.array([2,3]))
+    old={2:{**base,"object_id":2},3:{**base,"object_id":3}}
+    # Ordinary historical physical processing remains legal.
+    result=prediction_audit(fit,old)
+    assert result["prior_digest"]=="historical-unversioned"
+    current={k:{**v,"prior_digest":p.fingerprint()} for k,v in old.items()}
+    with pytest.raises(ValueError,match="prior differs"):
+        prediction_audit(fit,current)
+    with pytest.raises(ValueError,match="Mixed independent"):
+        prediction_audit(fit,{2:current[2],3:old[3]})
+    result=prediction_audit({**fit,"prior_digest":p.fingerprint()},current)
+    assert result["prior_digest"]==p.fingerprint()

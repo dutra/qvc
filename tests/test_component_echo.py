@@ -34,9 +34,9 @@ ECHOES = dict(
 )
 FRACTIONS = {
     "f_cont_psf_g": 0.6, "f_line_psf_g": 0.15, "f_feii_psf_g": 0.05, "f_bc_psf_g": 0.12,
-    "f_AGN_psf_g": 0.95,
+    "f_AGN_psf_g": 0.95, "f_broad_psf_g": 0.12, "f_narrow_psf_g": 0.03,
     "f_cont_psf_i": 0.5, "f_line_psf_i": 0.10, "f_feii_psf_i": 0.08, "f_bc_psf_i": 0.0,
-    "f_AGN_psf_i": 0.80,
+    "f_AGN_psf_i": 0.80, "f_broad_psf_i": 0.08, "f_narrow_psf_i": 0.02,
 }
 
 
@@ -123,8 +123,19 @@ def test_fe_ii_echo_peaks_near_its_lag():
 def test_component_echo_weights_divide_by_the_light_curve_normalization(normalization, denominators):
     weights = fit.component_echo_weights(FRACTIONS, ("g", "i"), normalization=normalization)
     for name in fit.COMPONENT_ECHO_NAMES:
-        expected = [FRACTIONS[f"f_{name}_psf_{band}"] / denominators[band] for band in ("g", "i")]
+        component = "broad" if name == "line" else name
+        expected = [FRACTIONS[f"f_{component}_psf_{band}"] / denominators[band] for band in ("g", "i")]
         np.testing.assert_allclose(weights[name], expected)
+
+
+def test_pure_narrow_lines_are_steady_and_total_line_is_never_a_fallback():
+    data = dict(FRACTIONS, f_broad_psf_g=0., f_narrow_psf_g=FRACTIONS["f_line_psf_g"])
+    w = fit.component_echo_weights(data, ("g",))
+    assert w["line"][0] == 0.
+    assert w["feii"][0] == FRACTIONS["f_feii_psf_g"]
+    del data["f_broad_psf_g"]
+    with pytest.raises(ValueError, match="f_broad_psf_g"):
+        fit.component_echo_weights(data, ("g",))
 
 
 def test_component_echo_weights_reject_missing_fractions():
@@ -165,6 +176,19 @@ def _build(normalization="continuum", **kwargs):
         disable_linear_trend=True, component_echo_normalization=normalization, **kwargs,
     )
     return model, obj, lam
+
+
+def test_no_broad_component_gives_exactly_zero_line_amplitude():
+    obj, lam = _object()
+    obj.update(f_broad_psf_g=0., f_narrow_psf_g=obj["f_line_psf_g"])
+    model = fit.build_single_object_model_mag_flux_linearized(
+        obj, lam, None, shared_latent=True, disk_order=1, erlang_order=1,
+        disable_linear_trend=True, component_echo_normalization="total",
+    )
+    sites = fit.trace(fit.seed(model, jax.random.PRNGKey(3))).get_trace()
+    log_amp = np.asarray(sites["dlog_amp_blr"]["value"])
+    assert np.isfinite(log_amp).all()
+    assert np.exp(log_amp[0]) == 0 and np.exp(log_amp[1]) > 0
 
 
 def test_component_echo_model_builds_amplitudes_from_spectral_weights():
@@ -253,9 +277,9 @@ def test_prediction_summary_and_kls_carry_the_echoes():
 
 
 GROUP_FRACTIONS = {
-    f"f_{group}_psf_{band}": share * FRACTIONS[f"f_line_psf_{band}"]
+    f"f_broad_{group}_psf_{band}": share * FRACTIONS[f"f_broad_psf_{band}"]
     for band, shares in (("g", (0.5, 0.2, 0.2, 0.1)), ("i", (0.0, 0.0, 0.3, 0.7)))
-    for group, share in zip(fit.COMPONENT_LINE_GROUPS, shares)
+    for group, share in zip(fit.COMPONENT_BROAD_GROUP_COLUMNS, shares)
 }
 
 
@@ -306,7 +330,7 @@ def test_line_group_amplitude_is_the_weighted_sum():
     model, obj = _split_model("literature")
     sites = fit.trace(fit.seed(model, jax.random.PRNGKey(4))).get_trace()
     R = np.array([float(sites[f"resp_line_{g}"]["value"]) for g in fit.COMPONENT_LINE_GROUPS])
-    f = np.array([[obj[f"f_{g}_psf_{b}"] for b in obj["bands"]] for g in fit.COMPONENT_LINE_GROUPS])
+    f = np.array([[obj[f"f_broad_{g}_psf_{b}"] for b in obj["bands"]] for g in fit.COMPONENT_BROAD_GROUP_COLUMNS])
     expected = np.log(R @ f / np.array([obj[f"f_cont_psf_{b}"] for b in obj["bands"]]))
     np.testing.assert_allclose(
         sites["dlog_amp_blr"]["value"], expected + np.asarray(sites["delta_log_amp_line"]["value"]), rtol=1e-12)
@@ -335,9 +359,18 @@ def test_tuned_priors_are_normal_in_linear_responsivity(choice, moved):
 
 def test_line_groups_must_sum_to_the_line_fraction():
     with pytest.raises(ValueError, match="sum to"):
-        _split_model("pr34-prior", {**GROUP_FRACTIONS, "f_civ_psf_g": 0.5})
-    empty = {f"f_{g}_psf_g": 0.0 for g in (*fit.COMPONENT_LINE_GROUPS, "line")}
+        _split_model("pr34-prior", {**GROUP_FRACTIONS, "f_broad_civ_psf_g": 0.5})
+    empty = {f"f_broad_{g}_psf_g": 0.0 for g in fit.COMPONENT_BROAD_GROUP_COLUMNS}
+    empty["f_broad_psf_g"] = 0.0
     np.testing.assert_allclose(fit.component_line_group_shares(empty, ("g",))[:, 0], [0, 0, 0, 1])
+    # Legacy template columns may persist in the input but cannot supply new native shares.
+    stale = {f"f_{g}_psf_g": .025 for g in fit.COMPONENT_LINE_GROUPS}
+    stale.update(f_line_psf_g=.1, f_broad_psf_g=.1)
+    with pytest.raises(ValueError, match="group fractions"):
+        fit.component_line_group_shares(stale, ("g",))
+    fresh = {**FRACTIONS, **GROUP_FRACTIONS, **stale}
+    fresh["f_broad_psf_g"] = FRACTIONS["f_broad_psf_g"]
+    np.testing.assert_allclose(fit.component_line_group_shares(fresh, ("g",))[:, 0], [.5,.2,.2,.1])
 
 
 @pytest.mark.parametrize("choice", list(fit.TUNED_RESPONSIVITY_CHOICES))

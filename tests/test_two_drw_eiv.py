@@ -111,6 +111,7 @@ def test_two_drws_full_tables_keep_failed_audit():
         warnings.simplefilter("ignore", RuntimeWarning)
         result = eiv.integrate(example(), checks, seed=177, index=22, max_power=11)
     assert result["n_target"] == 4
+    assert result["prior_digest"] == prior().fingerprint()
     assert len(np.unique(result["starts"], axis=0)) == 4
     assert result["winner"] == np.argmin(result["loss"])
     up, down = eiv.audit(result, checks)
@@ -184,7 +185,12 @@ def test_conditional_likelihood_with_different_budgets_and_gates(monkeypatch):
             )
         )
     rows[-1]["ancestor"][:] = 0
+    with pytest.raises(ValueError, match="Mixed independent"):
+        hd.IndependentPopulationFit(sp, ids, [{**rows[0], "prior_digest":p.fingerprint()}, *rows[1:]], selection=gates)
     obj = hd.IndependentPopulationFit(sp, ids, rows, selection=gates)
+    assert obj.prior_digest == "historical-unversioned"
+    current = hd.IndependentPopulationFit(sp, ids, [{**row, "prior_digest":p.fingerprint()} for row in rows], selection=gates)
+    assert current.prior_digest == p.fingerprint()
     vals = obj.per_object(pars)[0]
     status = obj.audit(pars)
     assert len(obj.blocks) == 2 and status["lc_flagged"][-1]

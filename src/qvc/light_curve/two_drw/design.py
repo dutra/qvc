@@ -15,7 +15,7 @@ def spectral_response(continuum, line, narrow, feii, balmer, shares):
     """Combine matched PSF draws of shape (draw, 4), keeping narrow lines steady.
 
     The inputs are fractions of the same total in each draw. Shares are
-    filter-integrated template weights, with columns in GROUPS[:4] order.
+    the broad fractions within each passband, in GROUPS[:4] order.
     """
     draws = np.asarray([continuum, line, narrow, feii, balmer], float)
     shares = np.asarray(shares, float)
@@ -41,6 +41,45 @@ def spectral_response(continuum, line, narrow, feii, balmer, shares):
     scale = np.maximum(1.0, cont + lines + iron + bc)
     return (
         np.maximum(np.c_[cont, broad[:, None] * shares, iron, bc], 0.0) / scale[:, None]
+    )
+
+
+def spectral_response_from_catalog(record):
+    """Build the ugri response from one joint spectral catalog row.
+
+    Use the matched-draw broad median. Independent medians of all lines
+    and of narrow lines need not differ by that value. Host and steady
+    narrow light stay in the reference flux. Apply band calibration once
+    to this output, exactly as for the draw-level response.
+    """
+    def by_band(component):
+        try:
+            return np.array(
+                [record[f"f_{component}_psf_{band}"] for band in BANDS], dtype=float
+            )
+        except KeyError as exc:
+            raise ValueError(
+                f"Missing {exc.args[0]}. Regenerate the band fractions from the "
+                "saved joint spectral posterior."
+            ) from exc
+
+    cont, line, broad, iron, bc = (
+        by_band(name) for name in ("cont", "line", "broad", "feii", "bc")
+    )
+    groups = np.column_stack([by_band(f"broad_{name}") for name in GROUPS[:4]])
+    total = groups.sum(axis=1)
+    if (
+        not np.isfinite(groups).all()
+        or (groups < 0).any()
+        or (broad < 0).any()
+        or not np.allclose(total, broad, rtol=1e-6, atol=0)
+    ):
+        raise ValueError("Invalid broad-line fractions or inconsistent broad total")
+    shares = np.divide(
+        groups, total[:, None], out=np.zeros_like(groups), where=total[:, None] > 0
+    )
+    return spectral_response(
+        cont[None], line[None], (line - broad)[None], iron[None], bc[None], shares
     )
 
 

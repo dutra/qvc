@@ -10,7 +10,7 @@ from scipy.special import log_expit, ndtr, ndtri, log_ndtr, ndtri_exp, softmax
 from scipy.stats import qmc
 from . import sampler, refinement
 from .likelihood import Likelihood
-from .priors import INDEPENDENT
+from .priors import INDEPENDENT, require_current_prior
 import warnings
 from .fit import diagnostics, reliable
 
@@ -434,6 +434,7 @@ def _difficulty(stats):
 
 
 def _validate_previous(gp, previous, seed, schema):
+    require_current_prior(previous, gp.prior)
     if not (
         str(previous["schema"]) == schema
         and str(previous["model"]) == INDEPENDENT
@@ -585,6 +586,7 @@ def integrate(design, checks, *, seed=610726, index=None, max_power=15, previous
         model=INDEPENDENT,
         redshift=data.redshift,
         design_digest=data.fingerprint(),
+        prior_digest=gp.prior.fingerprint(),
         **gp.visit_record(z),
         index=index,
         seed=seed,
@@ -690,6 +692,7 @@ def refine_prediction(design, previous, stats, *, seed, index=None):
         object_id=data.object_id,
         redshift=data.redshift,
         design_digest=data.fingerprint(),
+        prior_digest=gp.prior.fingerprint(),
         **gp.visit_record(z),
         reference_angstrom=2500.0,
         time_unit="rest day",

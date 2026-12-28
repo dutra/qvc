@@ -13,10 +13,14 @@ from qvc.light_curve.two_drw import (
     Design,
     Likelihood,
     spectral_response,
+    spectral_response_from_catalog,
     continuum,
 )
 from qvc.light_curve.two_drw.fit import fit, save, load, diagnostics, likelihood_table
-from qvc.light_curve.two_drw.priors import FIXED, INDEPENDENT, MAG, prior
+from qvc.light_curve.two_drw.priors import (
+    FIXED, INDEPENDENT, MAG, MAX_RESPONSE, RESPONSE,
+    HISTORICAL_INDEPENDENT_PRIOR, prior,
+)
 from qvc.light_curve.two_drw.sampler import forward, law
 
 
@@ -198,6 +202,37 @@ def test_epoch_filter_and_spectrum():
         replace(data, time=data.time[::-1])
 
 
+def test_spectral_response_from_catalog():
+    rng = np.random.default_rng(101)
+    grouped = rng.uniform(0.003, 0.02, (4, 4))
+    grouped[1] = 0
+    names = ("mgii", "civ", "ciii", "other_broad")
+    row = {}
+    for band, values in zip("ugri", grouped):
+        broad = values.sum()
+        row[f"f_line_psf_{band}"] = broad + 0.07
+        row[f"f_broad_psf_{band}"] = broad
+        # The independent narrow median differs from line minus broad.
+        row[f"f_narrow_psf_{band}"] = 0.06
+        row[f"f_cont_psf_{band}"] = 0.5
+        row[f"f_bc_psf_{band}"] = 0.08
+        row[f"f_feii_psf_{band}"] = 0.03
+        for name, value in zip(names, values):
+            row[f"f_broad_{name}_psf_{band}"] = value
+    r = spectral_response_from_catalog(row)
+    np.testing.assert_allclose(r[:, 1:5], grouped)
+    np.testing.assert_allclose(r.sum(axis=1), 0.61 + grouped.sum(axis=1))
+    np.testing.assert_array_equal(r[1, 1:5], np.zeros(4))
+    key = "f_broad_civ_psf_r"
+    for wrong in (-1.0, np.nan, 0.1):
+        with pytest.raises(ValueError, match="broad"):
+            spectral_response_from_catalog({**row, key: wrong})
+    row.pop(key)
+    row["f_civ_psf_r"] = 0.04
+    with pytest.raises(ValueError, match="Regenerate"):
+        spectral_response_from_catalog(row)
+
+
 def test_prior_removal_and_ancestry():
     p = prior()
     x = p.physical(
@@ -251,11 +286,126 @@ def test_full_fit_and_schema(tmp_path, name):
     out = tmp_path / "out.npz"
     save(result, out)
     tab = load(out, model=name)
+    assert tab["prior_digest"] == prior(name).fingerprint()
     if name == FIXED:
         assert np.all(tab["lag_days"] == 68.0)
         with pytest.raises(ValueError):
             load(out)
     else:
         assert tab["lag_days"].shape == tab["responsivity"].shape == (2, 64, 6)
-        assert np.all((tab["responsivity"] > 0) & (tab["responsivity"] < 2.5))
+        assert np.all((tab["responsivity"] > 0) & (tab["responsivity"] < MAX_RESPONSE))
         assert np.ptp(tab["lag_days"][..., 0]) > 0
+
+
+def test_carbon_response_doubles_old_prior_at_entire_latent_support():
+    from scipy.special import logit
+
+    p = prior(INDEPENDENT)
+    old_median = np.array([0.45, 0.70, 0.55, 0.65, 0.35, 0.70])
+    grow = np.array([1., 2., 2., 1., 1., 1.])
+    np.testing.assert_array_equal(RESPONSE, grow*old_median)
+    np.testing.assert_array_equal(MAX_RESPONSE, grow*2.5)
+    np.testing.assert_allclose(np.exp(p.physical(p.center)[9:15]), RESPONSE, rtol=1e-15)
+    rng = np.random.default_rng(622)
+    x = np.broadcast_to(p.center, (300, len(p.center))).copy()
+    x[:, 9:15] = rng.uniform(-12., 12., size=(len(x), 6))
+    physical = p.physical(x)
+    old_u = logit(old_median/2.5) + 1.25*x[:, 9:15]
+    old_response = 2.5*expit(old_u)
+    np.testing.assert_allclose(np.exp(physical[:, 9:15]), grow*old_response, rtol=3e-15)
+    np.testing.assert_allclose(
+        p.derivative(x, physical)[:, 9:15],
+        1.25*(1-old_response/2.5),
+        atol=2e-15, rtol=1e-9,
+    )
+    # Stable logit maps retain the same log-responsivity Jacobian and
+    # unchanged limits for all non-carbon groups.
+    assert np.all(np.exp(physical[:, 9:15]) <= MAX_RESPONSE)
+    assert prior(FIXED).physical(prior(FIXED).center).shape == (6,)
+
+
+def test_carbon_prior_likelihood_gradient_matches_old_prior_double_design(monkeypatch):
+    from scipy.special import logit
+
+    data = example()
+    gp_new = Likelihood(data, INDEPENDENT)
+    doubled = data.response.copy()
+    doubled[:, 2:4] *= 2.0
+    gp_equivalent = Likelihood(replace(data, response=doubled), INDEPENDENT)
+    p = gp_new.prior
+    old_median = np.array([0.45, 0.70, 0.55, 0.65, 0.35, 0.70])
+    for latent in (np.zeros(26), np.random.default_rng(109).normal(size=26)*.6):
+        u = p.center + p.root@latent
+        x_new = p.physical(u)
+        x_old = x_new.copy()
+        old_logit = logit(old_median/2.5) + 1.25*u[9:15]
+        x_old[9:15] = np.log(2.5) - np.logaddexp(0., -old_logit)
+        np.testing.assert_allclose(x_new[10:12]-x_old[10:12], np.log(2.), atol=1e-15)
+        np.testing.assert_array_equal(x_new[:9],x_old[:9])
+        np.testing.assert_array_equal(x_new[15:],x_old[15:])
+        value_new, gradient_new = gp_new.value(u, True)
+        value_old, gradient_old = gp_equivalent.cost(x_old, True)
+        old_derivative = p.derivative(u, x_new)
+        old_derivative[9:15] = 1.25*(1.-np.exp(x_old[9:15])/2.5)
+        np.testing.assert_allclose(value_new, value_old, atol=2e-10)
+        np.testing.assert_allclose(gradient_new, gradient_old*old_derivative, atol=2e-8, rtol=2e-8)
+        np.testing.assert_allclose(gp_new.log_target(x_new), gp_equivalent.log_target(x_old), atol=2e-10)
+        np.testing.assert_allclose(gp_new.cost(x_old), dense(data, x_old, False)[0], atol=2e-9)
+        # The physical input is interpreted directly, even when it came
+        # from a historical fit. Only the latent prior mapping was changed.
+        np.testing.assert_array_equal(data.response, gp_new.design.response)
+
+    # The standalone expected-information factor also changes through its
+    # nominal response prior. Reproduce the historical doubled-design
+    # sensitivity with the historical prior, including this factor.
+    from qvc.light_curve.two_drw import priors as prior_module
+
+    info_points = np.tile(x_new, (3, 1))
+    info_points[:, 0] += [-.1, 0., .1]
+    expected_information = gp_new.log_jeffreys(info_points)
+    monkeypatch.setattr(prior_module, "RESPONSE", old_median)
+    monkeypatch.setattr(prior_module, "MAX_RESPONSE", np.full(6, 2.5))
+    np.testing.assert_allclose(
+        gp_equivalent.log_jeffreys(info_points), expected_information,
+        atol=1e-9, rtol=1e-9,
+    )
+
+
+def test_historical_physical_archive_and_latent_only_rejection(tmp_path):
+    p = prior()
+    path = tmp_path / "historical.npz"
+    physical = np.array([[[.45,.7,.55,.65,.35,.70]]])
+    latent = np.ones((4, 26))
+    metadata = dict(schema="qvc.two-drw.v1", model=p.name, modes=latent, starts=latent)
+    np.savez(path, **metadata, responsivity=physical)
+    readback = load(path)
+    assert readback["prior_digest"] == HISTORICAL_INDEPENDENT_PRIOR
+    np.testing.assert_array_equal(readback["responsivity"], physical)
+    assert "modes" not in readback and "starts" not in readback
+    with np.load(path) as original:
+        np.testing.assert_array_equal(original["modes"], latent)
+    np.savez(path, **metadata)
+    with pytest.raises(ValueError, match="prior differs"):
+        load(path)
+    np.savez(path, **metadata, prior_digest="")
+    with pytest.raises(ValueError, match="Invalid two-DRW prior digest"):
+        load(path)
+    np.savez(path, **metadata, prior_digest=p.fingerprint())
+    np.testing.assert_array_equal(load(path)["modes"], latent)
+    fixed = prior(FIXED)
+    np.savez(path, schema="qvc.two-drw.v1", model=FIXED, modes=np.zeros((4,6)))
+    assert load(path,model=FIXED)["prior_digest"] == fixed.fingerprint()
+
+
+def test_prior_stamp_changes_with_response_law_and_does_not_affect_design(monkeypatch):
+    import qvc.light_curve.two_drw.priors as priors
+
+    design = example()
+    data_digest = design.fingerprint()
+    independent = prior().fingerprint()
+    fixed = prior(FIXED).fingerprint()
+    monkeypatch.setattr(priors, "RESPONSE", np.array([.45,.70,.55,.65,.35,.70]))
+    monkeypatch.setattr(priors, "MAX_RESPONSE", np.full(6, 2.5))
+    assert prior().fingerprint() != independent
+    assert prior(FIXED).fingerprint() == fixed
+    assert design.fingerprint() == data_digest

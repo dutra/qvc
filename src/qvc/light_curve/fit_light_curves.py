@@ -3233,7 +3233,6 @@ COMPONENT_ECHO_NORMALIZATIONS = ("total", "agn", "continuum")
 # It absorbs errors in the spectral fractions and the different epoch and
 # aperture of the spectrum.
 COMPONENT_LINE_BAND_SCATTER = 0.3
-COMPONENT_ECHO_MIN_WEIGHT = 1e-6
 # Responsivity priors (median, natural-log width). The medians follow the
 # band-amplitude dilution fit (scripts/plot_band_amplitude_dilution.py).
 COMPONENT_RESPONSIVITY_PRIORS = {
@@ -3279,7 +3278,10 @@ def component_echo_weights(source, bands, *, normalization="total"):
     curve is normalized by its own mean flux, which is the total flux, the
     variable-AGN flux (``--psf-fraction agn`` subtraction) or the continuum
     flux (``--psf-fraction continuum`` subtraction). The weight of component c
-    in band b is ``f_c,b / f_norm,b``.
+    in band b is ``f_c,b / f_norm,b``. For discrete lines use only the
+    broad share. The host and narrow emission contribute no echo. When the
+    data have already had constant flux subtracted, divide by the retained
+    fraction exactly once.
     """
 
     if normalization not in COMPONENT_ECHO_NORMALIZATIONS:
@@ -3299,7 +3301,8 @@ def component_echo_weights(source, bands, *, normalization="total"):
                 missing.append(f"{denominator_prefix}{band}")
                 continue
         for name in COMPONENT_ECHO_NAMES:
-            key = f"f_{name}_psf_{band}"
+            component = "broad" if name == "line" else name
+            key = f"f_{component}_psf_{band}"
             value = float(source.get(key, np.nan))
             if not np.isfinite(value):
                 missing.append(key)
@@ -3307,15 +3310,17 @@ def component_echo_weights(source, bands, *, normalization="total"):
             weights[name][index] = max(value, 0.0) / denominator
     if missing:
         raise ValueError(
-            "Component echoes need finite spectral PSF fractions; missing or invalid: "
-            + ", ".join(missing)
+            "Component echoes need finite spectral PSF fractions. Regenerate missing broad "
+            "fractions from paired spectral draws. Missing or invalid: " + ", ".join(missing)
         )
     return weights
 
 
 # Separate responsivities per line group (--component-echo-split-lines). The
-# group shares come from f_<group>_psf_<band> columns that sum to f_line_psf_<band>.
+# Native broad-family columns partition the matched posterior broad budget.
+# Keep the existing model names (lineother) for latent responsivity sites.
 COMPONENT_LINE_GROUPS = ("mgii", "civ", "ciii", "lineother")
+COMPONENT_BROAD_GROUP_COLUMNS = ("mgii", "civ", "ciii", "other_broad")
 # Literature line responsivities (center, width) in linear R, truncated to 0-1:
 # docs/notes/line_responsivity_literature.md, as tabulated in resp_nested_priors.csv.
 LITERATURE_LINE_RESPONSIVITY_PRIORS = {
@@ -3354,7 +3359,6 @@ TUNED_RESPONSIVITY_INVERSE_CDF_CHOICES = ("tuned-exact", "tuned-file")
 # built-in centers: load_tuned_responsivity_centers registers them, and using it before fails.
 TUNED_FILE_CHOICE = "tuned-file"
 COMPONENT_LINE_GROUP_PRIORS = ("pr34-prior", "literature", *TUNED_RESPONSIVITY_CHOICES)
-COMPONENT_LINE_GROUP_SUM_TOLERANCE = 1e-6
 
 
 def literature_line_responsivity_prior(group):
@@ -3396,23 +3400,23 @@ def sample_tuned_responsivity(component, choice):
 
 
 def component_line_group_shares(source, bands):
-    """Return each line group's share of the band's line fraction, shape (group, band).
+    """Return each native group's share of the band's broad fraction, shape (group, band).
 
     The shares of a band sum to one. A band without line flux is assigned to
-    the last group ("lineother"), where its weight is the PR's minimum weight.
+    the last group ("lineother"). Its total broad-line amplitude is zero.
     """
 
     shares = np.zeros((len(COMPONENT_LINE_GROUPS), len(bands)), dtype=float)
     for index, band in enumerate(bands):
         groups = np.array(
-            [float(source.get(f"f_{group}_psf_{band}", np.nan)) for group in COMPONENT_LINE_GROUPS]
+            [float(source.get(f"f_broad_{group}_psf_{band}", np.nan)) for group in COMPONENT_BROAD_GROUP_COLUMNS]
         )
-        line = float(source.get(f"f_line_psf_{band}", np.nan))
-        if not np.all(np.isfinite(groups)) or np.any(groups < 0.0) or not np.isfinite(line):
+        line = float(source.get(f"f_broad_psf_{band}", np.nan))
+        if not np.all(np.isfinite(groups)) or np.any(groups < 0.0) or not np.isfinite(line) or line < 0.:
             raise ValueError(f"Split line echoes need finite, non-negative group fractions in band {band}.")
-        if abs(groups.sum() - line) > COMPONENT_LINE_GROUP_SUM_TOLERANCE:
+        if not np.isclose(groups.sum(), line, rtol=1e-6, atol=0.):
             raise ValueError(
-                f"Line-group fractions sum to {groups.sum():.6g}, not f_line_psf_{band} = {line:.6g}."
+                f"Broad-group fractions sum to {groups.sum():.6g}, not f_broad_psf_{band} = {line:.6g}."
             )
         if groups.sum() > 0.0:
             shares[:, index] = groups / groups.sum()
@@ -3594,9 +3598,10 @@ def sample_flux_line_latent_params(
             log_resp_line = numpyro.sample("log_resp_line", log_responsivity_prior("line"))
         else:
             log_resp_line = sample_line_group_log_responsivity(line_group_shares, line_group_prior)
-        log_line_weight = jnp.log(
-            jnp.maximum(jnp.asarray(line_echo_weights, dtype=float), COMPONENT_ECHO_MIN_WEIGHT)
-        )
+        weight = jnp.asarray(line_echo_weights, dtype=float)
+        # A narrow-only band has zero echo. Use the finite sentinel used for
+        # disabled echoes elsewhere so exp(log amplitude) underflows to zero.
+        log_line_weight = jnp.where(weight > 0., jnp.log(jnp.where(weight > 0., weight, 1.)), -1.e9)
 
     if disable_lag_blr or disable_lag_bc:
         dlog_amp_bc = None
@@ -6469,7 +6474,7 @@ def main():
             "is 'tuned' with the Fe II center at 0.6, 'tuned-feii-mgii' also has Mg II at 0.45; 'tuned-exact' "
             "is 'tuned' with R sampled by inverse CDF, so that the Laplace fit keeps the exact prior; "
             "'tuned-file' is 'tuned-exact' with the centers of --component-echo-centers-file. Requires "
-            "f_{mgii,civ,ciii,lineother}_psf_<band> columns. Off by default."
+            "f_broad_{mgii,civ,ciii,other_broad}_psf_<band> columns. Off by default."
         ),
     )
     parser.add_argument(

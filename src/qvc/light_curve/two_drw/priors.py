@@ -1,6 +1,7 @@
 """Interim coordinates, their Jacobian and rest-frame continuum summaries."""
 
 from dataclasses import dataclass
+import hashlib
 
 import numpy as np
 from scipy.special import expit, logit, ndtr, ndtri
@@ -12,8 +13,12 @@ MODELS = (INDEPENDENT, FIXED)
 LN10 = np.log(10.0)
 MAG = 2.5 / LN10
 LAGS = np.array([165.0, 105.0, 85.0, 95.0, 135.0, 50.0])
-RESPONSE = np.array([0.45, 0.70, 0.55, 0.65, 0.35, 0.70])
-MAX_RESPONSE = 2.5
+# Default C IV/C III] response prior. Double both the median and
+# ceiling so every latent coordinate maps to exactly twice its old response.
+RESPONSE = np.array([0.45, 1.40, 1.10, 0.65, 0.35, 0.70])
+MAX_RESPONSE = np.array([2.5, 5.0, 5.0, 2.5, 2.5, 2.5])
+RESPONSE_LOGIT_WIDTH = 1.25
+HISTORICAL_INDEPENDENT_PRIOR = "historical-unversioned"
 MEAN_CHOL = np.linalg.cholesky(np.eye(4) * 0.14**2 + 0.20**2)
 
 
@@ -62,7 +67,7 @@ class Prior:
             self.cdf_lower + self.cdf_width * ndtr((y[..., idx] - mid) / sd)
         )
         if not self.fixed:
-            u = logit(RESPONSE / MAX_RESPONSE) + 1.25 * y[..., 9:15]
+            u = logit(RESPONSE / MAX_RESPONSE) + RESPONSE_LOGIT_WIDTH * y[..., 9:15]
             y[..., 9:15] = np.log(MAX_RESPONSE) - np.logaddexp(0.0, -u)
         return y
 
@@ -76,8 +81,29 @@ class Prior:
             * (((physical[..., idx] - mu) / sd) ** 2 - ((x[..., idx] - mu) / sd) ** 2)
         )
         if not self.fixed:
-            out[..., 9:15] = 1.25 * (1.0 - np.exp(physical[..., 9:15]) / MAX_RESPONSE)
+            out[..., 9:15] = RESPONSE_LOGIT_WIDTH * (
+                1.0 - np.exp(physical[..., 9:15]) / MAX_RESPONSE
+            )
         return out
+
+    def fingerprint(self):
+        """Identify the latent-to-physical map, independently of data identity."""
+        digest = hashlib.sha256(b"qvc.two-drw-prior.v1")
+        digest.update(self.name.encode())
+        terms = (
+            ("center", self.center), ("root", self.root),
+            ("bounded", self.bounded), ("bounds", self.bounds),
+        )
+        if not self.fixed:
+            terms += (
+                ("response", RESPONSE), ("response_max", MAX_RESPONSE),
+                ("response_logit_width", RESPONSE_LOGIT_WIDTH),
+            )
+        for name, values in terms:
+            array = np.asarray(values, dtype="<f8")
+            digest.update(f"{name}:{array.shape}:".encode())
+            digest.update(array.tobytes())
+        return digest.hexdigest()
 
     def coordinates(self, p):
         return (p[..., :3] - self.pivot) / self.units
@@ -134,6 +160,37 @@ def prior(name=DEFAULT_MODEL):
     root[20:24, 20:24] = MEAN_CHOL
     bounds = np.log([[0.005, 3.0] + [1.0] * 6, [0.8, 10000.0] + [3000.0] * 6])
     return Prior(name, z, root, np.r_[0, 1, 3:9], bounds)
+
+
+def stored_prior_digest(record, name=DEFAULT_MODEL):
+    """Read the recorded prior identity without reinterpreting physical values.
+
+    Independent records written before fingerprinting are explicitly
+    historical. The unchanged fixed model can use its original archives.
+    """
+    if name not in MODELS:
+        raise ValueError(f"unknown two-DRW model {name}")
+    if "prior_digest" not in record:
+        return HISTORICAL_INDEPENDENT_PRIOR if name == INDEPENDENT else prior(name).fingerprint()
+    value = np.asarray(record["prior_digest"])
+    if value.shape != ():
+        raise ValueError("Invalid two-DRW prior digest")
+    digest = str(value)
+    if digest == HISTORICAL_INDEPENDENT_PRIOR and name == INDEPENDENT:
+        return digest
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ValueError("Invalid two-DRW prior digest")
+    return digest
+
+
+def require_current_prior(record, p):
+    """Reject stale latent coordinates or a continuation using stale integrals."""
+    if stored_prior_digest(record, p.name) != p.fingerprint():
+        raise ValueError(
+            "Previous two-DRW prior differs from the active prior. "
+            "Regenerate the complete independent fit and integration tables "
+            "before resuming or evaluating stored latent modes."
+        )
 
 
 def continuum(p, name=DEFAULT_MODEL):
