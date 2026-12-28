@@ -93,6 +93,83 @@ class Guide:
         return q, self.log_density(q) - mass
 
 
+def guide_overlap(mean, cov, guide_mean, guide_cov):
+    """Bhattacharyya coefficient of normalized Gaussian distributions.
+
+    Leading dimensions broadcast; the final two covariance axes describe
+    the same coordinates as the final mean axis.
+    """
+    mean, cov, guide_mean, guide_cov = map(
+        lambda a: np.asarray(a, dtype=float), (mean, cov, guide_mean, guide_cov)
+    )
+    delta = mean - guide_mean
+    mid = (cov + guide_cov) / 2
+    logdet = lambda a: 2 * np.log(
+        np.diagonal(np.linalg.cholesky(a), axis1=-2, axis2=-1)
+    ).sum(axis=-1)
+    offset = np.linalg.solve(np.linalg.cholesky(mid), delta[..., None])[..., 0]
+    log_affinity = (.25 * (logdet(cov) + logdet(guide_cov))
+                    - .5 * logdet(mid) - .125 * np.sum(offset**2, axis=-1))
+    return np.exp(np.minimum(log_affinity, 0.))
+
+
+def defensive_guide(refs, scale=1.10):
+    """Widen the LC envelope to bound each training-population density ratio.
+
+    The full-space bound is conservative for the bounded physical domain.
+    A missed target warns and retains the best finite tested candidate.
+    """
+    refs = tuple(refs)
+    guide = Guide.envelope(refs, scale)
+    L = guide.factor
+    W = np.linalg.inv(L)
+    means = (np.stack([r.mean for r in refs]) - guide.mean) @ W.T
+    covs = W @ np.stack([r.covariance for r in refs]) @ W.T
+    covs = (covs + covs.swapaxes(-1, -2)) / 2
+    logdet = np.linalg.slogdet(covs)[1]
+    base = np.eye(3)
+    target = np.log(16.)
+
+    def bound(covariance):
+        gap = covariance - covs
+        values = np.linalg.eigvalsh(gap)
+        if np.any(values[..., 0] <= 1e-10):
+            return np.inf
+        offset = np.linalg.solve(gap, means[..., None])[..., 0]
+        d2 = np.sum(means * offset, axis=-1)
+        return float(np.max(.5 * (np.linalg.slogdet(covariance)[1] - logdet + d2)))
+
+    if bound(base) <= target:
+        return guide
+
+    # A PSD positive-part addition preserves every previous domination.
+    for cov in covs:
+        vals, U = np.linalg.eigh(cov - base)
+        base += (U * np.maximum(vals, 0.)) @ U.T
+
+    best_score = np.inf
+    best = None
+    # A finite, conservative search over small matrices in envelope units.
+    # Broadening need not monotonically improve the determinant penalty.
+    for factor in np.geomspace(1.0001, 32., 65):
+        candidate = factor * base
+        score = bound(candidate)
+        if score < best_score:
+            best_score, best = score, candidate
+        if score <= target:
+            break
+    if best is None:
+        raise ArithmeticError("Unable to construct a finite LC guide coverage bound")
+    if best_score > target:
+        warnings.warn(
+            f"LC guide training-anchor log density-ratio bound {best_score:.3g} "
+            f"exceeds log(16)={target:.3g}; retaining finite candidate",
+            RuntimeWarning, stacklevel=2,
+        )
+    covariance = L @ best @ L.T
+    return Guide(guide.mean, (covariance + covariance.T) / 2)
+
+
 class Guided:
     """Replace the interim density in the SMC target, once, at fixed guide."""
 
@@ -272,6 +349,8 @@ class Check:
 
     population: Guide
     log_pass: object = None
+    # Set by the final population audit for unsafe guide or stream coverage.
+    refresh_lc: bool = False
 
     def density(self, nodes, side):
         q = nodes[..., :3]
@@ -432,13 +511,13 @@ def integrate(design, checks, *, seed=610726, index=None, max_power=15, previous
     if previous is not None:
         _validate_previous(gp, previous, seed, "qvc.two-drw.eiv.v1")
     refs = [c.population for c in checks]
-    guide = Guide.envelope(refs, 1.10)
     target_guide = Guide.envelope(refs, 1.12)
     if previous is not None:
         old_up, old_down = audit(previous, checks)
         # The two expectations have independent numerical designs. A rare
         # targeting contrast does not require another light-curve fit.
-        if all(map(reliable, old_up)) and not all(map(reliable, old_down)):
+        if (not any(c.refresh_lc for c in checks)
+                and all(map(reliable, old_up)) and not all(map(reliable, old_down))):
             tw = min(
                 max_power,
                 max(_budget(old_down, "targeting"), int(previous["target_power"]) + 1),
@@ -455,6 +534,7 @@ def integrate(design, checks, *, seed=610726, index=None, max_power=15, previous
                 **_report_targeting(gp, target_guide, seed, index, tw),
             )
             return _assess(refreshed, checks)
+    guide = defensive_guide(refs)
     guided = Guided(gp, guide)
     z, C, meta = _search(guided)
     a, ancestry = _up(guided, z, C, index, seed, 10)

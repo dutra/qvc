@@ -13,10 +13,11 @@ import jax.numpy as jnp
 import numpy as np
 
 from qvc.light_curve.two_drw.fit import diagnostics, reliable
-from qvc.light_curve.two_drw.integration import Check, Guide
+from qvc.light_curve.two_drw.integration import Check, Guide, guide_overlap
 from qvc.light_curve.two_drw.priors import INDEPENDENT, prior
 from .conditional_population import ConditionalPopulationFit, population_moments
 from .quality_cuts import log_selection, stratified_draws
+from .population_influence import diagnose_influence
 
 
 @dataclass(frozen=True)
@@ -164,8 +165,14 @@ class IndependentPopulationFit(ConditionalPopulationFit):
         ):
             raise ValueError("Supply one Selection or None per object")
         groups = defaultdict(list)
+        self._guides = []
         for i, r in enumerate(rows):
             _check_row(r, self.object_ids[i], spectra.z[i])
+            try:
+                guide = Guide(r["guide_mean"], r["guide_covariance"])
+            except (KeyError, ValueError, TypeError, np.linalg.LinAlgError):
+                guide = None
+            self._guides.append(guide)
             groups[r["lc_nodes"].shape[1], r["target_nodes"].shape[1]].append(i)
         self.blocks = []
         self._rows = []
@@ -219,6 +226,83 @@ class IndependentPopulationFit(ConditionalPopulationFit):
             integration_ok=not flagged.any(),
         )
 
+    def review(self, result):
+        """Review final support, leverage and numerical sensitivity without changing the fit."""
+        p = result["p"]
+        arr = self.spectra.arrays()
+        mean, cov, *_ = population_moments(p, arr)
+        overlap = np.full(len(self.object_ids), np.nan)
+        known = np.flatnonzero([g is not None for g in self._guides])
+        if len(known):
+            guides = [self._guides[i] for i in known]
+            try:
+                overlap[known] = guide_overlap(
+                    mean[known], cov[known],
+                    np.stack([g.mean for g in guides]),
+                    np.stack([g.covariance for g in guides]),
+                )
+            except np.linalg.LinAlgError:
+                # A single bad factorization should not invalidate other rows.
+                for i, guide in zip(known, guides, strict=True):
+                    try:
+                        overlap[i] = guide_overlap(mean[i], cov[i], guide.mean, guide.covariance)
+                    except np.linalg.LinAlgError:
+                        continue
+        missing = ~np.isfinite(overlap)
+        poor_overlap = overlap < .50
+
+        influence = diagnose_influence(
+            p, arr, ((i, up, down) for i, (_, up, down) in zip(self._rows, self.blocks))
+        )
+        sigma = influence["omega_sigma"]
+        valid = influence["influence_valid"]
+        deletion = influence["omega_delete"]
+        error = influence["lc_omega_error"] + influence["target_omega_error"]
+        high_influence = np.zeros(len(self.object_ids), dtype=bool)
+        numerical_risk = high_influence.copy()
+        if valid:
+            # Review thresholds in Omega_m units. These do not enter the
+            # likelihood or remove data. High leverage can be physical.
+            high_influence = abs(deletion) > min(.05, .2 * sigma)
+            numerical_risk = error > min(.01, .05 * sigma)
+        optimizer_ok = (
+            result.get("agree", 0) >= 2
+            and result["starts"][result["best"]]["converged"]
+        )
+
+        def warn_rows(mask, message):
+            if mask.any():
+                ids = self.object_ids[mask]
+                preview = ", ".join(map(str, ids[:8]))
+                suffix = ", ..." if len(ids) > 8 else ""
+                warnings.warn(
+                    f"{message} for {len(ids)} AGNs (IDs {preview}{suffix}).",
+                    RuntimeWarning,
+                )
+
+        warn_rows(poor_overlap, "Population guide overlap BC < 0.50")
+        warn_rows(missing, "Population guide history unavailable or overlap could not be computed")
+        warn_rows(high_influence, "High Omega_m deletion influence (review leverage)")
+        warn_rows(numerical_risk, "Large Omega_m integration stream sensitivity")
+        all_rows = np.ones(len(self.object_ids), dtype=bool)
+        if not valid:
+            warn_rows(all_rows, f"Population influence unavailable: {influence['influence_note']}")
+        if not optimizer_ok:
+            warn_rows(all_rows, "Population optimizer starts disagree or winning start did not converge")
+
+        review_flagged = result["flagged"] | missing | poor_overlap | high_influence | numerical_risk
+        return dict(
+            **influence,
+            guide_overlap=overlap,
+            guide_unknown=missing,
+            guide_flagged=poor_overlap,
+            high_influence=high_influence,
+            numerical_risk=numerical_risk,
+            optimizer_ok=optimizer_ok,
+            review_flagged=review_flagged,
+            provisional=bool(review_flagged.any() or not valid or not optimizer_ok),
+        )
+
     def fit(self, starts, tolerance=1.0e-3):
         result = super().fit(starts, tolerance)
         result.update(self.audit(result["p"]))
@@ -229,6 +313,7 @@ class IndependentPopulationFit(ConditionalPopulationFit):
                 f"{result['target_flagged'].sum()} targeting). Reintegrate flagged rows and refit.",
                 RuntimeWarning,
             )
+        result.update(self.review(result))
         return result
 
 
@@ -325,6 +410,7 @@ def fit_samples(
             )
         )
     calibrated = all(t["integration_ok"] for t in result["training"])
+    training_provisional = any(t.get("provisional", not t["integration_ok"]) for t in result["training"])
     for name, cuts in samples.items():
         gates = qc.fit_gates(cuts, x, projections, fold)
         result["gates"][name] = gates
@@ -335,6 +421,8 @@ def fit_samples(
         fit = solve(retained, selection)
         fit.update(own_integration_ok=fit["integration_ok"], training_ok=calibrated)
         fit["integration_ok"] &= calibrated
+        fit.update(training_provisional=training_provisional,
+                   provisional=fit.get("provisional", not fit["integration_ok"]) or training_provisional)
         result["fits"][name] = fit
         if standalone is not None:
             result["predictions"][name] = prediction_audit(
@@ -344,13 +432,23 @@ def fit_samples(
 
 
 def refinement_checks(runs, spectra, object_ids):
-    """Collect target densities for flagged objects across all fits and training folds."""
+    """Collect numerical failures across all fits and training folds.
+
+    Include the target in every sample that uses the object. Leverage alone
+    warrants scientific review, not a change to its numerical integration.
+    """
     ids = np.asarray(object_ids)
     if len(spectra.z) != len(ids) or len(set(ids)) != len(ids):
         raise ValueError("Expected the whole parent sample in spectral order")
     flagged = set()
+    refresh = set()
     for fit in [*runs["fits"].values(), *runs["training"]]:
         flagged.update(fit["object_id"][fit["flagged"]])
+        # Older summaries have only the original integration audit.
+        for key in ("guide_flagged", "guide_unknown", "numerical_risk"):
+            if key in fit:
+                refresh.update(fit["object_id"][fit[key]])
+    flagged.update(refresh)
     out = defaultdict(list)
 
     def include(fit, indices, selection=None):
@@ -365,6 +463,9 @@ def refinement_checks(runs, spectra, object_ids):
             selection=None if selection is None else [selection(k) for k in chosen],
         )
         for k, item in zip(chosen, checks, strict=True):
+            if ids[k] in refresh:
+                # Do not reuse a suspect numerator during a targeting replay.
+                item = tuple(Check(c.population, c.log_pass, refresh_lc=True) for c in item)
             out[int(ids[k])].extend(item)
 
     for name, fit in runs["fits"].items():

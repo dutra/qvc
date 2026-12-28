@@ -476,3 +476,15 @@ def test_only_failed_targeting_is_replaced(monkeypatch):
     assert result["target_stats"][0, 1] > down[0, 1]
     with pytest.raises(ValueError, match="fresh seed"):
         eiv.integrate(data, checks, previous=result, seed=8162)
+
+    # The final fit can also uncover missed proposal support, even when
+    # both light-curve streams agree. Targeting-only replay is then unsafe.
+    class FreshSearch(Exception):
+        pass
+
+    def reached_search(*args):
+        raise FreshSearch
+
+    monkeypatch.setattr(eiv, "_search", reached_search)
+    with pytest.raises(FreshSearch):
+        eiv.integrate(data, [eiv.Check(g, refresh_lc=True)], seed=9237, previous=pilot)
