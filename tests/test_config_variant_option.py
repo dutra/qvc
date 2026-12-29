@@ -69,9 +69,14 @@ def test_default_full_response(tmp_path):
     np.testing.assert_allclose([size.loc, size.scale], [np.log(0.607), 0.25 * np.log(10.0)], atol=0.01)  # z = 1
     assert cfg.agn.narrow_line_spatial == "point_like"
     assert cfg.agn.balmer_velocity_sigma_high == 0.3
-    assert (cfg.agn.balmer_continuum_ratio_limit, cfg.agn.balmer_continuum_ratio_sigma) == (0.3, 0.35)
+    assert (cfg.agn.balmer_continuum_ratio_limit, cfg.agn.balmer_continuum_ratio_sigma) == (None, 0.35)
+    assert cfg.galaxy.stellar_escaping_uv_specific_rate_scale_gyr_inv == pytest.approx(.30)
+    assert cfg.galaxy.stellar_to_nuclear_disk_uv_ratio_scale == pytest.approx(.25)
     slope, hot = cfg.prior_config.agn.pl_slope, cfg.prior_config.agn.log_hot_lam
-    np.testing.assert_allclose([slope.loc, slope.scale_low, slope.scale_high], [-2.33, 0.15, 0.30])
+    assert isinstance(slope.base_dist, joint.dist.Normal)
+    np.testing.assert_allclose([slope.base_dist.loc, slope.base_dist.scale, slope.low, slope.high], [-2.33, 0.30, -2.7, -1.0])
+    np.testing.assert_array_equal(slope.support(np.array([-2.8, -2.33, -0.9])), [False, True, False])
+    assert np.isfinite(slope.log_prob(-2.33))
     assert cfg.prior_config.agn.hot_lam is None
     np.testing.assert_allclose([hot.loc, hot.scale_low, hot.scale_high], [np.log(2.0), 0.15, 0.35])
     mass = cfg.prior_config.stellar_mass
@@ -137,8 +142,14 @@ def test_balmer_and_narrow_line_options_are_kept_by_saved_fits(tmp_path):
     """A saved fit restores its own options; one saved before them keeps the old treatment."""
     from jaxsedfit.config import fit_config_from_mapping, serialize_config
 
-    saved = serialize_config(_build(tmp_path)[0])
+    cfg = _build(tmp_path)[0]
     names = ("narrow_line_spatial", "balmer_velocity_sigma_high", "balmer_continuum_ratio_limit")
+    default = fit_config_from_mapping(serialize_config(cfg))
+    assert [getattr(default.agn, n) for n in names] == ["point_like", 0.3, None]
+    # A saved explicit research setting must survive even when the current
+    # production default leaves the Balmer strength uncapped.
+    cfg.agn.balmer_continuum_ratio_limit = 0.3
+    saved = serialize_config(cfg)
     assert [getattr(fit_config_from_mapping(saved).agn, n) for n in names] == ["point_like", 0.3, 0.3]
     for name in (*names, "balmer_continuum_ratio_sigma"):
         del saved["agn"][name]
@@ -499,3 +510,13 @@ def test_launcher_pjrt_nproc_exported_only_when_given(tmp_path):
 def test_launcher_refuses_a_pool_that_would_deadlock(tmp_path):
     _, _, result = _launch(tmp_path, "--nuts-chains", "4", "--cpus-per-task", "4", "--pjrt-nproc", "4")
     assert result.returncode != 0 and "deadlock" in result.stderr
+
+
+@pytest.mark.parametrize("field", ["galaxy.stellar_escaping_uv_specific_rate_scale_gyr_inv",
+                                   "galaxy.stellar_to_nuclear_disk_uv_ratio_scale"])
+def test_explicit_research_variant_may_override_new_default_uv_priors(tmp_path, field):
+    mapping = {"set": {field: .4}}
+    path = tmp_path / "override_uv.json"
+    path.write_text(json.dumps(mapping))
+    cfg = joint.apply_config_variant(_build(tmp_path)[0], joint.load_config_variant(path))
+    assert getattr(cfg.galaxy, field.split(".")[-1]) == pytest.approx(.4)

@@ -1570,9 +1570,6 @@ def add_qvc_psf_photometry(rec, phot):
 # Prior on the host half-light radius of every new fit: normal in log10(R / kpc).
 HOST_SIZE_PRIOR_KPC = 5.0
 HOST_SIZE_PRIOR_SIGMA_DEX = 0.25
-# Prior on the total host stellar mass of every new fit: normal in log10(M* / Msun), no limits.
-HOST_MASS_PRIOR_LOG_MSUN = 10.8
-HOST_MASS_PRIOR_SIGMA_DEX = 0.5
 
 
 def host_size_prior(redshift):
@@ -1726,6 +1723,8 @@ def build_joint_config(
             fit_host_kinematics=True,
             extend_dust=True,
             extended_dust_max=1.0,
+            stellar_escaping_uv_specific_rate_scale_gyr_inv=0.30,
+            stellar_to_nuclear_disk_uv_ratio_scale=0.25,
         ),
         agn=AGNConfig(
             agn_type=1,
@@ -1781,7 +1780,7 @@ def build_joint_config(
         ),
     )
     # Common to every newly built QVC fit. Saved bundles restore their own config.
-    config.prior_config.agn.pl_slope = SplitNormal(-2.33, 0.15, 0.30)  # narrower on the blue side, no limits
+    config.prior_config.agn.pl_slope = dist.TruncatedNormal(-2.33, 0.30, low=-2.7, high=-1.0)
     # Hot dust peak in micron: narrower toward short wavelengths, where the component would
     # otherwise replace Balmer continuum or starlight. No limits.
     config.prior_config.agn.hot_lam = None
@@ -1795,13 +1794,14 @@ def build_joint_config(
     config.galaxy.psf_host_response = "gaussian_fit"
     # Narrow lines as a point source: captured like the nucleus, not like the host.
     config.agn.narrow_line_spatial = "point_like"
-    # Balmer continuum: velocity prior of width 0.4 below and 0.3 above its center (in ln, no limit),
-    # and a soft limit at 0.3 times the disk flux at rest 3000 Angstrom.
+    # Balmer continuum: velocity prior width 0.4 below and 0.3 above its center (in ln).
+    # The tested HostUV model leaves its strength to the native prior.
     config.agn.balmer_velocity_sigma_high = 0.3
-    config.agn.balmer_continuum_ratio_limit = 0.3
+    config.agn.balmer_continuum_ratio_limit = None
     config.agn.balmer_continuum_ratio_sigma = 0.35
     config.prior_config.likelihood.log_host_capture_scale_arcsec = host_size_prior(rec["z"])
-    config.prior_config.stellar_mass = dist.Normal(HOST_MASS_PRIOR_LOG_MSUN, HOST_MASS_PRIOR_SIGMA_DEX)
+    # Log10 surviving stellar mass in solar units.
+    config.prior_config.stellar_mass = dist.Normal(10.8, 0.5)
     config.galaxy.host_sfh_model = "delayed_burst"
     config.prior_config.host.log_sfh_burst_age_gyr = dist.Uniform(
         np.log(0.01), np.log(0.5)
@@ -1841,7 +1841,7 @@ def predict_catalog_posterior(fitter, *, kind, **prediction_kwargs):
     columns and exact bent-disk physical parameters from compact resume bundles,
     including log-parameterized configurations.
     """
-    required = M2500_POSTERIOR_SITES
+    required = M2500_POSTERIOR_SITES + (BROAD_GROUP_PHOTOMETRY_SITE,)
     agn = getattr(getattr(fitter, "config", None), "agn", None)
     if not getattr(agn, "host_screen_on_agn", True):
         required += ("ebv_gal_on_disk",)
@@ -3202,6 +3202,10 @@ def write_joint_fit_results_hdf5(path, rows, *, provenance=None):
                 },
                 **{
                     name: pd.Series(dtype=float)
+                    for name in empty_band_component_fraction_summary()
+                },
+                **{
+                    name: pd.Series(dtype=float)
                     for name in JOINT_POSTERIOR_SCALAR_SUMMARY_FIELDS
                 },
             }
@@ -3300,7 +3304,13 @@ BAND_FEII_PHOTOMETRY_SITES = (
     "spectral_extrapolated_feii_photometry",
 )
 BAND_BALMER_PHOTOMETRY_SITES = ("spectral_balmer_photometry",)
-BAND_COMPONENT_FRACTION_NAMES = ("cont", "line", "feii", "bc", "host")
+BROAD_GROUP_PHOTOMETRY_SITE = "spectral_broad_group_photometry"
+BROAD_GROUP_NAMES = ("mgii", "civ", "ciii", "other_broad")
+BROAD_GROUP_FRACTION_NAMES = tuple(f"broad_{name}" for name in BROAD_GROUP_NAMES)
+BAND_COMPONENT_FRACTION_NAMES = (
+    "cont", "line", "broad", "narrow", "feii", "bc", "host",
+    *BROAD_GROUP_FRACTION_NAMES,
+)
 
 
 def empty_band_component_fraction_summary(bands=PSF_AGN_FRACTION_BANDS):
@@ -3321,15 +3331,17 @@ def summarize_band_component_fractions(
 ):
     """Summarize the posterior flux decomposition of each SDSS PSF band.
 
-    Each fraction is a component's share of the total predicted band flux.
-    ``line`` sums broad and narrow emission lines, including lines that fall
-    outside the spectrum. ``feii`` is the Fe II pseudo-continuum and ``bc``
-    the Balmer continuum. ``host`` is the captured host light. ``cont`` is the
-    remaining AGN light, which is the accretion-disk continuum. The five
-    fractions sum to one in every draw.
+    Use total predicted PSF flux as the denominator for every component.
+    In every draw, cont + broad + narrow + feii + bc + host = 1. The
+    diagnostic total line = broad + narrow includes extrapolated lines.
+    Only broad contributes to the discrete-line echoes. The captured host
+    and narrow lines dilute the variability. Quantiles need not add up.
 
-    The light-curve model uses ``1 - f_cont`` as the dilution of the
-    continuum variability amplitude in magnitudes.
+    QVC uses the joint spectral engine with no custom emission-line species.
+    JAXSEDFit already applies the aperture capture to its steady AGN flux.
+    Broad-family central fractions preserve the native broad posterior
+    median, with shares from means of the paired group/total fractions.
+    Their uncertainties are the individual per-draw fraction uncertainties.
     """
     required = (
         "pred_fluxes",
@@ -3339,13 +3351,26 @@ def summarize_band_component_fractions(
         *BAND_FEII_PHOTOMETRY_SITES,
         *BAND_BALMER_PHOTOMETRY_SITES,
     )
-    missing = [name for name in required if prediction.get(name) is None]
+    missing = [
+        name for name in (*required, BROAD_GROUP_PHOTOMETRY_SITE)
+        if prediction.get(name) is None
+    ]
     if missing:
         raise ValueError(
             "JAXSEDFit prediction is missing band component sites: "
             f"{missing}."
         )
     arrays = {name: np.asarray(prediction[name], dtype=float) for name in required}
+    # Use the precision of the native inputs when allowing roundoff. This
+    # matters if separately projected component products are float32.
+    broad_budget_sites = (
+        *BAND_LINE_PHOTOMETRY_SITES, "constant_agn_fluxes", BROAD_GROUP_PHOTOMETRY_SITE
+    )
+    budget_dtypes = [np.asarray(prediction[name]).dtype for name in broad_budget_sites]
+    budget_epsilon = max(
+        (np.finfo(dtype).eps for dtype in budget_dtypes if np.issubdtype(dtype, np.floating)),
+        default=np.finfo(float).eps,
+    )
     total = arrays["pred_fluxes"]
     if total.ndim != 2:
         raise ValueError(
@@ -3357,6 +3382,13 @@ def summarize_band_component_fractions(
         raise ValueError(
             "JAXSEDFit band component predictions must match pred_fluxes in "
             f"shape. Mismatched sites: {bad_shape}."
+        )
+    group_fluxes = np.asarray(prediction[BROAD_GROUP_PHOTOMETRY_SITE], dtype=float)
+    expected_group_shape = total.shape + (len(BROAD_GROUP_NAMES),)
+    if group_fluxes.shape != expected_group_shape:
+        raise ValueError(
+            "JAXSEDFit broad group photometry must have shape (draw, filter, group); "
+            f"expected {expected_group_shape}, received {group_fluxes.shape}."
         )
     filter_names = [str(name) for name in filter_names]
     if len(filter_names) != total.shape[1]:
@@ -3372,6 +3404,10 @@ def summarize_band_component_fractions(
         "bc": sum(arrays[name] for name in BAND_BALMER_PHOTOMETRY_SITES),
         "host": total - agn,
     }
+    # Both sites already include the extrapolated narrow lines. Split in
+    # this draw before taking any quantiles, preserving their covariance.
+    components["narrow"] = arrays["constant_agn_fluxes"]
+    components["broad"] = components["line"] - components["narrow"]
     components["cont"] = agn - components["line"] - components["feii"] - components["bc"]
 
     out = empty_band_component_fraction_summary(bands)
@@ -3385,6 +3421,30 @@ def summarize_band_component_fractions(
         index = indices[0]
         band_total = total[:, index]
         valid = np.isfinite(band_total) & (band_total > 0.0)
+        group = group_fluxes[:, index, :]
+        broad = components["broad"][:, index]
+        if np.any(~np.isfinite(group)) or np.any(~np.isfinite(broad)):
+            raise ValueError(f"Nonfinite posterior broad-line flux for band {band!r}.")
+        # The native broad flux is the difference of two line budgets. Allow
+        # machine-scale cancellation in that difference and projector sums.
+        scale = np.maximum(
+            np.abs(components["line"][:, index]),
+            np.abs(components["narrow"][:, index]),
+        )
+        roundoff = 64.0 * max(budget_epsilon, np.finfo(float).eps) * scale
+        if np.any(group < -roundoff[:, None]) or np.any(broad < -roundoff):
+            raise ValueError(f"Negative posterior broad-line flux for band {band!r}.")
+        group = np.maximum(group, 0.0)
+        group_sum = group.sum(axis=-1)
+        if not np.all(np.isfinite(group_sum)):
+            raise ValueError(f"Nonfinite posterior broad-line flux for band {band!r}.")
+        tolerance = roundoff + 1e-8 * np.maximum(group_sum, np.abs(broad))
+        if not np.all(np.abs(group_sum - broad) <= tolerance):
+            raise ValueError(f"Posterior broad group fluxes do not sum to broad flux for band {band!r}.")
+        # A zero group sum certifies a zero broad flux. Conversely, at
+        # cancellation precision the direct group sum preserves tiny lines.
+        broad = np.where((group_sum == 0.0) | (broad <= roundoff), group_sum, broad)
+        components["broad"][:, index] = broad
         for name, flux in components.items():
             valid_name = valid & np.isfinite(flux[:, index])
             if not np.any(valid_name):
@@ -3394,6 +3454,18 @@ def summarize_band_component_fractions(
             fractions = flux[valid_name, index] / band_total[valid_name]
             median, err, _, _ = legacy.sym_percentile(fractions)
             out[f"f_{name}_psf_{band}"] = float(median)
+            out[f"f_{name}_psf_{band}_err"] = float(err)
+        group_fractions = group[valid] / band_total[valid, None]
+        if not np.all(np.isfinite(group_fractions)):
+            raise ValueError(f"Nonfinite posterior broad group fraction for band {band!r}.")
+        group_means = group_fractions.mean(axis=0)
+        broad_median = out[f"f_broad_psf_{band}"]
+        group_centres = np.zeros_like(group_means)
+        if group_means.sum() > 0.0:
+            group_centres = broad_median * group_means / group_means.sum()
+        for column, name in enumerate(BROAD_GROUP_FRACTION_NAMES):
+            _, err, _, _ = legacy.sym_percentile(group_fractions[:, column])
+            out[f"f_{name}_psf_{band}"] = float(group_centres[column])
             out[f"f_{name}_psf_{band}_err"] = float(err)
     return out
 
@@ -3439,6 +3511,8 @@ def annotate_posterior_bundle(
     source_path=None,
     sampled_agn_options=None,
     laplace_min_eigenvalue=None,
+    stellar_escaping_uv_specific_rate_scale_gyr_inv=None,
+    stellar_to_nuclear_disk_uv_ratio_scale=None,
 ):
     """Attach QVC provenance after JAXSEDFit has finished writing its bundle."""
     path = verify_new_posterior_bundle(path)
@@ -3463,6 +3537,11 @@ def annotate_posterior_bundle(
         input_paths=inputs,
         event_type=event_type,
     )
+    # Record the actual fit configuration, including None in older replays.
+    record["stellar_escaping_uv_specific_rate_scale_gyr_inv"] = (
+        stellar_escaping_uv_specific_rate_scale_gyr_inv
+    )
+    record["stellar_to_nuclear_disk_uv_ratio_scale"] = stellar_to_nuclear_disk_uv_ratio_scale
     if getattr(args, "config_variant", None):
         record["config_variant"] = config_variant_provenance(args.config_variant)
     if uses_laplace(args):
@@ -3787,6 +3866,8 @@ def _base_result(rec, args, *, execution_mode, resumed_from_path=""):
                 getattr(args, "no_deredden", False)
             ),
             "joint_posterior_draw_source": str(execution_mode),
+            "stellar_escaping_uv_specific_rate_scale_gyr_inv": np.nan,
+            "stellar_to_nuclear_disk_uv_ratio_scale": np.nan,
         }
     )
     # Explicitly requested prediction options: the value used for this row and
@@ -3837,6 +3918,7 @@ def _clear_compact_posterior_payloads(result):
     result.pop("_nuts_selection_draws", None)
 
     result.update(empty_spectral_component_fraction_summary())
+    result.update(empty_band_component_fraction_summary())
     result["_psf_agn_fraction_draws"] = np.full(
         (PSF_AGN_FRACTION_DRAW_COUNT, len(PSF_AGN_FRACTION_BANDS)),
         np.nan,
@@ -4080,6 +4162,10 @@ def run_one_fit(
         )
         if getattr(args, "config_variant", None):
             config = apply_config_variant(config, load_config_variant(args.config_variant))
+        uv_scale = getattr(config.galaxy, "stellar_escaping_uv_specific_rate_scale_gyr_inv", None)
+        result["stellar_escaping_uv_specific_rate_scale_gyr_inv"] = legacy.safe_float(uv_scale)
+        ratio_scale = getattr(config.galaxy, "stellar_to_nuclear_disk_uv_ratio_scale", None)
+        result["stellar_to_nuclear_disk_uv_ratio_scale"] = legacy.safe_float(ratio_scale)
         from jaxsedfit import JAXSEDFit
 
         fitter = JAXSEDFit(config)
@@ -4228,6 +4314,8 @@ def run_one_fit(
                 rec,
                 event_type=execution_mode,
                 source_path=resumed_from_path or None,
+                stellar_escaping_uv_specific_rate_scale_gyr_inv=uv_scale,
+                stellar_to_nuclear_disk_uv_ratio_scale=ratio_scale,
                 **(
                     {"laplace_min_eigenvalue": result["laplace_hessian_min_eigenvalue"]}
                     if uses_laplace(args)
@@ -4307,6 +4395,10 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
         redshift=rec["z"],
     )
     config = fitter.config
+    uv_scale = getattr(config.galaxy, "stellar_escaping_uv_specific_rate_scale_gyr_inv", None)
+    result["stellar_escaping_uv_specific_rate_scale_gyr_inv"] = legacy.safe_float(uv_scale)
+    ratio_scale = getattr(config.galaxy, "stellar_to_nuclear_disk_uv_ratio_scale", None)
+    result["stellar_to_nuclear_disk_uv_ratio_scale"] = legacy.safe_float(ratio_scale)
     check_resume_fit_method(config, args, source_path)
     if uses_laplace(args):
         result["laplace_hessian_min_eigenvalue"] = saved_laplace_min_eigenvalue(source_path)
@@ -4498,6 +4590,8 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
                 event_type="resume",
                 source_path=source_path,
                 sampled_agn_options=sampled_options,
+                stellar_escaping_uv_specific_rate_scale_gyr_inv=uv_scale,
+                stellar_to_nuclear_disk_uv_ratio_scale=ratio_scale,
                 **(
                     {"laplace_min_eigenvalue": result["laplace_hessian_min_eigenvalue"]}
                     if uses_laplace(args)
