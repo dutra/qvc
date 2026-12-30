@@ -58,13 +58,24 @@ First, create and activate a Python environment. We recommend Conda (https://www
 conda create -n jaxcpu -c conda-forge python=3.12.11 pip
 conda activate jaxcpu
 pip install -e .
-pip install --force-reinstall --no-deps "jaxsedfit @ git+https://github.com/burke86/jaxsedfit.git"
 ```
 
-JAXSEDFit follows the upstream default branch without a commit pin. The final
-command refreshes it even when upstream has not changed its package version;
-repeat it when updating an existing environment. Catalog manifests record the
-installed revision for provenance.
+Use the JAXSEDFit revision pinned in `pyproject.toml`. New joint fits use a
+normal prior on log10 surviving stellar mass in solar units (mean 10.8,
+standard deviation 0.5) and soft priors on escaping stellar UV specific rate
+(0.30 Gyr⁻¹) and stellar-to-nuclear disk UV ratio (0.25) at 2800 Å.
+Resumed fits retain their saved priors. For new MAP fits, JAXSEDFit runs
+four initial starts spaced by 10 from the requested seed. The catalog lists
+the four initial losses. Each object's `*_map_starts.json` records convergence
+checks, losses and the selected solution, including any retries.
+
+For notebooks, use `python -m pip install -r requirements.txt` from the
+repository root. If you also need standalone JAXQSOFit, install it separately
+after QVC to keep the pinned JAXSEDFit revision.
+
+```bash
+python -m pip install --no-deps "jaxqsofit @ git+https://github.com/burke86/jaxqsofit.git@6b9cd243962c077905a580787320daffdc7327f5"
+```
 
 Run the published Hubble replication workflow:
 
