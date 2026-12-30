@@ -7494,6 +7494,8 @@ def plot_hubble(flat_samples, df_agn, df_pantheon, cosmo_model, z_pivot_agn, plo
 
     # Save/show
     fig.tight_layout()
+    from .integration_diagnostics import report_frame
+    report_frame(fig, df_agn, clipped_mask)
     os.makedirs(plot_path, exist_ok=True)
     filename = filename or ("hubble_diagram_debiased.pdf" if debias else "hubble_diagram.pdf")
     _save_figure(fig, os.path.join(plot_path, filename), dpi=600, show=show)
