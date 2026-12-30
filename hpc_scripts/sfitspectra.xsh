@@ -430,16 +430,6 @@ parser.add_argument(
     help="Spectrum-fitting backend to run.",
 )
 parser.add_argument(
-    "--map-starts",
-    type=int,
-    default=None,
-    help=(
-        "Pass --map-starts N to fit_spectra_jaxsedfit_joint.py (number of MAP starts, "
-        "lowest final loss kept; 1 = single-start MAP). Absent: not passed (the "
-        "fitter's default, 3 starts; on --resume, the resumed run's value)."
-    ),
-)
-parser.add_argument(
     "--fit-bal",
     action="store_true",
     help=(
@@ -654,7 +644,6 @@ fresh_run_options = (
     "--description",
     "--fit-script",
     "--fit-bal",
-    "--map-starts",
     "--line-extrapolation-anchor",
     "--line-extrapolation-ew-scope",
     "--narrow-line-extrapolation",
@@ -699,12 +688,6 @@ if cli_args.resume_only and not resume_run_name:
     parser.error("--resume-only requires --resume")
 if cli_args.fit_bal and fit_script != "fit_spectra_jaxsedfit_joint.py":
     parser.error("--fit-bal is supported only with fit_spectra_jaxsedfit_joint.py")
-if cli_args.map_starts is not None:
-    if fit_script != "fit_spectra_jaxsedfit_joint.py":
-        parser.error("--map-starts is supported only with fit_spectra_jaxsedfit_joint.py")
-    if cli_args.map_starts < 1:
-        parser.error("--map-starts must be at least 1")
-map_starts_env = "" if cli_args.map_starts is None else str(cli_args.map_starts)
 joint_prediction_options = {
     "--line-extrapolation-anchor": cli_args.line_extrapolation_anchor,
     "--line-extrapolation-ew-scope": cli_args.line_extrapolation_ew_scope,
@@ -1302,7 +1285,6 @@ export PREFIX="{prefix}"
 export FIT_SCRIPT="{fit_script}"
 export FIT_MODULE="{fit_module}"
 export FIT_BAL="{int(cli_args.fit_bal)}"
-export MAP_STARTS="{map_starts_env}"
 export JOINT_PREDICTION_ARGS="{' '.join(joint_prediction_args)}"
 export RESUME_ONLY="{int(cli_args.resume_only)}"
 export SED_PHOTOMETRY_PATH="{sed_photometry_path}"
@@ -1360,7 +1342,6 @@ prefix = os.environ["PREFIX"]
 fit_script = os.environ["FIT_SCRIPT"]
 fit_module = os.environ["FIT_MODULE"]
 fit_bal = os.environ["FIT_BAL"] == "1"
-map_starts = os.environ.get("MAP_STARTS", "")
 joint_prediction_args = os.environ["JOINT_PREDICTION_ARGS"].split()
 resume_only = os.environ["RESUME_ONLY"] == "1"
 sed_photometry_path = os.environ["SED_PHOTOMETRY_PATH"]
@@ -1430,8 +1411,6 @@ elif fit_script == "fit_spectra_jaxsedfit_joint.py":
     ])
     if fit_bal:
         cmd.append("--fit-bal")
-    if map_starts:
-        cmd.extend(["--map-starts", map_starts])
     cmd.extend(joint_prediction_args)
     if resume_dir:
         cmd.extend([

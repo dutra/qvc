@@ -324,6 +324,13 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     )
 
     assert len(used_phot) == 5
+    assert config.galaxy.stellar_escaping_uv_specific_rate_scale_gyr_inv == pytest.approx(0.30)
+    assert config.galaxy.stellar_to_nuclear_disk_uv_ratio_scale == pytest.approx(0.25)
+    mass = config.prior_config.stellar_mass
+    assert isinstance(mass, joint.dist.Normal)
+    assert float(mass.loc) == pytest.approx(10.8)
+    assert float(mass.scale) == pytest.approx(0.5)
+    assert float(mass.log_prob(11.3) - mass.log_prob(10.8)) == pytest.approx(-0.5)
     assert config.spectroscopy.resolving_power == pytest.approx(2000.0)
     assert config.spectroscopy.aperture_diameter_arcsec == pytest.approx(2.0)
     assert config.likelihood.reference_spectrum_floor == pytest.approx(0.08)
@@ -1537,7 +1544,6 @@ def _hybrid_args(tmp_path):
         save_fig=True,
         save_jaxsedfit_samples=True,
         seed=3,
-        map_starts=1,  # the dummy fitters here have no fit_map; several starts are tested on their own
         verbose=False,
     )
 
@@ -2562,6 +2568,10 @@ def test_resumed_fit_recomputes_and_writes_new_schema(monkeypatch, tmp_path):
     _assert_spectral_fraction_summary(result)
     assert result["fit_ok"] is True
     assert result["execution_mode"] == "resumed"
+    provenance = joint.read_hdf5_provenance(result["fit_result_path"])
+    for field in ("stellar_escaping_uv_specific_rate_scale_gyr_inv", "stellar_to_nuclear_disk_uv_ratio_scale"):
+        assert np.isnan(result[field])
+        assert provenance[field] is None
     assert result["object_id"] == rec["object_id"]
     assert result["resumed_from_run"] == "old_run"
     assert result["joint_reduced_chi2"] == pytest.approx(9.0)
@@ -2608,16 +2618,10 @@ def test_resumed_fit_recomputes_and_writes_new_schema(monkeypatch, tmp_path):
     assert catalog_only["resumed_from_path"] == str(source)
 
 
-@pytest.mark.parametrize("map_case", ["single", "three_starts", "all_nonfinite"])
+@pytest.mark.parametrize("map_case", ["four_starts", "all_nonfinite"])
 def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_path, map_case):
     rec = _run_record()
     args = _hybrid_args(tmp_path)
-    args.map_starts = 1 if map_case == "single" else 3
-    start_losses = {
-        "single": {3: 1.0},
-        "three_starts": {3: 5.0, 13: 2.0, 23: np.nan},
-        "all_nonfinite": {3: np.nan, 13: np.inf, 23: np.nan},
-    }[map_case]
     args.cache_dir = str(tmp_path / "cache")
     args.progress = False
     args.save_fig = False
@@ -2657,17 +2661,17 @@ def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_
 
         def fit_map(self, **kwargs):
             seed = self.config.inference.seed
-            self.map_calls.append((seed, kwargs.get("plot_init")))
+            self.map_calls.append(seed)
+            if map_case == "all_nonfinite":
+                raise RuntimeError(joint.MAP_STARTS_ALL_NONFINITE_MESSAGE)
             self.map_result = {
-                "median": {"start_seed": np.array(float(seed))},
-                "losses": np.array([9.0, start_losses[seed]]),
+                "median": {"start_seed": np.array(float(seed + 10))},
+                "starts": [
+                    {"seed": seed + 10 * i, "loss": loss}
+                    for i, loss in enumerate([5.0, 2.0, np.nan, 4.0])
+                ],
+                "best_start": 1,
             }
-
-        def _reset_fit_state(self):
-            self.map_result = None
-
-        def _make_result(self, method):
-            return method
 
         @staticmethod
         def _predictive_return_sites(kind, **kwargs):
@@ -2698,11 +2702,14 @@ def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_
             reference_photometry_floor=0.10,
             reference_agn_floor=0.15,
         ),
-        galaxy=SimpleNamespace(cosmology_h0=70.0, cosmology_om0=0.3),
+        galaxy=SimpleNamespace(
+            cosmology_h0=70.0, cosmology_om0=0.3,
+            stellar_escaping_uv_specific_rate_scale_gyr_inv=0.30,
+            stellar_to_nuclear_disk_uv_ratio_scale=0.25,
+        ),
         inference=SimpleNamespace(seed=3, plot_init=False),
         output=SimpleNamespace(plot_init=False),
     )
-    monkeypatch.setattr(joint, "_jaxsedfit_core", lambda: SimpleNamespace(_run_svi_steps=None))
     used_phot = pd.DataFrame({"filter_name": filter_names})
     monkeypatch.setattr(
         joint.legacy, "load_spec_from_cache", lambda *args, **kwargs: DummyHDUL()
@@ -2732,30 +2739,24 @@ def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_
         resumed_from_path=tmp_path / "old" / "missing.h5",
     )
 
-    _assert_spectral_fraction_summary(result)
-    (fitter,) = fitters
-    map_columns = {k: v for k, v in result.items() if k.startswith("map_")}
-    if map_case == "single":
-        assert fitter.map_calls == [(3, None)]
-        assert set(map_columns) == {"map_best_start", "map_best_seed", "map_all_starts_nonfinite", "map_loss_start0"}
-        assert np.isnan(result["map_best_start"]) and np.isnan(result["map_loss_start0"])
-        assert result["fit_ok"] is True
-    elif map_case == "three_starts":
-        assert fitter.map_calls == [(3, False), (13, False), (23, False)]
-        assert fitter.sampler_init_seed == 13.0  # the sampler starts from the kept MAP
-        assert result["map_best_start"] == 1 and result["map_best_seed"] == 13
-        assert result["map_loss_start0"] == 5.0 and result["map_loss_start1"] == 2.0
-        assert np.isnan(result["map_loss_start2"])
-        assert result["map_all_starts_nonfinite"] is False
-        assert result["fit_ok"] is True
-    else:
-        assert fitter.sampler_init_seed == 3.0  # start 0 kept
-        assert result["map_best_start"] == 0 and result["map_all_starts_nonfinite"] is True
+    if map_case == "all_nonfinite":
+        assert result["map_all_starts_nonfinite"] is True
         assert result["fit_ok"] is False
         assert result["error_message"] == joint.MAP_STARTS_ALL_NONFINITE_MESSAGE
         return
+    _assert_spectral_fraction_summary(result)
+    (fitter,) = fitters
+    assert fitter.map_calls == [3]
+    assert fitter.sampler_init_seed == 13.0
+    assert result["map_best_start"] == 1 and result["map_best_seed"] == 13
+    assert result["map_loss_start0"] == 5.0 and result["map_loss_start1"] == 2.0
+    assert np.isnan(result["map_loss_start2"]) and result["map_loss_start3"] == 4.0
+    assert result["map_all_starts_nonfinite"] is False
     assert result["fit_ok"] is True
     assert result["execution_mode"] == "fresh_missing_bundle"
+    provenance = joint.read_hdf5_provenance(result["fit_result_path"])
+    assert result["stellar_escaping_uv_specific_rate_scale_gyr_inv"] == provenance["stellar_escaping_uv_specific_rate_scale_gyr_inv"] == 0.30
+    assert result["stellar_to_nuclear_disk_uv_ratio_scale"] == provenance["stellar_to_nuclear_disk_uv_ratio_scale"] == 0.25
     assert result["joint_reduced_chi2"] == pytest.approx(9.0)
     assert result["f_AGN_psf_i"] == pytest.approx(0.7)
     assert result["f_host_2500_psf"] == pytest.approx(0.35)
