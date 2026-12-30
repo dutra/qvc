@@ -14,10 +14,7 @@ def check(condition, message):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     stages = parser.add_subparsers(dest="stage", required=True)
-    spectra = stages.add_parser("spectra")
-    spectra.add_argument("--config-variant", help="External JSON variant passed to the joint fitter")
-    spectra.add_argument("--full-response", action="store_true", help="Verify Full Response variant settings")
-    spectra.add_argument("--expect-target-accept", type=float)
+    stages.add_parser("spectra")
     light = stages.add_parser("light_curve")
     light.add_argument("--expect-eta-loc", type=float, default=-0.48)
     light.add_argument("--expect-eta-scale", type=float, default=0.25)
@@ -39,26 +36,19 @@ def main():
         sed = data / "jul14_master_input_file_chisqgt20_bandwagon_photometry.csv"
         options = ["--mode", "fit", "preflight.h5", "--sed-photometry-path", str(sed),
                    "--filter_object_id", "1", "--nuts-chains", "4"]
-        if args.config_variant:
-            options.extend(["--config-variant", args.config_variant])
-        elif args.full_response:
-            parser.error("--full-response requires --config-variant")
         config = fitter.parse_args(options)
         check(config.fit_method == "optax+nuts", "Check spectral method")
-        preset = fitter.load_config_variant(args.config_variant).get("set", {}) if args.config_variant else {}
-        expected = args.expect_target_accept
-        if expected is None:
-            expected = 0.9
-            if args.config_variant:
-                expected = 0.8 if preset.get("likelihood.fit_agn_variability_responsivity") else 0.65
-        check(config.nuts_target_accept == expected, f"Unexpected target acceptance {config.nuts_target_accept}")
-        check(not hasattr(jaxsedfit.InferenceConfig(), "map_screen_starts"), "Check native JAXSEDFit starts")
-        if args.full_response:
-            check(all(preset.get(key) for key in ("inference.staged_map", "likelihood.fit_agn_variability_responsivity",
-                                                  "galaxy.extend_dust", "agn.spectrum_calibration_on_all_light")),
-                  "Check Full Response and staged MAP settings")
-            check(preset.get("likelihood.photometry_band_floor") == {f"{b}_sdss": 0.05 for b in "ugriz"},
-                  "Check photometry floor")
+        check(config.nuts_target_accept == 0.8, "Check spectral sampler target acceptance")
+        from jaxsedfit.config import AGNConfig, LikelihoodConfig
+        model = AGNConfig()
+        noise = LikelihoodConfig()
+        check(model.fit_balmer_continuum and model.fit_spectrum_tilt,
+              "Missing Balmer continuum or spectral calibration")
+        check(noise.fit_spectrum_agn_variability and noise.fit_agn_variability_index
+              and noise.fit_agn_variability_responsivity
+              and noise.spectrum_agn_variability_prior_sigma_dex == 0.1,
+              "Check JAXSEDFit spectral response defaults")
+        check(jaxsedfit.InferenceConfig().staged_map, "Check staged MAP")
         for path in [sed, data / Path(config.dsps_ssp_fn).name]:
             check(path.is_file() and path.stat().st_size > 0, f"Missing {path}")
         seeing = fitter.load_spectrum_seeing(config.spectrum_seeing_path)["seeing_fwhm"]
