@@ -201,3 +201,6 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
+
+# Production can link an existing data directory.
+/data

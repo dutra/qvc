@@ -1,0 +1,15 @@
+#!/bin/bash
+set -eu
+dir=$(cd "$(dirname "$0")" && pwd)
+window=${RUNBOARD_WINDOW:-runboard}
+session=${RUNBOARD_SESSION:-$(tmux display-message -p '#S' 2>/dev/null || true)}
+if [[ -z "$session" ]]; then
+    session=qvc
+    tmux new-session -ds "$session" -c "$dir"
+fi
+if tmux list-windows -t "$session" -F '#W' | grep -Fxq "$window"; then
+    echo "Already open in $session:$window"
+    exit 0
+fi
+tmux new-window -d -t "$session:" -n "$window" -c "$PWD" "$dir/.venv/bin/python" "$dir/board.py" "$@"
+echo "Opened $session:$window"
