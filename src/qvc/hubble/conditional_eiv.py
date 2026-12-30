@@ -144,3 +144,24 @@ def targeting_nodes(log_imaging, mean, covariance, bounds, *, seed, power=12):
         components = [(centre, broad), (mu, 1.2 * cov), (mu, 1.2 * cov), (mu, 4 * cov)]
     v, log_weight = draw(power, seeds[2])
     return Nodes(v[:, :3], log_weight)
+
+
+def pack_targeting(nodes, capacity):
+    """Pack one conditional targeting table for the single-population HD fit.
+
+    The compiled evaluator expects three coordinate rows followed by the
+    support and targeting weights. The support term cancels for a single
+    population, so use the same positive weights for both. Zero padding
+    contributes no mass. Add the returned shift to the log denominator
+    when comparing absolute likelihoods across separately built tables.
+    """
+    if len(nodes.x) > capacity:
+        raise ValueError("Targeting table exceeds evaluator capacity")
+    if not np.isfinite(nodes.log_weight).any():
+        raise ValueError("No finite targeting mass")
+    shift = nodes.log_weight.max()
+    table = np.zeros((5, capacity))
+    n = len(nodes.x)
+    table[:3, :n] = nodes.x.T
+    table[3:, :n] = np.exp(nodes.log_weight - shift)
+    return table, shift

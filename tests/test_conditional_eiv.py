@@ -4,7 +4,7 @@ import pytest
 from scipy.special import ndtr
 from scipy.stats import norm
 
-from qvc.hubble.conditional_eiv import Nodes, conditional_loglike, targeting_nodes
+from qvc.hubble.conditional_eiv import Nodes, conditional_loglike, pack_targeting, targeting_nodes
 
 
 def domain():
@@ -131,3 +131,24 @@ def test_rebuild_when_the_spectral_solution_moves():
         value, count = fresh.evaluate(new, cov)
         assert value == pytest.approx(expected, abs=0.02)
         assert count > 500
+
+
+def test_packed_hd_denominator_preserves_log_integral_and_ess():
+    from scipy.stats import multivariate_normal
+
+    nodes = targeting_nodes(lambda x: -1000 - x[:, 3] ** 2,
+                            np.zeros(3), np.eye(3), domain(), seed=42)
+    table, shift = pack_targeting(nodes, 4096)
+    assert table.flags.c_contiguous and table.shape == (5, 4096)
+    assert not table[:, len(nodes.x):].any()
+    np.testing.assert_array_equal(table[3], table[4])
+    mean = np.full(3, 0.2)
+    cov = np.eye(3)
+    mass = table[4] * multivariate_normal.pdf(table[:3].T, mean, cov)
+    expected, ess = nodes.evaluate(mean, cov)
+    assert np.log(mass.sum()) + shift == pytest.approx(expected, abs=1e-10)
+    assert mass.sum() ** 2 / (mass @ mass) == pytest.approx(ess)
+    with pytest.raises(ValueError, match="capacity"):
+        pack_targeting(nodes, len(nodes.x) - 1)
+    with pytest.raises(ValueError, match="finite"):
+        pack_targeting(Nodes(nodes.x, np.full(len(nodes.x), -np.inf)), 4096)
