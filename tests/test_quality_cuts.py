@@ -102,15 +102,48 @@ def test_light_curve_cut_correction_recovers_a_known_mean():
     assert abs(fixed) < .03
 
 
-def test_fit_quality_cuts_are_off_by_default_and_know_their_kind():
-    table = dict(loo_chi2_eff=[.9, 1.2, 1.], sed_reduced_chi2_ref=[.3, 1., 7.])
-    assert qc.fit_quality_cuts(table) == []
-    sed, loo = qc.fit_quality_cuts(table, loo_max=1., sed_max=5.)
+def test_fit_quality_cuts_use_one_spectral_gate_then_optional_limits():
+    table = dict(m_2500_dereddened=[16., 19., 28.],
+                 m_2500_attenuated_model=[20., 19., 28.],
+                 loo_chi2_eff=[.9, 1.2, 1.], sed_reduced_chi2_ref=[.3, 1., 7.])
+    mag, = qc.fit_quality_cuts(table)
+    assert (mag.name, mag.kind) == ("magnitudes", "independent")
+    np.testing.assert_array_equal(mag.passed, [True, True, False])
+    again, sed, loo = qc.fit_quality_cuts(table, loo_max=1., sed_max=5.)
+    np.testing.assert_array_equal(again.passed, mag.passed)
     assert (sed.kind, loo.kind) == ("independent", "light_curve")
     np.testing.assert_array_equal(sed.passed, [True, True, False])
     np.testing.assert_array_equal(loo.passed, [True, False, True])
     with pytest.raises(ValueError, match="missing for 1"):
-        qc.fit_quality_cuts(dict(loo_chi2_eff=[1., np.nan]), loo_max=1.)
+        qc.fit_quality_cuts(dict(table, loo_chi2_eff=[1., np.nan, .8]), loo_max=1.)
+    with pytest.raises(ValueError, match="one value"):
+        qc.fit_quality_cuts(dict(table, loo_chi2_eff=[1.]), loo_max=1.)
+
+
+def test_magnitude_cut_uses_attenuated_summary_directly():
+    values = np.ma.array([15., 27., 14.999, 27.001, np.nan, np.inf, -np.inf, 20.])
+    values[-1] = np.ma.masked
+    original = values.copy()
+    result, = qc.fit_quality_cuts({"m_2500_attenuated_model": values})
+    np.testing.assert_array_equal(result.passed, np.arange(len(values)) < 2)
+    np.testing.assert_array_equal(values.data, original.data)
+    np.testing.assert_array_equal(values.mask, original.mask)
+    with pytest.raises(KeyError, match="m_2500_attenuated_model"):
+        qc.fit_quality_cuts(dict(m_2500_dereddened=[18.], a_2500_total=[1.]))
+
+
+def test_magnitude_cut_ignores_intrinsic_magnitude_and_dust():
+    table = dict(m_2500_attenuated_model=[15., 27., 23., 28.],
+                 m_2500_dereddened=[14., 29., np.nan, 20.],
+                 a_2500_total=[0., 1., np.nan, 0.])
+    result, = qc.fit_quality_cuts(table)
+    np.testing.assert_array_equal(result.passed, [True, True, True, False])
+
+
+@pytest.mark.parametrize("values", [20., [[20.]]])
+def test_magnitude_labels_refuse_broadcasting(values):
+    with pytest.raises(ValueError, match="one value"):
+        qc.fit_quality_cuts(dict(m_2500_attenuated_model=values))
 
 
 def test_varying_slopes_match_a_hand_built_gate(sample):

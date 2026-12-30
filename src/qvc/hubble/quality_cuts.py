@@ -1,6 +1,7 @@
 """Quality cuts and their selection correction in the conditional Hubble fit.
 
-Nothing here runs unless a caller passes cuts. Fits without cuts are unchanged.
+The production quality sample requires a plausible attenuated continuum magnitude.
+Keep the full parent for training, diagnostics and uncut comparisons.
 
 For a sample that must pass a set of cuts, a(q, x) = P(pass | q, x) enters the
 likelihood of ``conditional_population``. q is the latent variability and x
@@ -25,7 +26,7 @@ WARNING. The combined host fraction and A2500 cut is NOT reliable on the real
 sample. Omega_m rises far more than in any mock, also after the correction, and
 the cause is not established. Do not quote its corrected Omega_m as a result.
 
-Limits tested on 26 Dec 2026 with 1,858 AGNs. No limit is a default.
+Limits tested on 26 Dec 2026 with 1,858 AGNs. Neither chi-square limit is a default.
 
 usable      LOO chi-square <= 1.1 and SED chi-square <= 5.
 not usable  LOO chi-square <= 1 and SED chi-square <= 1.5.
@@ -56,6 +57,7 @@ from scipy.special import expit, log_expit, softmax
 
 from qvc.hubble.conditional_population import population_moments
 from qvc.hubble.host_cut import condition_packed, fit_gate
+from qvc.spectra.continuum_quality import magnitude_quality
 
 KINDS = ("independent", "light_curve")
 FOLDS = 5
@@ -86,22 +88,21 @@ def light_curve_snr(flux, error):
 
 
 def fit_quality_cuts(table, loo_max=None, sed_max=None):
-    """Cuts on the SED fit and on the light-curve fit, none by default.
+    """Build the quality sample on the full, matched parent.
 
-    ``sed_max`` limits ``sed_reduced_chi2_ref``, a separate measurement.
-    ``loo_max`` limits ``loo_chi2_eff``, the mean squared standardized
-    leave-one-out residual. The light curve fixes that label, so it changes
-    only the normalization. The SED cut comes first, as ``fit_gates`` expects.
-
-    An AGN without a fit has no value to cut on. It raises here, and must be
-    handled before the cuts.
+    The fitted attenuated 2500 Å magnitude must be finite and in [15, 27]
+    AB mag. The intrinsic magnitude has no range cut.
+    The optional SED and leave-one-out chi-square limits follow in gate order.
+    Resolve missing chi-square values before requesting either extra limit.
     """
-    cuts = []
+    cuts = [Cut("magnitudes", magnitude_quality(table).passed)]
     for column, limit, kind in (("sed_reduced_chi2_ref", sed_max, "independent"),
                                 ("loo_chi2_eff", loo_max, "light_curve")):
         if limit is None:
             continue
         value = np.asarray(table[column], float)
+        if value.shape != cuts[0].passed.shape:
+            raise ValueError(f"{column} must contain one value per AGN")
         if not np.isfinite(value).all():
             raise ValueError(f"{column} is missing for {(~np.isfinite(value)).sum()} AGNs")
         cuts.append(Cut(f"{column} <= {limit:g}", value <= limit, kind))
