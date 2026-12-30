@@ -39,8 +39,8 @@ def expected_bias(p, spectra, light_curve, log_jeffreys, targeting, cut_targetin
     light_curve, log_jeffreys = np.asarray(light_curve, float), np.asarray(log_jeffreys, float)
     mean, cov, modulus, _ = population_moments(p, spectra.arrays())
     a = np.array([p[2], p[3], 0.])
-    precision = np.array([0., TAU_POPULATION_DEX**-2, np.exp(-2 * p[9])])
-    center = np.array([0., reference_tau_center(TAU_PIVOT), p[8]])
+    precision = np.array([0., TAU_POPULATION_DEX**-2, np.exp(-2 * p[8])])
+    center = np.array([0., reference_tau_center(TAU_PIVOT), p[7]])
     n = len(mean)
     targeted, passed, pull = np.empty((n, 3)), np.empty((n, 3)), np.empty((n, 3))
     for start in range(0, n, chunk):

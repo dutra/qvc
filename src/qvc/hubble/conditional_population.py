@@ -30,12 +30,11 @@ from qvc.light_curve.two_drw.reference import (
 
 jax.config.update("jax_enable_x64", True)
 
-NAMES = ("Om0", "M0", "alpha", "beta", "ln_scatter_sigma", "t0", "t_lum",
-         "ln_scatter_tau", "mean_color", "ln_scatter_color", "rho_sigma_eta")
+NAMES = ("Om0", "M0", "alpha", "beta", "ln_scatter_sigma", "t0",
+         "ln_scatter_tau", "mean_color", "ln_scatter_color")
 BOUNDS = np.array([(.01, .99), (-26., -18.), (5., 20.), (-8., 2.), (np.log(.03), np.log(.5)),
-                   (-1., 1.), (-.2, .2), (np.log(.1), 0.), (-1.5, 1.5), (-.89, .38),
-                   (-.99, .99)])
-SCALE = np.array([.105, .35, .8, .27, .105, .045, .024, .08, .25, .125, .2])
+                   (-1., 1.), (np.log(.1), 0.), (-1.5, 1.5), (-.89, .38)])
+SCALE = np.array([.105, .35, .8, .27, .105, .045, .08, .25, .125])
 H0 = 70.0  # fixed; M0 absorbs any other choice
 SIGMA_PIVOT = 0.2
 _GX, _GW = np.polynomial.legendre.leggauss(32)
@@ -87,32 +86,27 @@ def distance(z, om, xp=np):
 def population_moments(p, arrays, xp=np):
     """Moments of q given the spectrum, the population and Omega_m.
 
-    rho_sigma_eta correlates the amplitude residual at fixed magnitude and
-    timescale with the colour exponent. The colour scatter is marginal.
+    The intrinsic timescale and colour distributions are shared across
+    magnitudes and redshifts. Only amplitude and timescale standardize M.
     """
-    om, M0, alpha, beta, ln_ss, t0, t_lum, ln_st, mu, ln_su, rho = p
-    if xp is np and not -1. < rho < 1.:
-        raise ValueError("rho_sigma_eta must lie strictly between -1 and 1")
+    om, M0, alpha, beta, ln_ss, t0, ln_st, mu, ln_su = p
     z, m, cov, lf_mean, lf_variance = arrays
     modulus, lens = distance(z, om, xp)
     M = m - modulus
-    et = t0 + t_lum * (M + 24.)
-    mean = xp.stack([(M - M0 - beta * et) / alpha, et, mu + xp.zeros_like(et)], axis=1)
-    zero = 0. * alpha
-    one = 1. + zero
-    J = xp.array([[(1. - beta * t_lum) / alpha, zero, one, zero, zero],
-                  [t_lum, zero, zero, one, zero], [zero, zero, zero, zero, one]])
+    mean = xp.stack([(M - M0 - beta * t0) / alpha, xp.full_like(M, t0),
+                     xp.full_like(M, mu)], axis=1)
+    J = xp.array([[1. / alpha, 0., 1., 0., 0.],
+                  [0., 0., 0., 1., 0.], [0., 0., 0., 0., 1.]])
     e = xp.array([1., 0., 0., 0., 0.])
     V = cov + lens[:, None, None] * xp.outer(e, e)
     # The luminosity function acts on the attenuated magnitude m2500 + A2500.
     h = V[:, :, 0] + V[:, :, 1]
     V = V + ((lf_variance - 1.) / (h[:, 0] + h[:, 1]))[:, None, None] * h[:, :, None] * h[:, None, :]
-    # Independent innovations in amplitude, timescale and colour. Share
-    # only the first innovation with colour, before adding measurement noise.
+    # At fixed M, a timescale shift dt changes amplitude by -beta * dt / alpha.
     ss, st, su = xp.exp(xp.array([ln_ss, ln_st, ln_su]))
-    L = xp.array([[ss, -beta * st / alpha, zero],
-                  [zero, st, zero],
-                  [rho * su, zero, su * xp.sqrt(1. - rho**2)]])
+    L = xp.array([[ss, -beta * st / alpha, 0.],
+                  [0., st, 0.],
+                  [0., 0., su]])
     Q = L @ L.T
     return mean + (h @ J.T) * lf_mean[:, None], Q + (J @ V) @ J.T, modulus, lens
 
@@ -179,7 +173,7 @@ class ConditionalPopulationFit:
         """Optimize from at least four distinct starts and keep every record."""
         starts = np.asarray(starts, dtype=float)
         if starts.ndim != 2 or starts.shape[1] != len(NAMES):
-            raise ValueError(f"Each start requires {len(NAMES)} parameters in NAMES order including rho_sigma_eta")
+            raise ValueError(f"Each start requires {len(NAMES)} parameters in NAMES order")
         if len(np.unique(starts, axis=0)) < 4:
             raise ValueError("Give at least four distinct starting points")
 
@@ -215,12 +209,10 @@ def prediction_log_prior(p, t, u, log_jeffreys):
     """Log density to apply to the likelihood-only nodes for a direct distance.
 
     t is log10(T/200 days) and u is the standardized colour exponent.
-    Use the marginal colour prior. Conditioning on the amplitude residual
-    would feed the observed magnitude back into the direct distance.
     The additive constant cancels in both stream ratios and posterior means.
     """
     return (
-        -.5 * ((u - p[8]) * np.exp(-p[9]))**2
+        -.5 * ((u - p[7]) * np.exp(-p[8]))**2
         + reference_log_prior(t, log_jeffreys, pivot_days=TAU_PIVOT)
     )
 
