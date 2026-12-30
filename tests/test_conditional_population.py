@@ -5,7 +5,7 @@ from scipy.stats import multivariate_normal
 
 from qvc.hubble import conditional_population as cp
 
-P0 = np.array([.3, -23., 7., -3., np.log(.12), .2, -.05, np.log(.3), 0., np.log(.8), .35])
+P0 = np.array([.3, -23., 7., -3., np.log(.12), .2, np.log(.3), .15, np.log(.8)])
 
 
 def spectra(n, seed=1):
@@ -79,8 +79,8 @@ def test_fit_needs_four_starts_and_keeps_them(sample):
     f = cp.ConditionalPopulationFit(*sample)
     with pytest.raises(ValueError, match="four"):
         f.fit([P0] * 4)
-    with pytest.raises(ValueError, match="rho_sigma_eta"):
-        f.fit([P0[:-1]] * 4)
+    with pytest.raises(ValueError, match="9 parameters"):
+        f.fit([np.r_[P0, 0., 0.]] * 4)
     offsets = np.array([0., .5, -.5, .8])[:, None] * cp.SCALE * np.resize([1., -1.], len(cp.NAMES))
     r = f.fit(P0 + offsets)
     assert len(r["starts"]) == 4 and r["agree"] >= 1
@@ -117,111 +117,46 @@ def test_invalid_tables_raise(sample):
         cp.ConditionalPopulationFit(s, up[:5], dn)
 
 
-@pytest.mark.parametrize("rho", [-1., 1., np.nan])
-def test_invalid_pilot_correlation_raises(rho):
-    p = P0.copy()
-    p[-1] = rho
-    with pytest.raises(ValueError, match="rho_sigma_eta"):
-        cp.population_moments(p, spectra(2).arrays())
-
-
-@pytest.mark.parametrize("rho", [0., -.99, .99])
-def test_intrinsic_covariance_at_fixed_magnitude(rho):
-    """The timescale contributes to amplitude variance, but not to colour."""
-    p = P0.copy()
-    p[-1] = rho
-    assert cp.NAMES[-1] == "rho_sigma_eta" and cp.BOUNDS[-1, 0] <= rho <= cp.BOUNDS[-1, 1]
+def test_shared_timescale_and_independent_intrinsic_colour():
+    assert cp.NAMES == ("Om0", "M0", "alpha", "beta", "ln_scatter_sigma",
+                        "t0", "ln_scatter_tau", "mean_color", "ln_scatter_color")
     s = spectra(4)
     s.covariance[:] = 0.
+    s.lf_mean[:] = 0.
     s.lf_variance[:] = 1.
-    _, cov, _, lens = cp.population_moments(p, s.arrays())
-    k = -p[3] / p[2]
-    d = np.array([1. / p[2] + k * p[6], p[6], 0.])
-    ss, st, su = np.exp(p[[4, 7, 9]])
-    expected = np.array([[ss**2 + (k * st)**2, k * st**2, rho * ss * su],
-                         [k * st**2, st**2, 0.], [rho * ss * su, 0., su**2]])
-    np.testing.assert_allclose(cov, expected + lens[:, None, None] * np.outer(d, d), atol=1e-14)
-    assert np.linalg.eigvalsh(cov).min() > 0.
+    mean, cov, modulus, lens = cp.population_moments(P0, s.arrays())
+    _, M0, alpha, beta, ln_ss, t0, ln_st, mu, ln_su = P0
+    np.testing.assert_allclose(mean[:, 1], t0)
+    np.testing.assert_allclose(mean[:, 2], mu)
+    np.testing.assert_allclose(M0 + alpha * mean[:, 0] + beta * mean[:, 1],
+                               s.m2500 - modulus)
+    k = -beta / alpha
+    ss, st, su = np.exp([ln_ss, ln_st, ln_su])
+    intrinsic = np.array([[ss**2 + (k * st)**2, k * st**2, 0.],
+                          [k * st**2, st**2, 0.], [0., 0., su**2]])
+    expected = intrinsic + lens[:, None, None] * np.diag([alpha**-2, 0., 0.])
+    np.testing.assert_allclose(cov, expected, atol=1e-14)
 
 
-def test_change_of_pivot_preserves_each_targeted_likelihood(sample):
-    """Change coordinates of the amplitude loading, including spectral errors."""
-    _, up, dn = sample
-    s = spectra(len(up))
+def test_spectral_errors_can_still_correlate_amplitude_and_colour():
+    s = spectra(4)
+    s.lf_variance[:] = 1.
     shift = np.array([.12, -.06, .03, -.01, .07])
     s.covariance[:] += np.outer(shift, shift)
-    ll = cp.ConditionalPopulationFit(s, up, dn).per_object(P0)
-    d = np.log10(2000. / 2500.)
-    # s' = s + d eta, eta = -.5 + .22 u. T and eta are unchanged.
-    k, offset = .22 * d, -.5 * d
-    ss, su = np.exp(P0[[4, 9]])
-    loading = ss * P0[-1] + k * su
-    width = np.hypot(ss * np.sqrt(1. - P0[-1]**2), loading)
-    p = P0.copy()
-    p[1] -= p[2] * (offset + k * p[8])
-    p[4], p[-1] = np.log(width), loading / width
-    transform = np.eye(5)
-    transform[2, 4] = k
-    s.covariance[:] = transform @ s.covariance @ transform.T
-    a, b = up.copy(), dn.copy()
-    for table in (a, b):
-        table[:, 0] += offset + k * table[:, 2]
-    moved = cp.ConditionalPopulationFit(s, a, b).per_object(p)
-    np.testing.assert_allclose(moved, ll, atol=2e-12, rtol=1e-12)
+    _, cov, *_ = cp.population_moments(P0, s.arrays())
+    np.testing.assert_allclose(cov[:, 0, 2], (shift[0] / P0[2] + shift[2]) * shift[4])
 
 
-def test_colour_selection_changes_correction_but_not_direct_predictor(sample):
-    from qvc.hubble.expected_bias import expected_bias
-
-    s, up, dn = sample
-    lj = np.zeros_like(up[:, 3])
-    # Put the same targeting mass on a high colour exponent with a choice
-    # of two amplitudes. Preference between the two comes from the population.
+@pytest.mark.parametrize("colour_shift", [-1., 1.])
+def test_colour_does_not_change_amplitude_odds_at_fixed_timescale(colour_shift):
+    s = spectra(4)
     mean = cp.population_moments(P0, s.arrays())[0]
-    target = np.ones_like(dn[:, :, :2])
-    target[:, :3] = mean[:, :, None]
-    target[:, 2] += .8
-    target[:, 0] += [-.1, .1]
-    direct, correction = [], []
-    for rho in (-.4, .4):
-        p = P0.copy()
-        p[-1] = rho
-        summary = cp.light_curve_summary(p, up, lj)
-        direct.append(cp.prediction_residual(p, s, summary))
-        correction.append(expected_bias(p, s, up, lj, target)["targeting"])
-    np.testing.assert_array_equal(*direct)
-    assert np.all(correction[0] > 0.) and np.all(correction[1] < 0.)
-
-
-@pytest.mark.parametrize("sign", [-1., 1.])
-def test_recover_signed_correlation_with_unequal_targeting(sign):
-    """A two-point conditional experiment with known odds and exact counts."""
-    n = 10
-    s = spectra(n)
-    s.covariance[:] = 0.
-    s.lf_mean[:] = 0.
-    # Perfect knowledge of attenuated magnitude removes lensing variance too.
-    s.lf_variance[:] = 0.
-    p = P0.copy()
-    # For s = +/-1 and u = +1 in residual SDs the log odds are
-    # 2 rho / (1 - rho^2). Give the positive point twice the targeting mass.
-    # Intrinsic odds 2 or 1/2 then yield selected odds 4 or 1.
-    odds = sign * np.log(2.)
-    p[-1] = odds / (1. + np.sqrt(1. + odds**2))
-    mean = cp.population_moments(p, s.arrays())[0]
-    dn = np.ones((n, 5, 2))
+    dn = np.ones((len(mean), 5, 2))
     dn[:, :3] = mean[:, :, None]
-    dn[:, 2] += np.exp(p[9])
-    dn[:, 0] += np.exp(p[4]) * np.array([-1., 1.])
+    dn[:, 2] += colour_shift
+    dn[:, 0] += np.array([-.1, .1])
     dn[:, 4] = [1., 2.]
     up = dn[:, [0, 1, 2, 4]].copy()
-    n_positive = 8 if sign > 0 else 5
-    up[:n_positive, 3, 0] = 0.
-    up[n_positive:, 3, 1] = 0.
+    up[:, 3, 0] = 0.
     fit = cp.ConditionalPopulationFit(s, up, dn)
-    value, grad = fit.loss(p)
-    assert abs(grad[-1]) < 1e-10
-    for delta in [-.1, .1]:
-        trial = p.copy()
-        trial[-1] += delta
-        assert fit.loss(trial)[0] > value
+    np.testing.assert_allclose(fit.per_object(P0)[0], np.log(2. / 3.))

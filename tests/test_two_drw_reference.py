@@ -47,7 +47,7 @@ def test_reference_prior_once_and_likelihood_mass_unchanged():
     # Hubble's fitted marginal color law coincides with the standalone law
     # when evaluated at center 0 and width 1. Only coordinate pivots differ.
     pars = cp.BOUNDS.mean(axis=1)
-    pars[8:10] = 0.0
+    pars[7:9] = 0.0
     t = x[..., 1] / LN10 - np.log10(cp.TAU_PIVOT)
     hubble = table[..., 3] + cp.prediction_log_prior(pars, t, q[..., 2], j)
     np.testing.assert_allclose(softmax(hubble.ravel()), softmax(expected.ravel()), atol=2e-15)

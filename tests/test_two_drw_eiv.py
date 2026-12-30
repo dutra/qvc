@@ -151,7 +151,7 @@ def test_conditional_likelihood_with_different_budgets_and_gates(monkeypatch):
         np.ones(4),
     )
     pars = cp.BOUNDS.mean(axis=1)
-    pars[cp.NAMES.index("rho_sigma_eta")] = .45
+    pars[cp.NAMES.index("mean_color")] = .45
     p = prior()
     true_gates = [
         (

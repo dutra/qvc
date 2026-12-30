@@ -9,7 +9,7 @@ from qvc.hubble import conditional_population as cp
 from qvc.hubble import quality_cuts as qc
 from qvc.hubble.expected_bias import expected_bias
 
-P0 = np.array([.3, -23., 7., -3., np.log(.12), .2, -.05, np.log(.3), 0., np.log(.8), -.3])
+P0 = np.array([.3, -23., 7., -3., np.log(.12), .2, np.log(.3), .15, np.log(.8)])
 
 
 @pytest.fixture(scope="module")

@@ -8,8 +8,8 @@ from qvc.hubble.prediction_pivots import pivot_coordinates
 from qvc.hubble.two_drw import prediction_audit
 from qvc.light_curve.two_drw.priors import MAG, prior
 
-P = np.array([.32, -23.1, 8.2, -2.8, np.log(.12), .31, -.08,
-              np.log(.29), .2, np.log(.8), .4])
+P = np.array([.32, -23.1, 8.2, -2.8, np.log(.12), .31,
+              np.log(.29), .2, np.log(.8)])
 
 
 def spectra():
@@ -34,7 +34,7 @@ def test_physical_pivot_equal_mean_over_retained_agns():
                          object_id=oid, lc_nodes=nodes, log_jeffreys=j,
                          ancestor=np.tile(np.arange(n), (2, 1)))
         s, t, u, m = np.moveaxis(nodes, -1, 0)
-        lw = m + j - .5 * ((u - P[8]) / np.exp(P[9]))**2
+        lw = m + j - .5 * ((u - P[7]) / np.exp(P[8]))**2
         lw -= .5 * ((t - np.log10(940 / 200)) / .55)**2
         w = softmax(lw)
         expected.append([np.sum(w * .2 * 10**s), np.sum(w * 200 * 10**t)])
