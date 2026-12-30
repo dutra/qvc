@@ -19,7 +19,7 @@ def main():
     spectra.add_argument("--full-response", action="store_true", help="Verify Full Response variant settings")
     spectra.add_argument("--expect-target-accept", type=float)
     light = stages.add_parser("light_curve")
-    light.add_argument("--expect-eta-loc", type=float, default=-0.8)
+    light.add_argument("--expect-eta-loc", type=float, default=-0.48)
     light.add_argument("--expect-eta-scale", type=float, default=0.25)
     hubble = stages.add_parser("hubble")
     hubble.add_argument("--expect-sed-max", type=float, default=5)
@@ -68,11 +68,12 @@ def main():
         print("JAXSEDFit", jaxsedfit.__file__)
     elif args.stage == "light_curve":
         import numpy as np
+        from numpyro.distributions import Normal
         from qvc.light_curve.fit_light_curves import eta_sigma_prior
 
         prior = eta_sigma_prior()
-        normal = getattr(prior, "base_dist", prior)
-        np.testing.assert_allclose([normal.loc, normal.scale], [args.expect_eta_loc, args.expect_eta_scale])
+        check(isinstance(prior, Normal), "Expected an untruncated Normal prior for eta_sigma")
+        np.testing.assert_allclose([prior.loc, prior.scale], [args.expect_eta_loc, args.expect_eta_scale])
     else:
         from qvc.hubble import cuts, hubble_eiv_lf, hubble_eiv_jax_gpu
 
