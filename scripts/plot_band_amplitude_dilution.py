@@ -153,8 +153,12 @@ class DilutionToy:
             sigma = center * fwhm / 2.998e5 / 2.355
             profile = np.exp(-0.5 * ((wr - center) / sigma) ** 2) / (np.sqrt(2 * np.pi) * sigma)
             lines += ew * np.interp(center, wr, cont) * profile
-        fe = np.loadtxt(resource_dir / "templates" / "Fe_d11-m20-20.5.txt")
-        fe_raw = np.interp(wr, fe[:, 0], fe[:, 1], left=0.0, right=0.0)
+        # Use the same UV/optical composite and vacuum wavelengths as JAXSEDFit.
+        # The toy still fits one equivalent width over the UV window.
+        from jaxsedfit.context.templates import _load_vendored_feii_template
+
+        fe_wave, fe_flux = _load_vendored_feii_template()
+        fe_raw = np.interp(wr, fe_wave, fe_flux, left=0.0, right=0.0)
         uv = (wr >= 2200.0) & (wr <= 3090.0)
         fe_unit = fe_raw / np.trapezoid(fe_raw[uv] / cont[uv], wr[uv])  # UV Fe II EW = 1 A
         lam_cm = wr * 1e-8

@@ -3204,28 +3204,15 @@ def test_plot_hubble_residual_chi2_annotation_uses_selection_widths(
     hubble_plotting.plt.close("all")
 
 
-def test_biased_residual_panel_ylim_contains_binned_error_bars():
-    inside = (
-        np.array([0.8, 1.2]),
-        np.array([-1.4, 0.9]),
-        np.array([0.3, 0.2]),
-        np.array([5, 6]),
-    )
-    outside = (
-        np.array([0.3, 3.4]),
-        np.array([-0.4, 1.8]),
-        np.array([0.1, 0.5]),
-        np.array([4, 3]),
-    )
-
-    lower, upper = hubble_plotting._biased_residual_panel_ylim(inside, outside)
-
-    assert lower == pytest.approx(-2.3 * 1.08)
-    assert upper == pytest.approx(2.3 * 1.08)
-    for stats in (inside, outside):
-        _, means, errors, _ = stats
-        assert np.all(means - errors > lower)
-        assert np.all(means + errors < upper)
+def test_residual_limits_stay_fixed_for_offscale_error_bars():
+    fig, ax = hubble_plotting.plt.subplots()
+    try:
+        ax.errorbar([0.8, 1.2], [-1.4, 0.9], yerr=[0.1, 0.5])
+        hubble_plotting._set_residual_limits(ax)
+        assert ax.get_ylim() == pytest.approx((-0.7, 0.7))
+        assert ax.get_yticks() == pytest.approx([-0.5, 0.0, 0.5])
+    finally:
+        hubble_plotting.plt.close(fig)
 
 
 def test_plot_hubble_has_no_likelihood_space_chi2_override_arguments():

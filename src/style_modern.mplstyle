@@ -1,0 +1,73 @@
+# "modern" figure style: the look of plots/hubble/fiducial_nice/proposals/proposal_A_survey_style_*.
+# It is style.mplstyle plus the overrides of hd_common.apj_style(base=9), in one file.
+# Use:  plt.style.use("<repo>/src/style_modern.mplstyle")
+#
+# Conventions that a stylesheet cannot hold (follow them in the plotting code):
+#   - Paper-size figures at true font size: 7.1 in wide (full page) or 3.5 in (one column).
+#   - Stacked panels share x with hspace = 0; side-by-side panels share y with wspace = 0.
+#   - Okabe-Ito colours (the colour cycle below), one meaning per colour within a figure set;
+#     data in dark grey 0.45 or black, reference lines 0.15 dashed, annotations 0.45 at size 7-7.5.
+#   - Binned points: filled circles, ms 3.6, thin white edge (mec white, mew 0.5), error bars without caps.
+#     Second series: open squares (mfc white, mec 0.35). Single objects: tiny grey dots, alpha 0.3, rasterized.
+#   - Lines lw 1.1-1.3; 68% bands as fill_between with alpha 0.25 and no edge.
+#   - Labels written on the figure in the colour of what they label; any legend frameless.
+#   - Ranges not used are shaded lightly (0.955) with thin 0.7 edge lines. Panel letters (a), (b) in a corner.
+#   - Layout from top to bottom: one or two lines of plain explanation, then the legend, then the panels.
+#   - Save as vector PDF; rasterize only dense scatter.
+
+# --- Fonts ---
+font.family: sans-serif
+font.sans-serif: DejaVu Sans
+mathtext.fontset: dejavusans
+font.size: 9
+axes.labelsize: 10.5
+axes.titlesize: 9
+legend.fontsize: 8.2
+xtick.labelsize: 9
+ytick.labelsize: 9
+figure.titlesize: 10
+text.usetex: False
+
+# --- Figure and Axes ---
+figure.figsize: 7.1, 4.4
+axes.linewidth: 0.8
+axes.facecolor: white
+axes.grid: False
+axes.prop_cycle: cycler('color', ['0072B2', 'D55E00', '009E73', 'E69F00', 'CC79A7', '56B4E9', '000000'])
+
+# --- Ticks ---
+xtick.direction: in
+xtick.top: True
+xtick.minor.visible: True
+xtick.major.size: 3.5
+xtick.major.width: 0.8
+xtick.minor.size: 2.0
+xtick.minor.width: 0.6
+
+ytick.direction: in
+ytick.right: True
+ytick.minor.visible: True
+ytick.major.size: 3.5
+ytick.major.width: 0.8
+ytick.minor.size: 2.0
+ytick.minor.width: 0.6
+
+# --- Lines, markers, error bars ---
+lines.linewidth: 1.2
+lines.markersize: 3.6
+lines.markeredgewidth: 0.5
+errorbar.capsize: 0
+
+# --- Legend ---
+legend.frameon: False
+legend.handlelength: 1.8
+legend.borderaxespad: 0.3
+legend.columnspacing: 1.0
+
+# --- Savefig ---
+savefig.dpi: 300
+savefig.bbox: tight
+savefig.facecolor: white
+savefig.pad_inches: 0.1
+pdf.fonttype: 42
+ps.fonttype: 42

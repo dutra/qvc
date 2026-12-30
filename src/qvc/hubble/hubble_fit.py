@@ -5890,6 +5890,11 @@ def run_single(df_agn, df_agn_all, df_pantheon, _sna_L, _sna_Lower, _sna_LogdetC
         print("Skipping plots, returning results...")
         return flat_samples, model_labels, dm_interp, logZ, logZerr, None, age, age_err
 
+    from qvc.hubble.paper_diagnostics import write_hubble_diagnostics
+    write_hubble_diagnostics(
+        df_agn_pass2_fit_selection, plot_path, _get_direct_completeness_params()
+    )
+
     if plot_completeness and completeness:
         # Plot the same parent and configuration used by inference. Rebuilding
         # from bright-selected or sigma-clipped rows changes the map numerator.
