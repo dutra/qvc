@@ -725,12 +725,6 @@ def effective_fit_bal_flag(z):
     return bool(np.isfinite(z) and z > 2.0)
 
 
-def effective_fit_bc_flag(z, requested=True):
-    """Disable Balmer-continuum fitting for high-redshift spectra."""
-    z = safe_float(z)
-    return bool(requested) and (not np.isfinite(z) or z <= 1.5)
-
-
 def estimate_m2500_from_model(q):
     """Estimate reddened and intrinsic apparent mags at rest-frame 2500A from PL draws."""
     if not hasattr(q, "numpyro_samples") or q.numpyro_samples is None:
@@ -1143,7 +1137,6 @@ def compute_derived_results(result, q, args):
     """
     # result["best"] = True
     # result["decomp_host"] = bool(args.decompose_host)
-    # result["BC"] = bool(args.fit_bc)
     # result["poly"] = bool(args.fit_poly)
     # result["npca_qso"] = 10 if args.decompose_host else -1
 
@@ -1726,10 +1719,8 @@ def run_one_fit(rec, args):
         fit_name = f"z{rec['z']:.3f}_{rec['sdss_name']}"
         prior_config = build_default_prior_config(flux, redshift=float(rec["z"]))
         decompose_host_eff = effective_decompose_host_flag(rec["z"], requested=args.decompose_host)
-        fit_bc_eff = effective_fit_bc_flag(rec["z"], requested=args.fit_bc)
         fit_bal_eff = effective_fit_bal_flag(rec["z"])
         result["decompose_host_effective"] = bool(decompose_host_eff)
-        result["fit_bc_effective"] = bool(fit_bc_eff)
         result["fit_bal_effective"] = bool(fit_bal_eff)
         psf_bands_all, psf_mags_all, psf_mag_errs_all = build_psf_photometry_inputs(rec)
         result["bands_used"] = "".join(psf_bands_all)
@@ -1760,6 +1751,8 @@ def run_one_fit(rec, args):
                 plot_diagnostics=args.plot_mcmc_diagnostics,
                 diagnostics_kwargs={"save_fig_path": args.fig_dir},
             )
+            continuum = getattr(getattr(q, "config", None), "continuum", None)
+            result["fit_bc_effective"] = getattr(continuum, "fit_balmer_continuum", np.nan)
             if len(psf_bands_all) > 0 and not bool(getattr(q, "use_psf_phot", False)):
                 raise RuntimeError(
                     f"Saved samples for {fit_name} were fit without PSF photometry, "
@@ -1797,7 +1790,6 @@ def run_one_fit(rec, args):
                 continuum=ContinuumConfig(
                     fit_power_law=args.fit_pl,
                     fit_feii=args.fit_fe,
-                    fit_balmer_continuum=fit_bc_eff,
                     fit_polynomial_tilt=args.fit_poly,
                     fit_reddening=True,
                 ),
@@ -1830,6 +1822,7 @@ def run_one_fit(rec, args):
                 ),
                 prior_config=prior_config_for_fit_config(prior_config),
             )
+            result["fit_bc_effective"] = bool(config.continuum.fit_balmer_continuum)
             q = JAXQSOFit(config)
             fit_result = q.fit(
                 verbose=args.verbose,
@@ -1980,10 +1973,6 @@ def parse_args():
     p.set_defaults(fit_fe=True)
     p.add_argument("--fit-fe", dest="fit_fe", action="store_true")
     p.add_argument("--no-fit-fe", dest="fit_fe", action="store_false")
-
-    p.set_defaults(fit_bc=True)
-    p.add_argument("--fit-bc", dest="fit_bc", action="store_true")
-    p.add_argument("--no-fit-bc", dest="fit_bc", action="store_false")
 
     p.set_defaults(fit_poly=True)
     p.add_argument("--fit-poly", dest="fit_poly", action="store_true")

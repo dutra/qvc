@@ -276,7 +276,7 @@ def test_linearized_disk_outputs_remain_centered_across_unphysical_tails():
 
 
 def test_linearized_psf_fraction_respects_bounds_and_local_derivative(monkeypatch):
-    monkeypatch.setattr(joint, "psf_host_capture_fraction", lambda r, scale, law: .5 / scale)
+    monkeypatch.setattr(joint, "psf_host_capture_fraction", lambda r, scale: .5 / scale)
     offsets = np.array([-3., -1.e-5, 0., 1.e-5, 3.])
     prediction = dict(rest_wave=np.array([2000., 3000.]), host_total_rest_sed=(1+offsets[:, None])*np.ones((5, 2)),
                       dust_rest_sed=np.zeros((5, 2)), agn_rest_sed=np.ones((5, 2)),

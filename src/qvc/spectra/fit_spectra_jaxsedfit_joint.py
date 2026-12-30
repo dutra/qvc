@@ -1676,8 +1676,6 @@ def build_joint_config(
             rest_wave_min=100.0,
             rest_wave_max=3.0e6,
             fit_host_kinematics=True,
-            extend_dust=True,
-            extended_dust_max=1.0,
             stellar_escaping_uv_specific_rate_scale_gyr_inv=0.30,
             stellar_to_nuclear_disk_uv_ratio_scale=0.25,
         ),
@@ -1689,7 +1687,6 @@ def build_joint_config(
             tied_lines=args.fit_lines,
             use_smart_line_priors=True,
             fit_feii=args.fit_fe,
-            **({"fit_balmer_continuum": args.fit_bc} if args.fit_bc is not None else {}),
             line_flux_scale_mjy=args.line_flux_scale_mjy,
             custom_components=bal_components,
             **line_extrapolation_kwargs,
@@ -1740,9 +1737,6 @@ def build_joint_config(
     config.prior_config.agn.log_pl_bend_width = dist.TruncatedNormal(
         np.log(0.9), 0.70, low=np.log(0.1), high=np.log(10.0)
     )
-    config.galaxy.psf_host_response = "gaussian_fit"
-    # Narrow lines as a point source: captured like the nucleus, not like the host.
-    config.agn.narrow_line_spatial = "point_like"
     # Balmer continuum: velocity prior width 0.4 below and 0.3 above its center (in ln).
     # The tested HostUV model leaves its strength to the native prior.
     config.agn.balmer_velocity_sigma_high = 0.3
@@ -1802,43 +1796,14 @@ def predict_catalog_posterior(fitter, *, kind, **prediction_kwargs):
     )
 
 
-def psf_host_response_of(config):
-    """Return the PSF host-capture law of a JAXSEDFit config.
+def psf_host_capture_fraction(effective_radius_arcsec, host_scale_arcsec):
+    """Use the same Gaussian PSF response as JAXSEDFit's photometry model."""
+    from jaxsedfit.model.aperture import _gaussian_psf_fit_capture_fraction
 
-    ``"circular"`` when the config has no ``galaxy.psf_host_response`` (a
-    JAXSEDFit that predates the option can fit only the circular law).
-    """
-    galaxy = getattr(config, "galaxy", None)
-    law = getattr(galaxy, "psf_host_response", None)
-    if law is None:
-        return "circular"
-    return str(law).strip().lower()
-
-
-def psf_host_capture_fraction(effective_radius_arcsec, host_scale_arcsec, psf_host_response):
-    """Host capture fraction of PSF photometry under JAXSEDFit's own law.
-
-    Calls the capture function that the JAXSEDFit model applies to PSF bands
-    for ``psf_host_response`` so the derived fraction matches the fitted model.
-    """
-    from jaxsedfit.model import aperture
-
-    law = "circular" if psf_host_response is None else str(psf_host_response).strip().lower()
-    if law == "circular":
-        capture_fn = aperture._host_capture_fraction
-    elif law == "gaussian_fit":
-        capture_fn = getattr(aperture, "_gaussian_psf_fit_capture_fraction", None)
-        if capture_fn is None:
-            raise ValueError(
-                "psf_host_response='gaussian_fit' requires a JAXSEDFit that provides "
-                "_gaussian_psf_fit_capture_fraction."
-            )
-    else:
-        raise ValueError(
-            f"Unknown psf_host_response {psf_host_response!r}; expected "
-            "'circular' or 'gaussian_fit'."
-        )
-    return np.asarray(capture_fn(effective_radius_arcsec, host_scale_arcsec), dtype=float)
+    return np.asarray(
+        _gaussian_psf_fit_capture_fraction(effective_radius_arcsec, host_scale_arcsec),
+        dtype=float,
+    )
 
 
 def add_sdss_psf_host_fraction_prediction(
@@ -1847,15 +1812,11 @@ def add_sdss_psf_host_fraction_prediction(
     rest_wavelength=HOST_FRACTION_REST_WAVELENGTH_ANGSTROM,
     psf_fwhm_arcsec=SDSS_TYPICAL_PSF_FWHM_ARCSEC,
     linearized=False,
-    psf_host_response="circular",
 ):
-    """Add posterior PSF host fractions using main's fitted host scale.
+    """Predict the host fraction for a Gaussian PSF with typical SDSS seeing.
 
-    The typical SDSS FWHM is used only for this derived prediction. It is not
-    supplied to the fitted photometry and therefore cannot change the
-    likelihood or sampled latent sites. ``psf_host_response`` must be the
-    fitted config's ``galaxy.psf_host_response`` so the capture law matches
-    the model that produced the posterior.
+    This derived quantity uses the fitted host scale. The photometric seeing
+    and the circular spectroscopic fiber apertures in the fit are unchanged.
     """
     required = (
         "rest_wave",
@@ -1941,12 +1902,12 @@ def add_sdss_psf_host_fraction_prediction(
             raise ValueError("Invalid host or AGN flux at the Laplace center.")
         step = 1.e-4
         cap = psf_host_capture_fraction(
-            effective_radius, np.exp(scale + np.array([-step, 0., step])), psf_host_response
+            effective_radius, np.exp(scale + np.array([-step, 0., step]))
         )
         if not np.all(np.isfinite(cap)) or np.any(cap <= 0):
             raise ValueError("Invalid PSF capture at the Laplace center.")
         slope = (np.log(cap[2]) - np.log(cap[0])) / (2 * step)
-        capture = psf_host_capture_fraction(effective_radius, np.exp(log_scale), psf_host_response)
+        capture = psf_host_capture_fraction(effective_radius, np.exp(log_scale))
         if h == 0 or a == 0:
             fractions = np.full(n_draws, float(a == 0))
         else:
@@ -1954,7 +1915,7 @@ def add_sdss_psf_host_fraction_prediction(
             fractions = expit(odds + (host_2500-h)/h - (agn_2500-a)/a + slope*(log_scale-scale))
     else:
         host_scale = np.exp(log_scale)
-        capture = psf_host_capture_fraction(effective_radius, host_scale, psf_host_response)
+        capture = psf_host_capture_fraction(effective_radius, host_scale)
         captured_host = capture * host_2500
         denominator = agn_2500 + captured_host
         fractions = np.where(denominator > 0.0, captured_host / denominator, np.nan)
@@ -3393,18 +3354,11 @@ def validate_resume_bal_fitter(fitter, path, *, expected_enabled=True):
         )
 
 
-def validate_resume_balmer_continuum_fitter(fitter, path, args):
-    """Require the saved Balmer component to match the requested model."""
-    saved = fitter.config.agn.fit_balmer_continuum
-    expected = args.fit_bc
-    if expected is None:
-        from jaxsedfit import AGNConfig
-
-        expected = AGNConfig.fit_balmer_continuum
-    if saved != expected:
+def validate_resume_balmer_continuum_fitter(fitter, path):
+    """Prevent combining posteriors with and without the Balmer continuum."""
+    if not fitter.config.agn.fit_balmer_continuum:
         raise IncompatibleBalmerContinuumResumeError(
-            f"Resume bundle {path} has fit_balmer_continuum={saved}, "
-            f"but the requested fit requires {expected}."
+            f"Resume bundle {path} was fitted without the Balmer continuum."
         )
 
 
@@ -3842,7 +3796,7 @@ def run_one_fit(
             kind="plot",
         )
         prediction = add_sdss_psf_host_fraction_prediction(
-            prediction, linearized=uses_laplace(args), psf_host_response=psf_host_response_of(fitter.config)
+            prediction, linearized=uses_laplace(args)
         )
         m2500_samples = posterior_samples_for_m2500(
             fit_result.samples,
@@ -4045,7 +3999,7 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
         source_path,
         expected_enabled=bal_enabled_for_redshift(args, rec["z"]),
     )
-    validate_resume_balmer_continuum_fitter(fitter, source_path, args)
+    validate_resume_balmer_continuum_fitter(fitter, source_path)
     config = fitter.config
     uv_scale = getattr(config.galaxy, "stellar_escaping_uv_specific_rate_scale_gyr_inv", None)
     result["stellar_escaping_uv_specific_rate_scale_gyr_inv"] = legacy.safe_float(uv_scale)
@@ -4067,7 +4021,7 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
         kind="plot",
     )
     prediction = add_sdss_psf_host_fraction_prediction(
-        prediction, linearized=uses_laplace(args), psf_host_response=psf_host_response_of(fitter.config)
+        prediction, linearized=uses_laplace(args)
     )
     m2500_samples = posterior_samples_for_m2500(
         fitter.samples,
@@ -4788,7 +4742,6 @@ def parse_args(argv=None):
     parser.set_defaults(
         fit_lines=True,
         fit_fe=True,
-        fit_bc=None,
         fit_bal=True,
         save_fig=True,
         save_jaxsedfit_samples=True,
@@ -4881,7 +4834,6 @@ def parse_args(argv=None):
     )
     parser.add_argument("--no-fit-lines", dest="fit_lines", action="store_false")
     parser.add_argument("--no-fit-fe", dest="fit_fe", action="store_false")
-    parser.add_argument("--no-fit-bc", dest="fit_bc", action="store_false")
     parser.add_argument("--no-save-fig", dest="save_fig", action="store_false")
     parser.add_argument("--no-save-jaxsedfit-samples", dest="save_jaxsedfit_samples", action="store_false")
     args = parser.parse_args(argv)

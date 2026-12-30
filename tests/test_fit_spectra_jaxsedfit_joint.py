@@ -271,7 +271,6 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
         sed_n_wave=512,
         fit_lines=True,
         fit_fe=False,
-        fit_bc=None,
         fit_bal=True,
         line_flux_scale_mjy=0.2,
         photometry_systematics=0.08,
@@ -1158,13 +1157,18 @@ def test_spectral_fraction_failure_schema_and_cleanup():
     assert all(np.isnan(result[key]) for key in fields)
 
 
+def _gaussian_psf_capture(host_scale):
+    from scipy.special import exp1
+
+    sigma = joint.SDSS_TYPICAL_PSF_FWHM_ARCSEC / 2.354820045
+    a = np.asarray(host_scale)**2 / (4.0 * sigma**2)
+    return 1.0 - a * np.exp(a) * exp1(a)
+
+
 def _component_prediction(filter_names):
     total = np.tile(np.arange(1.0, len(filter_names) + 1.0), (4, 1))
     desired_host_fraction = np.array([0.2, 0.3, 0.4, 0.5])
-    effective_radius = (
-        np.sqrt(2.0) * joint.SDSS_TYPICAL_PSF_FWHM_ARCSEC / 2.354820045
-    )
-    capture = effective_radius**2 / (effective_radius**2 + 1.0)
+    capture = _gaussian_psf_capture(1.0)
     agn_2500 = capture * (1.0 - desired_host_fraction) / desired_host_fraction
     rest_wave = np.broadcast_to(np.array([2000.0, 3000.0]), (4, 2))
     prediction = {
@@ -1512,7 +1516,6 @@ def test_m2500_catalog_validation_requires_same_success_schema():
 
 def _hybrid_args(tmp_path):
     return SimpleNamespace(
-        fit_bc=True,
         resume=str(tmp_path / "old"),
         resume_run_name="old_run",
         resume_only=False,
@@ -1790,12 +1793,7 @@ def test_sdss_psf_host_fraction_uses_prediction_only_typical_fwhm():
 
     result = joint.add_sdss_psf_host_fraction_prediction(prediction)
 
-    effective_radius = (
-        np.sqrt(2.0) * joint.SDSS_TYPICAL_PSF_FWHM_ARCSEC / 2.354820045
-    )
-    capture = effective_radius**2 / (
-        effective_radius**2 + np.array([1.0, 2.0]) ** 2
-    )
+    capture = _gaussian_psf_capture([1.0, 2.0])
     host = np.array([2.3, 3.2])
     agn = np.array([5.0, 6.0])
     expected = capture * host / (agn + capture * host)
@@ -1818,46 +1816,10 @@ def _host_fraction_prediction(host_scale_arcsec):
     }
 
 
-def test_psf_host_fraction_circular_law_is_bit_identical_to_old_formula():
+def test_psf_host_fraction_matches_gaussian_response():
     host_scale = np.array([0.3, 1.0, 2.0, 5.0])
-    prediction = _host_fraction_prediction(host_scale)
-    effective_radius = (
-        np.sqrt(2.0) * joint.SDSS_TYPICAL_PSF_FWHM_ARCSEC / 2.354820045
-    )
-    old_capture = effective_radius**2 / (
-        effective_radius**2 + np.exp(np.log(host_scale)) ** 2
-    )
-    host, agn = 2.3, 5.0
-    old_fraction = old_capture * host / (agn + old_capture * host)
-
-    class OldConfig:
-        class galaxy:
-            pass
-
-    for law in (joint.psf_host_response_of(OldConfig()), "circular"):
-        assert law == "circular"
-        result = joint.add_sdss_psf_host_fraction_prediction(
-            prediction, psf_host_response=law
-        )
-        np.testing.assert_array_equal(
-            result["component_host_capture_fraction"][:, 0], old_capture
-        )
-        np.testing.assert_array_equal(
-            result["component_host_fraction"][:, 0], old_fraction
-        )
-
-
-def test_psf_host_fraction_gaussian_fit_law_uses_gaussian_response():
-    from scipy.special import exp1
-
-    host_scale = np.array([0.3, 1.0, 2.0, 5.0])
-    result = joint.add_sdss_psf_host_fraction_prediction(
-        _host_fraction_prediction(host_scale), psf_host_response="gaussian_fit"
-    )
-    sigma = joint.SDSS_TYPICAL_PSF_FWHM_ARCSEC / 2.354820045
-    a = host_scale**2 / (4.0 * sigma**2)
-    # Gaussian PSF-fit response P(a) = 1 - a exp(a) E1(a), evaluated with scipy.
-    capture = 1.0 - a * np.exp(a) * exp1(a)
+    result = joint.add_sdss_psf_host_fraction_prediction(_host_fraction_prediction(host_scale))
+    capture = _gaussian_psf_capture(host_scale)
     host, agn = 2.3, 5.0
     expected = capture * host / (agn + capture * host)
     np.testing.assert_allclose(
@@ -1866,35 +1828,6 @@ def test_psf_host_fraction_gaussian_fit_law_uses_gaussian_response():
     np.testing.assert_allclose(
         result["component_host_fraction"][:, 0], expected, rtol=1e-10
     )
-
-
-def test_psf_host_fraction_gaussian_fit_vs_circular_extended_and_compact():
-
-    fwhm = joint.SDSS_TYPICAL_PSF_FWHM_ARCSEC
-    # Extended host R/FWHM = 1.1, compact host R/FWHM = 0.25.
-    prediction = _host_fraction_prediction(np.array([1.1 * fwhm, 0.25 * fwhm]))
-    circular = joint.add_sdss_psf_host_fraction_prediction(
-        prediction, psf_host_response="circular"
-    )["component_host_fraction"][:, 0]
-    gaussian = joint.add_sdss_psf_host_fraction_prediction(
-        prediction, psf_host_response="gaussian_fit"
-    )["component_host_fraction"][:, 0]
-    assert gaussian[0] > circular[0]
-    assert gaussian[1] < circular[1]
-    assert circular[1] - gaussian[1] < 0.05 * circular[1]
-
-
-def test_psf_host_response_of_reads_config_and_rejects_unknown_law():
-    class Galaxy:
-        psf_host_response = " Gaussian_Fit "
-
-    class Config:
-        galaxy = Galaxy()
-
-    assert joint.psf_host_response_of(Config()) == "gaussian_fit"
-    assert joint.psf_host_response_of(object()) == "circular"
-    with pytest.raises(ValueError, match="Unknown psf_host_response"):
-        joint.psf_host_capture_fraction(1.0, 1.0, "annulus")
 
 
 def test_verify_new_posterior_bundle_requires_v2_schema(tmp_path):
@@ -2012,13 +1945,10 @@ def test_resume_bal_validation_requires_saved_bal_components(tmp_path):
     )
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_resume_checks_balmer_setting_independently_of_coverage(tmp_path, enabled):
-    fitter = SimpleNamespace(config=SimpleNamespace(agn=SimpleNamespace(fit_balmer_continuum=enabled)))
-    path = tmp_path / "samples.h5"
-    joint.validate_resume_balmer_continuum_fitter(fitter, path, SimpleNamespace(fit_bc=None if enabled else False))
+def test_resume_rejects_fits_without_balmer_continuum(tmp_path):
+    fitter = SimpleNamespace(config=SimpleNamespace(agn=SimpleNamespace(fit_balmer_continuum=False)))
     with pytest.raises(joint.IncompatibleBalmerContinuumResumeError):
-        joint.validate_resume_balmer_continuum_fitter(fitter, path, SimpleNamespace(fit_bc=not enabled))
+        joint.validate_resume_balmer_continuum_fitter(fitter, tmp_path / "samples.h5")
 
 
 def test_resume_preflight_rejects_shared_group_bundle(tmp_path):
@@ -3156,7 +3086,6 @@ def _anchor_config_args(tmp_path, **options):
         sed_n_wave=512,
         fit_lines=True,
         fit_fe=True,
-        fit_bc=True,
         fit_bal=False,
         line_flux_scale_mjy=0.1,
         photometry_systematics=0.08,
@@ -3607,7 +3536,6 @@ def _sub_lyman_config_args(tmp_path, **overrides):
         sed_n_wave=512,
         fit_lines=True,
         fit_fe=False,
-        fit_bc=True,
         fit_bal=False,
         line_flux_scale_mjy=0.2,
         photometry_systematics=0.08,

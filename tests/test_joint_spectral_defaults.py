@@ -69,12 +69,10 @@ def test_native_full_response_defaults(tmp_path):
     assert cfg.agn.feii_template.wave is None
     assert cfg.likelihood.photometry_band_floor_replaces_variability
     assert cfg.likelihood.fit_agn_variability_index
-    assert cfg.agn.spectrum_calibration_on_all_light and cfg.galaxy.extend_dust
+    assert cfg.agn.fit_spectrum_tilt
     assert cfg.galaxy.extended_dust_max == 1.0
-    assert cfg.galaxy.psf_host_response == "gaussian_fit"
     size = cfg.prior_config.likelihood.log_host_capture_scale_arcsec
     np.testing.assert_allclose([size.loc, size.scale], [np.log(0.607), 0.25 * np.log(10.0)], atol=0.01)  # z = 1
-    assert cfg.agn.narrow_line_spatial == "point_like"
     assert cfg.agn.balmer_velocity_sigma_high == 0.3
     assert (cfg.agn.balmer_continuum_ratio_limit, cfg.agn.balmer_continuum_ratio_sigma) == (None, 0.35)
     assert cfg.galaxy.stellar_escaping_uv_specific_rate_scale_gyr_inv == pytest.approx(.30)
@@ -100,10 +98,6 @@ def test_native_full_response_defaults(tmp_path):
     assert cfg.likelihood.spectrum_agn_variability_prior_sigma_dex == pytest.approx(0.1)
     assert cfg.likelihood.fit_agn_variability_responsivity
     assert cfg.likelihood.photometry_band_floor == {b + "_sdss": 0.05 for b in "ugriz"}
-
-
-def test_explicit_balmer_exclusion(tmp_path):
-    assert not _build(tmp_path, "--no-fit-bc")[0].agn.fit_balmer_continuum
 
 
 def test_host_size_prior_is_five_kpc_at_every_redshift():
@@ -149,22 +143,14 @@ def test_host_priors_are_kept_by_saved_fits(tmp_path, section, name):
         np.testing.assert_allclose(used.log_prob(points), expected.log_prob(points), rtol=1e-6)
 
 
-def test_balmer_and_narrow_line_options_are_kept_by_saved_fits(tmp_path):
-    """A saved fit restores its own options; one saved before them keeps the old treatment."""
+def test_balmer_priors_survive_config_serialization(tmp_path):
     from jaxsedfit.config import fit_config_from_mapping, serialize_config
 
     cfg = _build(tmp_path)[0]
-    names = ("narrow_line_spatial", "balmer_velocity_sigma_high", "balmer_continuum_ratio_limit")
-    default = fit_config_from_mapping(serialize_config(cfg))
-    assert [getattr(default.agn, n) for n in names] == ["point_like", 0.3, None]
-    # A saved explicit research setting must survive even when the current
-    # production default leaves the Balmer strength uncapped.
-    cfg.agn.balmer_continuum_ratio_limit = 0.3
-    saved = serialize_config(cfg)
-    assert [getattr(fit_config_from_mapping(saved).agn, n) for n in names] == ["point_like", 0.3, 0.3]
-    for name in (*names, "balmer_continuum_ratio_sigma"):
-        del saved["agn"][name]
-    assert [getattr(fit_config_from_mapping(saved).agn, n) for n in names] == ["extended", None, None]
+    restored = fit_config_from_mapping(serialize_config(cfg))
+    assert restored.agn.fit_balmer_continuum
+    assert restored.agn.balmer_velocity_sigma_high == pytest.approx(0.3)
+    assert restored.agn.balmer_continuum_ratio_limit is None
 
 
 def _import_flags(env_extra, code):
