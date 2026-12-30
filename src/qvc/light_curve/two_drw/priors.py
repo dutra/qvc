@@ -87,7 +87,7 @@ class Prior:
         return out
 
     def fingerprint(self):
-        """Identify the latent-to-physical map, independently of data identity."""
+        """Identify the latent map and adopted measurement law."""
         digest = hashlib.sha256(b"qvc.two-drw-prior.v1")
         digest.update(self.name.encode())
         terms = (
@@ -95,6 +95,10 @@ class Prior:
             ("bounded", self.bounded), ("bounds", self.bounds),
         )
         if not self.fixed:
+            from .gas import gas_model_digest
+
+            digest.update(b"diffuse-gas:")
+            digest.update(gas_model_digest().encode())
             terms += (
                 ("response", RESPONSE), ("response_max", MAX_RESPONSE),
                 ("response_logit_width", RESPONSE_LOGIT_WIDTH),
@@ -139,7 +143,7 @@ def prior(name=DEFAULT_MODEL):
         np.log(5.0),
         [-1.75] * 3,
         np.zeros(4),
-        np.log(2.0),
+        np.log(7.5),
         0.6,
     ]
     root = np.diag(
@@ -153,7 +157,7 @@ def prior(name=DEFAULT_MODEL):
             0.50,
             [0.77] * 3,
             np.ones(4),
-            0.15 * LN10,
+            0.45 * LN10,
             0.15,
         ]
     )

@@ -30,7 +30,7 @@ class Likelihood:
         self.prior = p = prior(model)
         self.visits = None if p.fixed else VisitNoise(design)
         obs = design.rows
-        self.band = design.bands
+        self.band = design.fixed_bands if p.fixed else design.bands
         if p.fixed:
             # In the fixed model sigma is in magnitudes. The line input is
             # half the total fitted line fraction. Mean levels are marginalized.

@@ -206,8 +206,16 @@ class Design:
         )
 
     @property
-    def bands(self):
+    def fixed_bands(self):
         return doubles(np.c_[np.log(self.wavelength / 2500.0), self.response])
+
+    @property
+    def bands(self):
+        """Independent response with a coherent delayed diffuse-gas loading."""
+        from .gas import GAS_LAG_DAYS, GAS_SCALE, template_band
+
+        gas_share = GAS_SCALE * template_band(self.redshift) * self.response[:, 0]
+        return doubles(np.c_[self.fixed_bands, gas_share, np.full(4, np.log(GAS_LAG_DAYS))])
 
     def fingerprint(self):
         """Identify the exact inputs, including PSF fractions and targeting contrasts."""

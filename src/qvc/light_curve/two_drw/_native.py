@@ -88,7 +88,58 @@ def doubles(x):
     return np.require(x, dtype=np.float64, requirements=["C", "A"])
 
 
+def _buffer(a, dtype=np.float64):
+    return (
+        isinstance(a, np.ndarray)
+        and a.dtype == dtype
+        and a.flags.c_contiguous
+        and a.flags.aligned
+        and np.isfinite(a).all()
+    )
+
+
+def _parameters(x, width, single=False):
+    return (
+        _buffer(x)
+        and x.ndim == 2
+        and x.shape[1] == width
+        and x.shape[0] > 0
+        and (not single or len(x) == 1)
+    )
+
+
+def _indices(x, maximum):
+    return np.all((x >= 0) & (x < maximum) & (x == np.floor(x)))
+
+
+def _independent_bands(band):
+    # The C++ readout uses row stride 10 and one shared gas lag (a[9]).
+    return (
+        _buffer(band)
+        and band.shape == (4, 10)
+        and (band[:, 8] >= 0).all()
+        and np.all(band[:, 9] == band[0, 9])
+        and -700. < band[0, 9] < 700.
+    )
+
+
+def _independent_arrays(obs, band, x, max_aux=24, single=False):
+    return (
+        _buffer(obs)
+        and obs.ndim == 2
+        and obs.shape[0] > 0
+        and 6 <= obs.shape[1] <= 6 + max_aux
+        and _indices(obs[:, 1], 4)
+        and _indices(obs[:, 5], 3)
+        and (obs[:, 0] >= 0).all()
+        and _independent_bands(band)
+        and _parameters(x, 26, single)
+    )
+
+
 def evaluate(obs, band, x, gradient=False):
+    if not _independent_arrays(obs, band, x, single=gradient):
+        raise ValueError("invalid independent likelihood arrays")
     out = np.empty(27 if gradient else len(x))
     library().eval_full(
         len(obs),
@@ -106,6 +157,18 @@ def evaluate(obs, band, x, gradient=False):
 
 
 def project(row, band, x, fixed):
+    band_ok = (_buffer(band) and band.shape == (4, 3)
+               if fixed else _independent_bands(band))
+    if not (
+        _buffer(row)
+        and row.ndim == 2
+        and row.shape[1] == 6
+        and _indices(row[:, 1], 4)
+        and (row[:, 0] >= 0).all()
+        and band_ok
+        and _parameters(x, 6 if fixed else 26)
+    ):
+        raise ValueError("invalid targeting projection arrays")
     out = np.empty((len(x), 4, 4))
     if library(fixed).project_lc(
         len(row),
@@ -121,6 +184,8 @@ def project(row, band, x, fixed):
 
 
 def information(obs, band, x):
+    if not _independent_arrays(obs, band, x, max_aux=28):
+        raise ValueError("invalid reference design arrays")
     out = np.empty((len(x), 3))
     if library().infoqt(
         len(obs),
@@ -136,13 +201,27 @@ def information(obs, band, x):
 
 
 def fixed_likelihood(design, x, gradient=False):
-    n = len(design[0])
-    if (
-        design[-2].dtype != np.int32
-        or design[-2].shape != (n,)
-        or not np.isin(design[-2], [0, 1, 2]).all()
+    if not (
+        isinstance(design, (tuple, list))
+        and len(design) == 8
+        and all(_buffer(a) and a.ndim == 1 for a in design[:6])
+        and _buffer(design[-1])
+        and design[-1].ndim == 2
+        and _parameters(x, 6, gradient)
     ):
-        raise ValueError("invalid survey index")
+        raise ValueError("invalid fixed likelihood arrays")
+    n = len(design[0])
+    if not (
+        n > 0
+        and all(a.shape == (n,) for a in design[:6])
+        and (design[0] >= 0).all()
+        and design[-1].shape[0] == n
+        and 1 <= design[-1].shape[1] < 40
+        and _buffer(design[-2], np.int32)
+        and design[-2].shape == (n,)
+        and _indices(design[-2], 3)
+    ):
+        raise ValueError("invalid fixed design or survey index")
     args = [
         n,
         design[-1].shape[1],
@@ -161,18 +240,24 @@ def fixed_likelihood(design, x, gradient=False):
 
 def visit_likelihood(obs, band, x, ix, group, scale, odds, details):
     """Evaluate the visit mixture and optionally return conditional offset moments."""
-    m = len(ix)
-    if (
-        not m
-        or x.shape[1:] != (26,)
-        or obs.ndim != 2
-        or not 6 <= obs.shape[1] <= 30
-        or band.shape != (4, 8)
-        or any(a.dtype != np.int32 or a.shape != (m,) for a in (ix, group))
-        or any(not a.flags.c_contiguous for a in (obs, band, x, ix, group))
-        or any(a.dtype != np.float64 for a in (obs, band, x))
+    if not (
+        _independent_arrays(obs, band, x, single=details)
+        and _buffer(ix, np.int32)
+        and _buffer(group, np.int32)
+        and ix.ndim == 1
+        and 1 <= len(ix) <= 64
+        and group.shape == ix.shape
+        and _indices(ix, len(obs))
+        and group[0] == 0
+        and 0 <= group[-1] < 20
+        and np.all((np.diff(group) >= 0) & (np.diff(group) <= 1))
+        and np.isfinite(scale)
+        and np.isfinite(odds)
+        and scale > 0
+        and odds > 0
     ):
         raise ValueError("invalid visit likelihood arrays")
+    m = len(ix)
     loss = np.empty(len(x))
     info = np.zeros(m * (m + 2)) if details else None
     if library().visit_likelihood(

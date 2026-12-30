@@ -14,6 +14,8 @@ from qvc.light_curve.two_drw.visits import classify, VISIT_ODDS
 from test_two_drw import dense
 
 
+pytestmark = pytest.mark.usefixtures("synthetic_two_drw_template")
+
 def visits(n=12):
     rng = np.random.default_rng(299)
     size = n * 4
@@ -91,6 +93,7 @@ def test_sparse_visit_likelihood_matches_independent_dense_sum():
     d.flux[24] -= 0.37
     before = d.fingerprint()
     gp = Likelihood(d)
+    assert gp.band.shape == (4, 10) and np.all(gp.band[:, 8] > 0.0)
     rows = gp.visits.rows
     assert_array_equal(rows, [12, 13, 14, 24])
     p = gp.prior
@@ -183,11 +186,59 @@ def test_default_fitter_records_visits_and_prevents_stale_reuse(tmp_path, capsys
     assert_array_equal(result["visit_groups"], [0, 0])
     assert 0.99 < result["visit_p_extra_map"][0] <= 1
     gp = Likelihood(d)
+    # This particular synthetic saturated posterior triggered the previous
+    # weight-normalization roundoff. Compare its fitted value to both
+    # explicitly enumerated visit states, marginalizing the imaging mix.
+    p = gp.prior
+    x = p.physical(p.center + p.root @ result["modes"][result["winner"]])
+    terms = []
+    for state in (0, 1):
+        error = d.error.copy()
+        error[gp.visits.rows] = np.hypot(error[gp.visits.rows], state)
+        nll, _ = dense(replace(d, error=error), x, False)
+        terms.append(-nll + state * np.log(VISIT_ODDS) - np.log1p(VISIT_ODDS))
+    assert_allclose(result["visit_p_extra_map"][0], softmax(terms)[1], rtol=0, atol=2e-12)
     _validate_previous(gp, result, 314, str(result["schema"]))
     stale = {k: v for k, v in result.items() if not k.startswith("visit_")}
     with pytest.raises(ValueError, match="design"):
         _validate_previous(gp, stale, 314, str(result["schema"]))
 
+
+
+def test_saturated_visit_probabilities_normalized_and_invalid_native_values_rejected(monkeypatch):
+    from qvc.light_curve.two_drw import _native
+
+    d = visits()
+    d.flux[12:14] -= 0.85
+    gp = Likelihood(d)
+    assert len(gp.visits.ids) == 1 and gp.mixture
+    x = gp._matrix(gp.prior.physical(gp.prior.center))
+    m = len(gp.visits.rows)
+    # A large common loss with a small difference previously let
+    # exp(logw - logaddexp.reduce(logw)) sum to >1 at saturation.
+    probability = np.ones(2)
+    loss = np.array([1000.0, 1000.3125])
+
+    def native(obs, *_args):
+        i = 0 if obs is gp.laws[0] else 1
+        moments = np.zeros(m * (m + 2))
+        moments[-m:] = probability[i]
+        return np.array([loss[i]]), moments
+
+    monkeypatch.setattr(_native, "visit_likelihood", native)
+    assert_array_equal(gp.visits.probabilities(gp, x), np.ones(1))
+    # A handful of ulps from the native conditional summation can be
+    # sanitized, but substantial errors must never be hidden by clipping.
+    probability[0] = np.nextafter(1.0, np.inf)
+    assert_array_equal(gp.visits.probabilities(gp, x), np.ones(1))
+    for invalid in (-1e-6, 1.0 + 1e-6, np.nan, np.inf):
+        probability[0] = invalid
+        with pytest.raises(ArithmeticError, match="conditional visit probability"):
+            gp.visits.probabilities(gp, x)
+    probability[0] = 1.0
+    loss[0] = -np.inf
+    with pytest.raises(ArithmeticError, match="invalid MAP"):
+        gp.visits.probabilities(gp, x)
 
 def test_ordinary_curve_is_identical_to_gaussian_calculation():
     from qvc.light_curve.two_drw import _native

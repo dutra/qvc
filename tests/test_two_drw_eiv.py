@@ -16,6 +16,8 @@ from qvc.light_curve.two_drw import sampler
 from qvc.light_curve.two_drw.fit import reliable
 
 
+pytestmark = pytest.mark.usefixtures("synthetic_two_drw_template")
+
 def guide():
     b = np.array([[0.24, 0, 0], [0.15, 0.43, 0], [0.11, -0.3, 0.9]])
     return eiv.Guide(np.array([0.04, 0.62, -0.12]), b @ b.T)

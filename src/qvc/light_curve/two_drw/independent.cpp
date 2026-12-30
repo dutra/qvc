@@ -17,8 +17,8 @@ constexpr unsigned mask=31;
 constexpr double frac=.65;
 static_assert(mask < 64 && frac > 0.5 && frac < 1.0, "shape");
 constexpr int popn(unsigned m){return m ? int(m&1U)+popn(m>>1U) : 0;}
-constexpr int slow_idx=12+popn(mask);
-constexpr int ND=slow_idx+1, NP=26, NB=4;
+constexpr int exf=12+popn(mask), slow_idx=exf+1, exs=slow_idx+1;
+constexpr int ND=exs+1, NP=26, NB=4;
 constexpr int pair_index(int j){return 12+popn(mask & ((1u<<j)-1));}
 using std::exp;
 template<int N> struct Vec {
@@ -45,10 +45,11 @@ struct Model{
   for(int j=0;j<NB;j++)scale[j]=exp(x[20+j]);
   double f=1./(1.+exp(-x[15])),ratio=1.+exp(x[16]),gap=x[25],d=exp(x[24]),ex=4./3.;
   tau[0]=exp(x[1])/(1.+f*(ratio-1.));tau[1]=ratio*tau[0];
-  for(int b=0;b<4;++b){tau[b+2]=d*exp(ex*a[b*8]);fast[b+2]=1.;}
+  for(int b=0;b<4;++b){tau[b+2]=d*exp(ex*a[b*10]);fast[b+2]=1.;}
   for(int j=6;j<slow_idx;j++)fast[j]=1.;
   tau[slow_idx]=d;
   slow[slow_idx]=1.;
+  tau[exf]=tau[exs]=exp(a[9]);slow[exs]=1.;
   for(int j=0;j<6;j++){
    double ell=exp(x[j+3]);
    tau[6+j]=ell;
@@ -69,10 +70,13 @@ struct Model{
   double norm=1./std::sqrt(f*tau[1]/(tau[1]+d)+(1.-f)*tau[0]/(tau[0]+d));
   const double drive_rms=std::sqrt(1.-f)*norm;
   for(int b=0;b<NB;b++){
-   const double*u=a+b*8;
+   const double*u=a+b*10;
    double lam=u[0],h=exp(x[0]+x[2]*lam)*u[1]*norm;
    band[b][2+b]=h*std::sqrt(1.-f)*exp(-gap*f*lam);
    band[b][slow_idx]=h*std::sqrt(f)*exp(gap*(1.-f)*lam);
+   {double he=exp(x[0]+x[2]*lam)*u[8]*norm;
+   band[b][exf]=he*std::sqrt(1.-f)*exp(-gap*f*lam);
+   band[b][exs]=he*std::sqrt(f)*exp(gap*(1.-f)*lam);}
    for(int j=0;j<6;j++){
     double amp=u[j+2]*exp(x[0]+x[9+j])*drive_rms;
     if(mask&(1u<<j)){
@@ -128,7 +132,7 @@ template<int N,bool Grad,bool Sim> double run(int n,int k,const double*obs,const
   for(int j=0;j<ND;j++)E[j]=exp(-row[0]/model.tau[j]);
   for(int j=2;j<ND;j++){
    B[j]=model.fast[j]*drive(model.tau[j],model.tau[0],row[0],E[0],E[j]);
-   if(j==slow_idx)C[j]=model.slow[j]*drive(model.tau[j],model.tau[1],row[0],E[1],E[j]);
+   if(j>=slow_idx)C[j]=model.slow[j]*drive(model.tau[j],model.tau[1],row[0],E[1],E[j]);
   }
   if constexpr(Grad){auto&r0=mem[i];r0.q=q;r0.r=r;r0.d=d;r0.e=E;r0.b=B;r0.c=C;}
   for(int j=0;j<N;j++){
@@ -166,7 +170,7 @@ template<int N,bool Grad,bool Sim> double run(int n,int k,const double*obs,const
     // filtered state couples to the second independent driver. Preserve
     // summation order even when the floating-point covariance has skew.
     Vec<ND> de0,db0;
-    double dc0=g[slow_idx]*w.m[1];
+    double dc0=g[slow_idx]*w.m[1],dc1=g[exs]*w.m[1];
     for(int j=0;j<ND;j++){
      de0[j]=g[j]*w.m[j];
      db0[j]=g[j]*w.m[0];
@@ -174,7 +178,7 @@ template<int N,bool Grad,bool Sim> double run(int n,int k,const double*obs,const
     for(int l=0;l<N;l++){
      double H0=e[l]*Z[l][0]+b[l]*Z[0][0]+c[l]*Z[1][0];
      double H1=e[l]*Z[l][1]+b[l]*Z[0][1]+c[l]*Z[1][1];
-     dc0+=2.*G[slow_idx][l]*H1;
+     dc0+=2.*G[slow_idx][l]*H1;dc1+=2.*G[exs][l]*H1;
      for(int j=0;j<ND;j++){
       double v=2.*G[j][l];
       de0[j]+=v*(e[l]*Z[l][j]+b[l]*Z[0][j]+c[l]*Z[1][j]);
@@ -182,11 +186,11 @@ template<int N,bool Grad,bool Sim> double run(int n,int k,const double*obs,const
      }
     }
     for(int j=0;j<ND;j++){
-     double de=de0[j],db=db0[j],dc=dc0;
+     double de=de0[j],db=db0[j],dc=(j==exs?dc1:dc0);
      dt[j]+=de*e[j]*row[0]/model.tau[j];
      if(j>=2){
       derive(model.tau[j],model.tau[0],row[0],e[0],e[j],model.fast[j],db,b[j],dt[0],dt[j]);
-      if(j==slow_idx)derive(model.tau[j],model.tau[1],row[0],e[1],e[j],model.slow[j],dc,c[j],dt[1],dt[j]);
+      if(j>=slow_idx)derive(model.tau[j],model.tau[1],row[0],e[1],e[j],model.slow[j],dc,c[j],dt[1],dt[j]);
      }
     }
     Vec<N> gb=mv(G,b),gc=mv(G,c);
@@ -306,7 +310,7 @@ void widefilter(int n,int k,const double *obs,const double*args,const double*x,d
      Wide small=(delta/tau[j])*E[j]*(1.+z*(.5+z*(1./6.+z*(1./24.+z/120.))));
      B[j]=(((z<.001)&(z>-.001))?small:normal);
     }
-    for(int r=0;r<WN;r++)C[slow_idx][r]=drive(tau[slow_idx][r],tau[1][r],delta,E[1][r],E[slow_idx][r]);
+    for(int s1=slow_idx;s1<ND;s1++)for(int r=0;r<WN;r++)C[s1][r]=drive(tau[s1][r],tau[1][r],delta,E[1][r],E[s1][r]);
    }
   }
   Wide U[N],V[N];
@@ -396,7 +400,7 @@ template<int L> void project(int n,const double*obs,const double*args,
    for(int k=0;k<ND;++k)e[k]=exp(-row[0]/mod.tau[k]);
    for(int k=2;k<ND;++k){
      cf[k]=mod.fast[k]*drive(mod.tau[k],mod.tau[0],row[0],e[0],e[k]);
-     if(k==slow_idx)cs[k]=mod.slow[k]*drive(mod.tau[k],mod.tau[1],row[0],e[1],e[k]);
+     if(k>=slow_idx)cs[k]=mod.slow[k]*drive(mod.tau[k],mod.tau[1],row[0],e[1],e[k]);
    }
    for(int l=0;l<L;++l){
     Vec<ND>&u=H[l];double a=u[0],d=u[1];
@@ -494,7 +498,7 @@ template<int N> void full(int n, int k,const double*obs, const double*args, cons
     for(int i=0;i<ND;i++)e[i]=exp(-row[0]/m.tau[i]);
     dw[0]=e[0]*row[0]/m.tau[0];dv[1]=e[1]*row[0]/m.tau[1];
     for(int i=2;i<ND;i++){
-      int driver=(i==slow_idx);
+      int driver=(i>=slow_idx);
       double a=drive(m.tau[i],m.tau[driver],row[0],e[driver],e[i]),base=0.,lag=0.;
       derive(m.tau[i],m.tau[driver],row[0],e[driver],e[i],1.,1.,a,base,lag);
       if(!driver){w[i]=a;dw[i]=base;}else{v[i]=a;dv[i]=base;}

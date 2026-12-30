@@ -10,6 +10,8 @@ from qvc.light_curve.two_drw.priors import prior
 from test_two_drw import example
 
 
+pytestmark = pytest.mark.usefixtures("synthetic_two_drw_template")
+
 def test_transform_and_change_of_measure():
     rng = np.random.default_rng(400)
     x = rng.normal(size=(1400, 26))

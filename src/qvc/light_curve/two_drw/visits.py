@@ -180,11 +180,25 @@ class VisitNoise:
             f, q = native.visit_likelihood(
                 obs, model.band, x, self.rows, self.group, EXTRA_NOISE, VISIT_ODDS, True
             )
-            if f[0] >= 1.0e95:
+            if not np.isfinite(f[0]) or f[0] >= 1.0e95:
                 raise ArithmeticError("undefined visit probabilities at invalid MAP")
             logw[i] -= f[0]
             values.append(q[-len(first) :][first])
-        return np.exp(logw - np.logaddexp.reduce(logw)) @ np.stack(values)
+        values = np.stack(values)
+        tolerance = 64 * np.finfo(float).eps
+        if (not np.isfinite(values).all() or np.any(values < -tolerance)
+                or np.any(values > 1.0 + tolerance)):
+            raise ArithmeticError("invalid conditional visit probability")
+        # Subtract the largest log weight before normalizing by the sum.
+        # Subtracting an absolute logsumexp can lose ulps of normalization
+        # when both laws have large, similar negative log likelihoods.
+        weights = np.exp(logw - np.max(logw))
+        weights /= weights.sum()
+        result = weights @ np.clip(values, 0.0, 1.0)
+        if (not np.isfinite(result).all() or np.any(result < -tolerance)
+                or np.any(result > 1.0 + tolerance)):
+            raise ArithmeticError("invalid marginal visit probability")
+        return np.clip(result, 0.0, 1.0)
 
     def targeting(self, log_prob, covariance):
         """Project each active additive covariance as W' V W."""
