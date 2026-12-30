@@ -158,12 +158,27 @@ saved per-object sample file under `results/samples/<PREFIX>/`.
 
 ### Light Curve Fitting
 
+The default `two_drw_independent` model fits six lags and responsivities.
+Select `--model_variant two_drw_fixed` for a single 68-day echo. Both models
+take a calibrated `Design` saved as an NPZ file and compile CPU kernels on
+first use with a C++17 compiler (`CXX`, default `c++`). For independent fits,
+provide `two_drw_diffuse_gas_template.dat` in `QVC_DATA_DIR` (default `data/`)
+and the SDSS ugri filters from jaxsedfit or `QVC_DATA_DIR/two_drw_sdss_filters/`.
+These external inputs are separate from the demo bundle.
+
+```bash
+python -m qvc.light_curve.two_drw --design object.npz --output-fit fit.npz
+```
+
+#### Shared-latent DHO demo
+
 Fits the demo AGN light curve for SDSS J233151.91+003258.3, object `1448770` with reduced SVI/NUTS sampling and writes the local light-curve result files and plots.
 
 Expected output: results under `results/data/demo/` and figures under `plots/multiband/demo/`.
 
 ```bash
 PREFIX=demo SUFFIX=demo python -m qvc.light_curve.fit_light_curves \
+  --model_variant shared_latent_blr \
   --filter_object_id 1448770 \
   --svi_steps 100 \
   --nwarm 100 \

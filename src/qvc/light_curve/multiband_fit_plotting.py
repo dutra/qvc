@@ -23,6 +23,7 @@ suffix = os.environ.get('SUFFIX', "test")
 
 from qvc.light_curve.band_colors import BAND_COLORS
 from qvc.light_curve.multiband_fit_utils import log_single_pl
+from qvc.light_curve.plot_limits import edge_positions, mag_limits
 
 import logging
 
@@ -2888,6 +2889,13 @@ def save_structure_function_plot(diagnostic, data, show=False, filename_suffix=N
     plt.close(fig)
 
 
+def _light_curve_prediction_times(times):
+    """Resolve observed variability while retaining regular coverage of gaps."""
+    times = np.asarray(times, dtype=float)
+    background = np.linspace(times.min() - 400, times.max() + 400, 600)
+    return np.union1d(background, times)
+
+
 def combined_plot_filename(data, filename_suffix=None):
     """Name a combined light-curve PDF like the corresponding spectral figures."""
     sdss_name = data.get("sdss_name")
@@ -2921,9 +2929,10 @@ def save_combined_plot(samples, model, X, y, yerr, band_idx, mags_means, survey_
         2, 1, figsize=(10, 10), sharex=False,
         gridspec_kw={'height_ratios': [1.5, 1]}
     )
-    offsets = np.arange(len(bands)) * 0.25 + mags_means[bands.index('r')]
+    n_red = bands.index('r')
+    offsets = np.arange(len(bands)) * 0.25 + mags_means[n_red]
 
-    t = X[0] + time0
+    t = np.asarray(X[0] + time0)
     posterior_median = {k: np.median(v, axis=0) for k, v in samples.items()}
     y_plot = np.asarray(y, dtype=float).copy()
     survey_idx_plot = getattr(model, "survey_idx", None)
@@ -2958,8 +2967,7 @@ def save_combined_plot(samples, model, X, y, yerr, band_idx, mags_means, survey_
             )
             seeing_mag = -2.5 * np.log10(np.maximum(1.0 + seeing_relflux, 1e-6))
             y_plot = y_plot - seeing_mag
-    # A 600-point curve is already much denser than the rendered PDF pixels.
-    t_test = np.linspace(t.min() - 400, t.max() + 400, 600)
+    t_test = _light_curve_prediction_times(t)
     active_band_indices = np.unique(band_idx).astype(np.int32)
     prediction_grid = _predict_regular_band_grid(
         model,
@@ -2978,11 +2986,20 @@ def save_combined_plot(samples, model, X, y, yerr, band_idx, mags_means, survey_
             time0=time0,
         )
 
+    observed = y_plot + offsets[band_idx]
+    predicted = prediction_grid[0] + offsets[active_band_indices]
+    magerr = np.asarray(yerr, dtype=float)
+    keep = magerr < 10.0
+    # The first-order flux S/N estimate only determines the display range.
+    with np.errstate(divide="ignore"):
+        snr = (2.5 / np.log(10.0)) / magerr[keep]
+    low, high = mag_limits(observed[keep], [predicted], offsets[n_red], snr=snr)
+    ax_lc.set_ylim(high, low)
+
     for column, n in enumerate(active_band_indices):
-        mask = (band_idx == n) & (yerr < 10.0)
+        mask = (band_idx == n) & keep
 
         # Plot the observed data
-        n_red = bands.index('r')
         offset = offsets[n] - offsets[n_red]
         if band_idx_map[n] != 'r':
             sign = '$+$' if offset > 0 else '$-$'
@@ -2990,19 +3007,29 @@ def save_combined_plot(samples, model, X, y, yerr, band_idx, mags_means, survey_
         else:
             label = f"{band_idx_map[n]}-band"
 
+        times = t[mask]
+        magnitudes = observed[mask]
+        inside = (magnitudes >= low) & (magnitudes <= high)
         ax_lc.errorbar(
-            t[mask], y_plot[mask] + offsets[n], yerr=yerr[mask], fmt='o',
+            times, magnitudes, yerr=np.where(inside, magerr[mask], 0.0), fmt='o',
             label=label, alpha=0.7, color=colors[band_idx_map[n]],
             lw=1, capsize=2, markersize=3
         )
+        positions = edge_positions(magnitudes, low, high)
+        for outside, marker in ((magnitudes < low, '^'), (magnitudes > high, 'v')):
+            if np.any(outside):
+                ax_lc.scatter(
+                    times[outside], positions[outside], marker=marker,
+                    color=colors[band_idx_map[n]], s=40, linewidths=0.4, zorder=6,
+                )
 
         # Plot the predictions
+        mu = predicted[:, column]
+        std = prediction_grid[1][:, column]
         if len(prediction_grid) == 2:
-            mu = prediction_grid[0][:, column]
-            std = prediction_grid[1][:, column]
-            ax_lc.plot(t_test, mu + offsets[n], alpha=0.8, color=colors[band_idx_map[n]], lw=1.5)
+            ax_lc.plot(t_test, mu, alpha=0.8, color=colors[band_idx_map[n]], lw=1.5)
             ax_lc.fill_between(
-                t_test, mu + offsets[n] - std, mu + offsets[n] + std,
+                t_test, mu - std, mu + std,
                 alpha=0.3, lw=0.5, color=colors[band_idx_map[n]]
             )
 
@@ -3018,8 +3045,6 @@ def save_combined_plot(samples, model, X, y, yerr, band_idx, mags_means, survey_
                     linestyle='--',
                 )
         else:
-            mu = prediction_grid[0][:, column]
-            std = prediction_grid[1][:, column]
             mu_cont = prediction_grid[2][:, column]
             std_cont = prediction_grid[3][:, column]
 
@@ -3035,16 +3060,14 @@ def save_combined_plot(samples, model, X, y, yerr, band_idx, mags_means, survey_
                     alpha=0.15, lw=0.5, color=colors[band_idx_map[n]]
                 )
 
-            ax_lc.plot(t_test, mu + offsets[n], alpha=0.8, color=colors[band_idx_map[n]], lw=1.0)
+            ax_lc.plot(t_test, mu, alpha=0.8, color=colors[band_idx_map[n]], lw=1.0)
             ax_lc.fill_between(
-                t_test, mu + offsets[n] - std, mu + offsets[n] + std,
+                t_test, mu - std, mu + std,
                 alpha=0.3, lw=0.5, color=colors[band_idx_map[n]]
             )
 
-    ax_lc.set_ylim(ax_lc.get_ylim()[0] - 0.71, ax_lc.get_ylim()[1] + 0.1)
     ax_lc.set_xlabel('Time (modified Julian days)')
     ax_lc.set_ylabel('Apparent magnitude')
-    ax_lc.invert_yaxis()
     ax_lc.set_xlim(np.min(t_test), np.max(t_test))
 
     # ---------------------------------------------------------
@@ -3053,7 +3076,8 @@ def save_combined_plot(samples, model, X, y, yerr, band_idx, mags_means, survey_
     trans = mtransforms.blended_transform_factory(ax_lc.transData, ax_lc.transAxes)
 
     survey_order = ['sdss', 'ps1', 'ztf']
-    survey_y = 0.03
+    # Keep both edges clear for off-scale measurements.
+    survey_y = 1.045
 
     for survey in survey_order:
         times_s = np.asarray(survey_times.get(survey, []), dtype=float)
@@ -3069,19 +3093,22 @@ def save_combined_plot(samples, model, X, y, yerr, band_idx, mags_means, survey_
             [t0, t1], [yfrac, yfrac],
             transform=trans,
             color='0.5', lw=3, alpha=0.9, solid_capstyle='butt',
-            zorder=10
+            zorder=10, clip_on=False
         )
 
         ax_lc.text(
-            0.5 * (t0 + t1), yfrac - 0.015, survey.upper(),
+            0.5 * (t0 + t1), yfrac, survey.upper(),
             transform=trans,
             color='0.35', fontsize=10,
-            ha='center', va='bottom',
+            ha='center', va='center',
             bbox=dict(boxstyle='round,pad=0.15', fc='white', ec='none', alpha=1),
             zorder=11
         )
 
-    ax_lc.legend(loc='upper right', framealpha=1.0)
+    ax_lc.legend(
+        loc='lower center', bbox_to_anchor=(0.5, 1.07), ncol=3,
+        columnspacing=1.0, handlelength=1.2, framealpha=1.0,
+    )
 
     if plot_psd:
         # Ensure all elements of posterior_median are jnp arrays

@@ -134,7 +134,9 @@ def test_sbatch_runs_each_chunk_object_in_a_fresh_process():
         "/tmp/previous.h5"
     ]
     assert submission["resolved"]["resources"]["memory"] == "12G"
-    assert "--spectra_fit_h5" in submission["resolved"]["fit_flags"]
+    flags = submission["resolved"]["fit_flags"]
+    assert flags[flags.index("--model_variant") + 1] == "shared_latent_blr"
+    assert "--spectra_fit_h5" in flags
     assert "--svi_lr" in submission["resolved"]["fit_flags"]
     assert "0.001" in submission["resolved"]["fit_flags"]
     assert "--svi_steps" in submission["resolved"]["fit_flags"]

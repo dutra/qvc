@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Single-object multiband light-curve fitter using the DHO+BC+BLR model."""
+"""Single-object multiband fits with independent two-DRW responses by default."""
 
 import json
 import os
@@ -93,6 +93,15 @@ from qvc.light_curve.multiband_fit_plotting import (
 )
 from qvc.light_curve.multiband_fit_utils import *
 from qvc.light_curve.multiband_generate_lc import *
+from qvc.light_curve.zero_point_flags import (
+    DEFAULT_ZERO_POINT_FLAG_THRESHOLD,
+    ZERO_POINT_OFF,
+    ZeroPointResumeMismatch,
+    check_zero_point_resume,
+    file_sha256,
+    load_zero_point_cells,
+    zero_point_setting,
+)
 from qvc.light_curve.multiband_dho_core import (
     mag_residual_to_relative_flux,
     magerr_residual_to_relative_fluxerr,
@@ -3222,7 +3231,6 @@ COMPONENT_ECHO_NORMALIZATIONS = ("total", "agn", "continuum")
 # It absorbs errors in the spectral fractions and the different epoch and
 # aperture of the spectrum.
 COMPONENT_LINE_BAND_SCATTER = 0.3
-COMPONENT_ECHO_MIN_WEIGHT = 1e-6
 # Responsivity priors (median, natural-log width). The medians follow the
 # band-amplitude dilution fit (scripts/plot_band_amplitude_dilution.py).
 COMPONENT_RESPONSIVITY_PRIORS = {
@@ -3268,7 +3276,10 @@ def component_echo_weights(source, bands, *, normalization="total"):
     curve is normalized by its own mean flux, which is the total flux, the
     variable-AGN flux (``--psf-fraction agn`` subtraction) or the continuum
     flux (``--psf-fraction continuum`` subtraction). The weight of component c
-    in band b is ``f_c,b / f_norm,b``.
+    in band b is ``f_c,b / f_norm,b``. For discrete lines use only the
+    broad share. The host and narrow emission contribute no echo. When the
+    data have already had constant flux subtracted, divide by the retained
+    fraction exactly once.
     """
 
     if normalization not in COMPONENT_ECHO_NORMALIZATIONS:
@@ -3288,7 +3299,8 @@ def component_echo_weights(source, bands, *, normalization="total"):
                 missing.append(f"{denominator_prefix}{band}")
                 continue
         for name in COMPONENT_ECHO_NAMES:
-            key = f"f_{name}_psf_{band}"
+            component = "broad" if name == "line" else name
+            key = f"f_{component}_psf_{band}"
             value = float(source.get(key, np.nan))
             if not np.isfinite(value):
                 missing.append(key)
@@ -3296,15 +3308,17 @@ def component_echo_weights(source, bands, *, normalization="total"):
             weights[name][index] = max(value, 0.0) / denominator
     if missing:
         raise ValueError(
-            "Component echoes need finite spectral PSF fractions; missing or invalid: "
-            + ", ".join(missing)
+            "Component echoes need finite spectral PSF fractions. Regenerate missing broad "
+            "fractions from paired spectral draws. Missing or invalid: " + ", ".join(missing)
         )
     return weights
 
 
 # Separate responsivities per line group (--component-echo-split-lines). The
-# group shares come from f_<group>_psf_<band> columns that sum to f_line_psf_<band>.
+# Native broad-family columns partition the matched posterior broad budget.
+# Keep the existing model names (lineother) for latent responsivity sites.
 COMPONENT_LINE_GROUPS = ("mgii", "civ", "ciii", "lineother")
+COMPONENT_BROAD_GROUP_COLUMNS = ("mgii", "civ", "ciii", "other_broad")
 # Literature line responsivities (center, width) in linear R, truncated to 0-1:
 # docs/notes/line_responsivity_literature.md, as tabulated in resp_nested_priors.csv.
 LITERATURE_LINE_RESPONSIVITY_PRIORS = {
@@ -3343,7 +3357,6 @@ TUNED_RESPONSIVITY_INVERSE_CDF_CHOICES = ("tuned-exact", "tuned-file")
 # built-in centers: load_tuned_responsivity_centers registers them, and using it before fails.
 TUNED_FILE_CHOICE = "tuned-file"
 COMPONENT_LINE_GROUP_PRIORS = ("pr34-prior", "literature", *TUNED_RESPONSIVITY_CHOICES)
-COMPONENT_LINE_GROUP_SUM_TOLERANCE = 1e-6
 
 
 def literature_line_responsivity_prior(group):
@@ -3385,23 +3398,23 @@ def sample_tuned_responsivity(component, choice):
 
 
 def component_line_group_shares(source, bands):
-    """Return each line group's share of the band's line fraction, shape (group, band).
+    """Return each native group's share of the band's broad fraction, shape (group, band).
 
     The shares of a band sum to one. A band without line flux is assigned to
-    the last group ("lineother"), where its weight is the PR's minimum weight.
+    the last group ("lineother"). Its total broad-line amplitude is zero.
     """
 
     shares = np.zeros((len(COMPONENT_LINE_GROUPS), len(bands)), dtype=float)
     for index, band in enumerate(bands):
         groups = np.array(
-            [float(source.get(f"f_{group}_psf_{band}", np.nan)) for group in COMPONENT_LINE_GROUPS]
+            [float(source.get(f"f_broad_{group}_psf_{band}", np.nan)) for group in COMPONENT_BROAD_GROUP_COLUMNS]
         )
-        line = float(source.get(f"f_line_psf_{band}", np.nan))
-        if not np.all(np.isfinite(groups)) or np.any(groups < 0.0) or not np.isfinite(line):
+        line = float(source.get(f"f_broad_psf_{band}", np.nan))
+        if not np.all(np.isfinite(groups)) or np.any(groups < 0.0) or not np.isfinite(line) or line < 0.:
             raise ValueError(f"Split line echoes need finite, non-negative group fractions in band {band}.")
-        if abs(groups.sum() - line) > COMPONENT_LINE_GROUP_SUM_TOLERANCE:
+        if not np.isclose(groups.sum(), line, rtol=1e-6, atol=0.):
             raise ValueError(
-                f"Line-group fractions sum to {groups.sum():.6g}, not f_line_psf_{band} = {line:.6g}."
+                f"Broad-group fractions sum to {groups.sum():.6g}, not f_broad_psf_{band} = {line:.6g}."
             )
         if groups.sum() > 0.0:
             shares[:, index] = groups / groups.sum()
@@ -3583,9 +3596,10 @@ def sample_flux_line_latent_params(
             log_resp_line = numpyro.sample("log_resp_line", log_responsivity_prior("line"))
         else:
             log_resp_line = sample_line_group_log_responsivity(line_group_shares, line_group_prior)
-        log_line_weight = jnp.log(
-            jnp.maximum(jnp.asarray(line_echo_weights, dtype=float), COMPONENT_ECHO_MIN_WEIGHT)
-        )
+        weight = jnp.asarray(line_echo_weights, dtype=float)
+        # A narrow-only band has zero echo. Use the finite sentinel used for
+        # disabled echoes elsewhere so exp(log amplitude) underflows to zero.
+        log_line_weight = jnp.where(weight > 0., jnp.log(jnp.where(weight > 0., weight, 1.)), -1.e9)
 
     if disable_lag_blr or disable_lag_bc:
         dlog_amp_bc = None
@@ -6110,13 +6124,17 @@ def apply_only_light_curve_plot_policy(args):
     return args
 
 def main():
+    from qvc.light_curve.two_drw import DEFAULT_MODEL, MODELS
+    from qvc.light_curve.two_drw import cli as two_drw_cli
+
     logging.basicConfig(
         format="%(asctime)s - %(message)s",
         level=logging.INFO,
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    parser = argparse.ArgumentParser(description="Fit quasars one-by-one with the DHO+BLR light-curve model.")
+    parser = argparse.ArgumentParser(description="Fit one quasar at a time with two DRWs or an explicit DHO kernel.")
+    two_drw_cli.add_arguments(parser)
     parser.add_argument("--filter_object_id", nargs="+", help="List of object IDs to filter.")
     parser.add_argument("--N", type=int, help="Number of objects to process.")
     parser.add_argument("--skip", type=int, help="Number of objects to skip.")
@@ -6232,6 +6250,30 @@ def main():
             "under data/MacLeod2010 and keeps only MacLeod quasars."
         ),
     )
+    parser.add_argument(
+        "--zero_point_flag_table",
+        default=None,
+        metavar="PATH",
+        help=(
+            "Zero-point cell table (parquet or CSV; columns band, night, rab, "
+            "cell_off, cell_n; see qvc.light_curve.zero_point_flags). When given, "
+            "the SDSS epochs of every object-night whose g, r or i cell (band x "
+            "night x 2 deg of RA, >= 8 objects) has |offset| above "
+            "--zero_point_flag_threshold are dropped at load time, before the "
+            "outlier clip. Off by default. The table's sha256 is recorded in the "
+            "provenance and the per-band counts of dropped epochs in each row."
+        ),
+    )
+    parser.add_argument(
+        "--zero_point_flag_threshold",
+        type=float,
+        default=None,
+        metavar="MAG",
+        help=(
+            "Zero-point offset above which a cell is flagged (mag; default "
+            f"{DEFAULT_ZERO_POINT_FLAG_THRESHOLD:g}). Requires --zero_point_flag_table."
+        ),
+    )
     parser.add_argument("--disable_trace_plot", action="store_true", default=False, help="Disable MCMC trace plot.")
     parser.add_argument("--disable_combined_plot", action="store_true", default=False, help="Disable combined light-curve fit plot.")
     parser.add_argument("--disable_color_magnitude_plot", action="store_true", default=False, help="Disable color-magnitude plot.")
@@ -6329,10 +6371,11 @@ def main():
     )
     parser.add_argument(
         "--model_variant",
-        choices=FLUX_LINEARIZED_MODEL_VARIANTS,
-        default=SHARED_LATENT_BLR_VARIANT,
+        choices=(*MODELS, *FLUX_LINEARIZED_MODEL_VARIANTS),
+        default=DEFAULT_MODEL,
         help=(
-            "Causal-Erlang light-curve model (default: shared_latent_blr). "
+            "The default two_drw_independent fits six lags and responses. "
+            "two_drw_fixed uses one 68-day echo. Both take --design and --output-fit. "
             "'shared_latent_blr' uses one "
             "wavelength-independent DHO driver with wavelength-scaled disk "
             "convolutions and bandwise unit-RMS delayed responses; its "
@@ -6429,7 +6472,7 @@ def main():
             "is 'tuned' with the Fe II center at 0.6, 'tuned-feii-mgii' also has Mg II at 0.45; 'tuned-exact' "
             "is 'tuned' with R sampled by inverse CDF, so that the Laplace fit keeps the exact prior; "
             "'tuned-file' is 'tuned-exact' with the centers of --component-echo-centers-file. Requires "
-            "f_{mgii,civ,ciii,lineother}_psf_<band> columns. Off by default."
+            "f_broad_{mgii,civ,ciii,other_broad}_psf_<band> columns. Off by default."
         ),
     )
     parser.add_argument(
@@ -6438,6 +6481,12 @@ def main():
         help="JSON file with the prior centers of 'tuned-file' (required there, refused elsewhere).",
     )
     args = parser.parse_args()
+    if args.model_variant in MODELS:
+        # Reparse the small two-DRW argument set so an unrelated CLI option
+        # (especially host subtraction, NUTS or a different data source) fails.
+        return two_drw_cli.main()
+    if args.design is not None or args.output_fit is not None:
+        parser.error("--design and --output-fit require a two-DRW kernel")
     try:
         apply_only_light_curve_plot_policy(args)
     except ValueError as exc:
@@ -6447,7 +6496,31 @@ def main():
         or args.outlier_half_window_days <= 0
     ):
         parser.error("--outlier_half_window_days must be positive")
+    zero_point_cells = None
+    zero_point_table_sha256 = None
+    if args.zero_point_flag_table is None:
+        if args.zero_point_flag_threshold is not None:
+            parser.error("--zero_point_flag_threshold requires --zero_point_flag_table")
+    else:
+        if args.load_stone_lcs or args.load_nearby_lc_csv is not None or args.sdss_source != "dr16s82":
+            parser.error(
+                "--zero_point_flag_table applies to the dr16s82 SDSS epochs only "
+                "(not with --load_stone_lcs, --load_nearby_lc_csv or --sdss_source macleod)"
+            )
+        if args.zero_point_flag_threshold is None:
+            args.zero_point_flag_threshold = DEFAULT_ZERO_POINT_FLAG_THRESHOLD
+        if not np.isfinite(args.zero_point_flag_threshold) or args.zero_point_flag_threshold <= 0:
+            parser.error("--zero_point_flag_threshold must be a positive magnitude")
+        try:
+            zero_point_cells = load_zero_point_cells(args.zero_point_flag_table)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        zero_point_table_sha256 = file_sha256(args.zero_point_flag_table)
     args = apply_resume_sample_save_policy(args)
+    # "off" or (table sha256, threshold); saved with the samples and checked on --resume.
+    current_zero_point_setting = zero_point_setting(
+        zero_point_table_sha256, args.zero_point_flag_threshold
+    )
     print("Args:", args)
 
     if args.load_stone_lcs:
@@ -6457,6 +6530,14 @@ def main():
         objs = load_nearby_lcs(args.load_nearby_lc_csv)
         print(f"Loaded {len(objs)} nearby light curves from {args.load_nearby_lc_csv}.")
     else:
+        zero_point_kwargs = (
+            {}
+            if zero_point_cells is None
+            else dict(
+                zero_point_cells=zero_point_cells,
+                zero_point_flag_threshold=args.zero_point_flag_threshold,
+            )
+        )
         objs = concat_light_curves(
             filter_object_ids=args.filter_object_id,
             progress_bar=args.progress,
@@ -6464,7 +6545,15 @@ def main():
             skip=args.skip,
             outlier_half_window_days=args.outlier_half_window_days,
             sdss_source=args.sdss_source,
+            **zero_point_kwargs,
         )
+        if zero_point_cells is not None:
+            # Per-row record of the setting; merge_results --compute-variability
+            # reloads the epochs with the same table from it.
+            for obj in objs:
+                obj["zero_point_flag_table"] = os.path.abspath(args.zero_point_flag_table)
+                obj["zero_point_flag_threshold"] = float(args.zero_point_flag_threshold)
+                obj["zero_point_flag_table_sha256"] = zero_point_table_sha256
     print(f"Loaded {len(objs)} objects.")
 
     objs = populate_sdss_fields(
@@ -6711,6 +6800,7 @@ def main():
             if args.resume:
                 logging.warning("[DEBUG] Loading saved samples (flat) — developer mode.")
                 obj_flat_samples, saved_sample_metadata = load_obj_samples_from_hdf5(oid, return_metadata=True)
+                check_zero_point_resume(saved_sample_metadata, current_zero_point_setting, oid)
                 samples_per_chain = None
             else:
                 key = random.PRNGKey(0)
@@ -7019,6 +7109,11 @@ def main():
                         else None
                     ),
                     fitted_bands=bands,
+                    zero_point_flags=(
+                        None
+                        if current_zero_point_setting == ZERO_POINT_OFF
+                        else current_zero_point_setting
+                    ),
                     scalar_diagnostics={
                         "loo_chi2_eff": loo_residual_result["loo_chi2_eff"],
                         "loo_rms": loo_residual_result["loo_rms"],
@@ -7217,6 +7312,8 @@ def main():
             )
             results.append(final_result)
 
+        except ZeroPointResumeMismatch:
+            raise
         except Exception as e:
             logging.error(f"[{oid}] Error during fit: {e}")
             logging.error(traceback.format_exc())
@@ -7239,6 +7336,8 @@ def main():
     }
     for index, path in enumerate(args.spectra_fit_h5 or []):
         provenance_inputs[f"spectra_fit_h5_{index}"] = path
+    if args.zero_point_flag_table is not None:
+        provenance_inputs["zero_point_flag_table"] = args.zero_point_flag_table
     provenance_object_id = (
         str(results[0]["object_id"])
         if len(results) == 1 and "object_id" in results[0]
