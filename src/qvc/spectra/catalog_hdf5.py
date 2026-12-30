@@ -14,6 +14,7 @@ import h5py
 import numpy as np
 import pandas as pd
 
+from qvc.spectra import selection_draws
 from qvc.provenance import write_hdf5_provenance
 
 
@@ -94,6 +95,7 @@ class SpectraCatalog:
     joint_posterior_selection_seed: int | None = None
     # Required v3 product. Values are total fitted PSF model fluxes at the
     # exact v3 posterior indices above. Legacy v1/v2 catalogs expose None.
+    nuts_selection_draws: np.ndarray | None = None
     joint_psf_photometry_draws: np.ndarray | None = None
     joint_psf_photometry_bands: tuple[str, ...] = ()
     joint_psf_photometry_provenance: Mapping[str, object] = field(
@@ -227,6 +229,21 @@ def _successful_row_mask(frame):
     if pd.api.types.is_bool_dtype(values.dtype):
         return values.to_numpy(dtype=bool)
     return values.astype(str).str.strip().str.lower().eq("true").to_numpy()
+
+
+def _disk_definitions(frame):
+    if "ebv_gal_on_disk" in frame:
+        ok = frame.loc[frame["fit_ok"], ["ebv_gal_on_disk", "a_2500_galaxy"]]
+        if not ok.eq(0).fillna(False).all().all():
+            raise ValueError("Mixed or inconsistent host screens on the AGN disk")
+        return {
+            "alpha_nu_attenuated_component": "same_disk_after_total_ebv_agn_biattenuation",
+            "a_2500_galaxy_definition": "zero_host_contribution_to_disk_2500",
+        }
+    return {
+        "alpha_nu_attenuated_component": "same_disk_after_ebv_gal_plus_ebv_agn_biattenuation",
+        "a_2500_galaxy_definition": "ebv_gal_times_grahsp_biattenuation_curve_at_2500",
+    }
 
 
 def _validate_v3_catalog_frame(frame):
@@ -433,6 +450,8 @@ def _validate_joint_posterior_payload(
 
         slc = np.s_[row_index, :count]
         a_galaxy = draws["a_2500_galaxy"][slc]
+        if "ebv_gal_on_disk" in frame and np.any(a_galaxy != 0):
+            raise ValueError("Unexpected host attenuation on the AGN disk")
         a_internal = draws["a_2500_internal"][slc]
         a_total = draws["a_2500_total"][slc]
         if np.any(a_galaxy < 0.0) or np.any(a_internal < 0.0) or np.any(
@@ -562,6 +581,7 @@ def write_spectra_catalog_hdf5(
     joint_posterior_index,
     joint_posterior_source_draw_count,
     joint_posterior_selection_seed,
+    nuts_selection_draws=None,
     joint_psf_photometry_draws=None,
     joint_psf_photometry_provenance: Mapping | None = None,
     f_host_2500_psf_draws=None,
@@ -656,9 +676,7 @@ def write_spectra_catalog_hdf5(
             handle.attrs["alpha_nu_intrinsic_component"] = (
                 "unattenuated_bent_agn_disk_continuum_only"
             )
-            handle.attrs["alpha_nu_attenuated_component"] = (
-                "same_disk_after_ebv_gal_plus_ebv_agn_biattenuation"
-            )
+            handle.attrs.update(_disk_definitions(frame))
             handle.attrs["alpha_nu_excluded_components"] = (
                 "host,host_dust,torus,feii,balmer_continuum,broad_lines,narrow_lines"
             )
@@ -667,9 +685,6 @@ def write_spectra_catalog_hdf5(
             )
             handle.attrs["m_2500_attenuated_model_definition"] = (
                 "m_2500_dereddened_plus_a_2500_total"
-            )
-            handle.attrs["a_2500_galaxy_definition"] = (
-                "ebv_gal_times_grahsp_biattenuation_curve_at_2500"
             )
             handle.attrs["a_2500_internal_definition"] = (
                 "ebv_agn_times_grahsp_biattenuation_curve_at_2500"
@@ -733,6 +748,7 @@ def write_spectra_catalog_hdf5(
                     compression="gzip",
                     shuffle=True,
                 )
+            selection_draws.write(handle, nuts_selection_draws, source_counts)
             psf_group = handle.create_group(JOINT_PSF_PHOTOMETRY_GROUP)
             psf_group.attrs["format"] = JOINT_PSF_PHOTOMETRY_FORMAT
             psf_group.attrs["unit"] = JOINT_PSF_PHOTOMETRY_UNIT
@@ -872,6 +888,7 @@ def _read_legacy_host_draws(handle, frame, path, include_draws, *, is_v1):
 
 def _validate_v3_attrs(
     handle,
+    frame,
     path,
     *,
     allow_legacy_v3_host_capture_metadata=False,
@@ -888,9 +905,7 @@ def _validate_v3_attrs(
         "alpha_nu_intrinsic_component": (
             "unattenuated_bent_agn_disk_continuum_only"
         ),
-        "alpha_nu_attenuated_component": (
-            "same_disk_after_ebv_gal_plus_ebv_agn_biattenuation"
-        ),
+        **_disk_definitions(frame),
         "alpha_nu_excluded_components": (
             "host,host_dust,torus,feii,balmer_continuum,broad_lines,narrow_lines"
         ),
@@ -901,9 +916,6 @@ def _validate_v3_attrs(
         ),
         "m_2500_attenuated_model_definition": (
             "m_2500_dereddened_plus_a_2500_total"
-        ),
-        "a_2500_galaxy_definition": (
-            "ebv_gal_times_grahsp_biattenuation_curve_at_2500"
         ),
         "a_2500_internal_definition": (
             "ebv_agn_times_grahsp_biattenuation_curve_at_2500"
@@ -969,6 +981,7 @@ def _read_v3_joint_draws(
 ):
     selection_seed = _validate_v3_attrs(
         handle,
+        frame,
         path,
         allow_legacy_v3_host_capture_metadata=(
             allow_legacy_v3_host_capture_metadata
@@ -1191,6 +1204,7 @@ def read_spectra_catalog_hdf5(
                     allow_legacy_v3_host_capture_metadata
                 ),
             )
+            nuts_draws = selection_draws.read(handle, source_counts, include_fraction_draws)
             host_draws = joint_draws["f_host_2500_psf"]
             host_counts = joint_counts
             (
@@ -1215,6 +1229,7 @@ def read_spectra_catalog_hdf5(
             )
             source_counts = np.zeros(len(frame), dtype=np.int32)
             selection_seed = None
+            nuts_draws = None
             joint_psf_photometry_draws = None
             joint_psf_photometry_bands = ()
             joint_psf_photometry_provenance = {}
@@ -1232,6 +1247,7 @@ def read_spectra_catalog_hdf5(
         joint_posterior_index=joint_indices,
         joint_posterior_source_draw_count=source_counts,
         joint_posterior_selection_seed=selection_seed,
+        nuts_selection_draws=nuts_draws,
         joint_psf_photometry_draws=joint_psf_photometry_draws,
         joint_psf_photometry_bands=joint_psf_photometry_bands,
         joint_psf_photometry_provenance=joint_psf_photometry_provenance,

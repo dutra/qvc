@@ -245,24 +245,6 @@ def test_sdss_override_replaces_qvc_means_without_changing_values():
     assert result["catalog"].eq("sdss_dr16_notebook").all()
 
 
-def _skip_without_reference_chi2():
-    """Skip when the installed jaxsedfit has no reference chi-square floors."""
-    import dataclasses
-
-    jaxsedfit = pytest.importorskip("jaxsedfit")
-    fields = {field.name for field in dataclasses.fields(jaxsedfit.LikelihoodConfig)}
-    missing = [name for name in joint.REFERENCE_CHI2_FLOOR_FIELDS if name not in fields]
-    if missing:
-        pytest.skip(f"installed jaxsedfit lacks LikelihoodConfig fields {missing}")
-
-
-def _skip_without_sub_lyman_exclusion():
-    """Skip when the installed jaxsedfit cannot exclude sub-Lyman photometry."""
-    preload = pytest.importorskip("jaxsedfit.preload")
-    if not hasattr(preload, "rest_frame_photometry_exclusion"):
-        pytest.skip("installed jaxsedfit lacks jaxsedfit.preload.rest_frame_photometry_exclusion")
-
-
 def test_qvc_psf_photometry_requires_z_even_if_variability_fit_dropped_it():
     record = _record_with_ugriz()
     record["psf_mag_z"] = np.nan
@@ -273,7 +255,6 @@ def test_qvc_psf_photometry_requires_z_even_if_variability_fit_dropped_it():
 
 def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     pytest.importorskip("jaxsedfit")
-    _skip_without_reference_chi2()
     record = {
         **_record_with_ugriz(),
         "sdss_name": "000000.00+000000.0",
@@ -324,16 +305,14 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     )
 
     assert len(used_phot) == 5
-    assert config.galaxy.stellar_escaping_uv_specific_rate_scale_gyr_inv == pytest.approx(0.30)
-    assert config.galaxy.stellar_to_nuclear_disk_uv_ratio_scale == pytest.approx(0.25)
-    mass = config.prior_config.stellar_mass
-    assert isinstance(mass, joint.dist.Normal)
-    assert float(mass.loc) == pytest.approx(10.8)
-    assert float(mass.scale) == pytest.approx(0.5)
-    assert float(mass.log_prob(11.3) - mass.log_prob(10.8)) == pytest.approx(-0.5)
     assert config.spectroscopy.resolving_power == pytest.approx(2000.0)
     assert config.spectroscopy.aperture_diameter_arcsec == pytest.approx(2.0)
-    assert config.likelihood.reference_spectrum_floor == pytest.approx(0.08)
+    assert config.spectroscopy.psf_fwhm_arcsec is None
+    if joint.reference_chi2_supported():
+        assert config.likelihood.reference_spectrum_floor == pytest.approx(0.08)
+    else:
+        assert joint._ALLOW_MISSING_REFERENCE_CHI2
+        assert not hasattr(config.likelihood, "reference_spectrum_floor")
     assert config.agn.fit_lines is True
     assert config.agn.tied_lines is True
     assert config.agn.fit_feii is False
@@ -358,6 +337,21 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     assert config.likelihood.spectrum_scale_prior_sigma_dex == pytest.approx(0.12)
     assert config.likelihood.use_host_capture_model is True
     assert config.galaxy.host_sfh_model == "delayed_burst"
+    assert config.galaxy.stellar_escaping_uv_specific_rate_scale_gyr_inv == pytest.approx(0.30)
+    assert config.galaxy.stellar_to_nuclear_disk_uv_ratio_scale == pytest.approx(0.25)
+    dist = pytest.importorskip("numpyro.distributions")
+    stellar_mass = config.prior_config.stellar_mass
+    assert isinstance(stellar_mass, dist.Normal)
+    assert float(stellar_mass.loc) == pytest.approx(10.8)
+    assert float(stellar_mass.scale) == pytest.approx(0.5)
+    assert float(stellar_mass.log_prob(11.3) - stellar_mass.log_prob(10.8)) == pytest.approx(-0.5)
+    assert config.agn.balmer_continuum_ratio_limit is None
+    slope = config.prior_config.agn.pl_slope
+    assert float(slope.base_dist.loc) == pytest.approx(-2.33)
+    assert float(slope.base_dist.scale) == pytest.approx(.30)
+    assert float(slope.low) == pytest.approx(-2.7)
+    assert float(slope.high) == pytest.approx(-1.)
+    assert not config.galaxy.differential_attenuation
     burst_age_prior = config.prior_config.host.log_sfh_burst_age_gyr
     burst_tau_prior = config.prior_config.host.log_sfh_burst_tau_gyr
     assert float(burst_age_prior.low) == pytest.approx(np.log(0.01))
@@ -369,6 +363,18 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
         joint.SDSS_STATIC_PSF_FWHM_ARCSEC[band] for band in "ugriz"
     ]
     assert config.photometry.aperture_diameter_arcsec == [None] * 5
+
+    config_with_seeing, _ = joint.build_joint_config(
+        {**record, "_joint_spectrum_seeing_arcsec": 1.5},
+        pd.DataFrame(),
+        lam=np.array([9000.0, 10500.0, 12000.0]),
+        flux=np.array([1.0, 1.1, 1.2]),
+        err=np.array([0.1, 0.1, 0.1]),
+        resolving_power=2000.0,
+        args=args,
+        aperture_diameter_arcsec=2.0,
+    )
+    assert config_with_seeing.spectroscopy.psf_fwhm_arcsec == pytest.approx(1.5)
 
     nir_phot = pd.DataFrame(
         {
@@ -933,7 +939,7 @@ def test_save_spectrum_figure_uses_separate_spectrum_filename(tmp_path):
     )
 
     assert fitter.show_plot is False
-    assert fitter.plot_residual is False
+    assert fitter.plot_residual is True
     assert path == tmp_path / "z0.300_205105.02-003302.7_spectrum.pdf"
     assert path.is_file()
 
@@ -1013,7 +1019,7 @@ def test_plot_init_saves_each_stage_without_showing(tmp_path, monkeypatch):
     class FakeFitter:
         def plot_sed(self, *, output_path=None, show=False, title=None, plot_residual=True, rest_frame=False):
             assert rest_frame is True
-            assert plot_residual is False
+            assert plot_residual is True
             calls.append(
                 {"output_path": output_path, "show": show, "title": title}
             )
@@ -1066,8 +1072,8 @@ def test_plot_init_saves_each_stage_without_showing(tmp_path, monkeypatch):
     ]
     assert all(Path(call["output_path"]).is_file() for call in calls[:2])
     assert spectrum_calls == [
-        {"show_plot": False, "plot_residual": False},
-        {"show_plot": False, "plot_residual": False},
+        {"show_plot": False, "plot_residual": True},
+        {"show_plot": False, "plot_residual": True},
     ]
     assert (
         tmp_path
@@ -1209,6 +1215,7 @@ def _component_prediction(filter_names):
         "spectral_line_photometry": 0.10 * total,
         "spectral_extrapolated_broad_photometry": 0.02 * total,
         "spectral_extrapolated_narrow_photometry": 0.01 * total,
+        "spectral_broad_group_photometry": total[:, :, None] * np.array([0.01, 0.02, 0.03, 0.02]),
         "spectral_feii_photometry": 0.04 * total,
         "spectral_extrapolated_feii_photometry": 0.01 * total,
         "spectral_balmer_photometry": 0.03 * total,
@@ -1337,6 +1344,10 @@ def test_joint_fit_result_writer_moves_private_draw_payload_out_of_catalog(tmp_p
     )
     scalar_summary = joint.summarize_joint_hubble_posterior_draws(derived)
     scalar_summary.update(joint.summarize_spectral_component_fractions(_spectral_fraction_prediction(), 1.0))
+    filter_names = [f"{band}_sdss" for band in "ugriz"]
+    scalar_summary.update(joint.summarize_band_component_fractions(
+        _component_prediction(filter_names), filter_names
+    ))
     scalar_summary.update(
         joint.summarize_host_2500_psf(
             {"component_host_fraction": np.array([[0.25], [0.20]])}
@@ -1403,6 +1414,11 @@ def test_joint_fit_result_writer_moves_private_draw_payload_out_of_catalog(tmp_p
 
     catalog = read_spectra_catalog_hdf5(path)
     _assert_spectral_fraction_summary(catalog.frame.iloc[0])
+    for band in "ugriz":
+        for name in joint.BROAD_GROUP_FRACTION_NAMES:
+            key = f"f_{name}_psf_{band}"
+            assert catalog.frame[key].iloc[0] == pytest.approx(scalar_summary[key])
+            assert catalog.frame[f"{key}_err"].iloc[0] == pytest.approx(scalar_summary[f"{key}_err"])
     assert catalog.joint_psf_photometry_bands == tuple(
         f"{band}_sdss" for band in "ugriz"
     )
@@ -1416,6 +1432,7 @@ def test_joint_fit_result_writer_preserves_v3_schema_for_empty_shard(tmp_path):
 
     assert catalog.catalog_format == SPECTRA_CATALOG_FORMAT
     assert catalog.frame.empty
+    assert set(joint.empty_band_component_fraction_summary()) <= set(catalog.frame.columns)
     assert set(joint.JOINT_POSTERIOR_SCALAR_SUMMARY_FIELDS) <= set(
         catalog.frame.columns
     )
@@ -1582,6 +1599,51 @@ def test_band_component_fractions_decompose_each_sdss_band():
         assert sum(
             fractions[f"f_{name}_psf_{band}"] for name in expected
         ) == pytest.approx(1.0)
+        # f_line includes both species. f_narrow already includes the
+        # extrapolated 0.01, which must only be removed once.
+        assert fractions[f"f_narrow_psf_{band}"] == pytest.approx(0.05)
+        assert fractions[f"f_broad_psf_{band}"] == pytest.approx(0.08)
+        assert fractions[f"f_broad_psf_{band}_err"] == pytest.approx(0.0)
+        for name, expected_group in zip(joint.BROAD_GROUP_FRACTION_NAMES, (0.01, 0.02, 0.03, 0.02)):
+            assert fractions[f"f_{name}_psf_{band}"] == pytest.approx(expected_group)
+            assert fractions[f"f_{name}_psf_{band}_err"] == pytest.approx(0.)
+
+
+def test_broad_fraction_is_split_within_draw_before_summarizing():
+    filters = ["g_sdss"]
+    prediction = _component_prediction(filters)
+    total = np.arange(1., 5.)[:, None]
+    line = np.array([0.08, 0.23, 0.25, 0.30])[:, None]
+    narrow = np.array([0.01, 0.18, 0.04, 0.19])[:, None]
+    broad = line - narrow
+    group_shares = np.array([
+        [0.9, 0.1, 0.0, 0.0],
+        [0.1, 0.2, 0.3, 0.4],
+        [0.0, 0.1, 0.4, 0.5],
+        [0.3, 0.3, 0.2, 0.2],
+    ])[:, None, :]
+    group_fractions = broad[:, :, None] * group_shares
+    prediction.update(
+        pred_fluxes=total,
+        spectral_broad_group_photometry=group_fractions * total[:, :, None],
+        spectral_line_photometry=(line - 0.03) * total,
+        spectral_extrapolated_broad_photometry=0.02 * total,
+        spectral_extrapolated_narrow_photometry=0.01 * total,
+        constant_agn_fluxes=narrow * total,
+        variable_agn_fluxes=(0.75 - narrow) * total,
+    )
+    f = joint.summarize_band_component_fractions(prediction, filters, bands=("g",))
+    assert f["f_broad_psf_g"] == pytest.approx(np.median(line - narrow))
+    assert f["f_broad_psf_g"] != pytest.approx(f["f_line_psf_g"] - f["f_narrow_psf_g"])
+    assert f["f_broad_psf_g_err"] == pytest.approx(joint.legacy.sym_percentile((line - narrow).ravel())[1])
+    assert f["f_host_psf_g"] == pytest.approx(0.25)
+    expected_centres = np.median(broad) * group_fractions.mean(axis=0).ravel() / broad.mean()
+    for column, name in enumerate(joint.BROAD_GROUP_FRACTION_NAMES):
+        assert f[f"f_{name}_psf_g"] == pytest.approx(expected_centres[column])
+        assert f[f"f_{name}_psf_g_err"] == pytest.approx(
+            joint.legacy.sym_percentile(group_fractions[:, 0, column])[1]
+        )
+    assert sum(f[f"f_{name}_psf_g"] for name in joint.BROAD_GROUP_FRACTION_NAMES) == pytest.approx(f["f_broad_psf_g"])
 
 
 def test_band_component_fractions_use_each_filter_column():
@@ -1590,6 +1652,7 @@ def test_band_component_fractions_use_each_filter_column():
     line = np.array(prediction["spectral_line_photometry"], dtype=float)
     line[:, 1] += 0.2 * np.asarray(prediction["pred_fluxes"])[:, 1]
     prediction["spectral_line_photometry"] = line
+    prediction[joint.BROAD_GROUP_PHOTOMETRY_SITE][:, 1, 0] += 0.2 * prediction["pred_fluxes"][:, 1]
 
     fractions = joint.summarize_band_component_fractions(prediction, filter_names)
 
@@ -1605,6 +1668,111 @@ def test_band_component_fractions_require_component_sites():
 
     with pytest.raises(ValueError, match="spectral_balmer_photometry"):
         joint.summarize_band_component_fractions(prediction, filter_names)
+
+
+@pytest.mark.parametrize("problem, match", [
+    ("missing", "spectral_broad_group_photometry"),
+    ("shape", "shape"),
+    ("negative", "Negative posterior broad-line flux"),
+    ("nonfinite", "Nonfinite posterior broad-line flux"),
+    ("sum", "do not sum to broad flux"),
+])
+def test_broad_group_flux_validation(problem, match):
+    prediction = _component_prediction(["g_sdss"])
+    key = joint.BROAD_GROUP_PHOTOMETRY_SITE
+    if problem == "missing":
+        del prediction[key]
+    elif problem == "shape":
+        prediction[key] = prediction[key][..., :3]
+    elif problem == "negative":
+        prediction[key][0, 0, 0] = -0.01
+    elif problem == "nonfinite":
+        prediction[key][0, 0, 0] = np.nan
+    elif problem == "sum":
+        prediction[key][0, 0, 0] += 0.01
+    with pytest.raises(ValueError, match=match):
+        joint.summarize_band_component_fractions(prediction, ["g_sdss"], bands=("g",))
+
+
+def test_broad_group_zero_flux_and_unobserved_band():
+    prediction = _component_prediction(["g_sdss"])
+    # Native steady line and the subtraction differ by one ulp. There is
+    # genuinely zero broad-line flux in every draw.
+    prediction["spectral_line_photometry"] = np.nextafter(
+        prediction["constant_agn_fluxes"], 0.0
+    )
+    prediction["spectral_extrapolated_broad_photometry"][:] = 0.
+    prediction["spectral_extrapolated_narrow_photometry"][:] = 0.
+    prediction[joint.BROAD_GROUP_PHOTOMETRY_SITE][:] = 0.
+    # Tiny negative group roundoff must not create a negative measurement.
+    prediction[joint.BROAD_GROUP_PHOTOMETRY_SITE][0, 0, 0] = -np.finfo(float).eps * 0.01
+    result = joint.summarize_band_component_fractions(prediction, ["g_sdss"], bands=("g",))
+    assert result["f_broad_psf_g"] == 0.
+    assert result["f_broad_psf_g_err"] == 0.
+    for name in joint.BROAD_GROUP_FRACTION_NAMES:
+        assert result[f"f_{name}_psf_g"] == 0.
+        assert result[f"f_{name}_psf_g_err"] == 0.
+    with pytest.raises(ValueError, match="Expected exactly one 'u_sdss' prediction"):
+        joint.summarize_band_component_fractions(prediction, ["g_sdss"], bands=("u",))
+
+
+def test_broad_group_uses_paired_valid_draws_and_zero_median_budget():
+    prediction = _component_prediction(["g_sdss"])
+    # The first draw is unobserved (zero PSF flux), and must not contribute
+    # to either the aggregate broad median or the group shares.
+    for name in (
+        "pred_fluxes", "variable_agn_fluxes", "constant_agn_fluxes",
+        *joint.BAND_LINE_PHOTOMETRY_SITES,
+        *joint.BAND_FEII_PHOTOMETRY_SITES,
+        *joint.BAND_BALMER_PHOTOMETRY_SITES,
+        joint.BROAD_GROUP_PHOTOMETRY_SITE,
+    ):
+        prediction[name][0] = 0.
+    # The other two low-broad draws produce zero broad median. The fourth
+    # draw is genuinely positive, and contributes a nonzero group error.
+    for index in (1, 2):
+        prediction["spectral_line_photometry"][index] = prediction["constant_agn_fluxes"][index]
+        prediction["spectral_extrapolated_broad_photometry"][index] = 0.
+        prediction["spectral_extrapolated_narrow_photometry"][index] = 0.
+        prediction[joint.BROAD_GROUP_PHOTOMETRY_SITE][index] = 0.
+    result = joint.summarize_band_component_fractions(prediction, ["g_sdss"], bands=("g",))
+    assert result["f_broad_psf_g"] == 0.
+    assert result["f_broad_psf_g_err"] == pytest.approx(joint.legacy.sym_percentile([0., 0., 0.08])[1])
+    for name in joint.BROAD_GROUP_FRACTION_NAMES:
+        assert result[f"f_{name}_psf_g"] == 0.
+        assert result[f"f_{name}_psf_g_err"] > 0.
+
+
+def test_broad_group_float32_budget_roundoff_and_correlated_draws():
+    prediction = _component_prediction(["g_sdss"])
+    # Broad flux is deliberately tiny relative to narrow flux in one draw,
+    # so separately rounding the native sites to float32 can produce a
+    # cancellation larger than a float64-only tolerance.
+    broad = np.array([1e-9, 0.08, 0.03, 0.11])[:, None]
+    narrow = np.array([0.05, 0.20, 0.10, 0.03])[:, None]
+    total = prediction["pred_fluxes"]
+    shares = np.array([[.1, .2, .3, .4], [.8, .1, .1, 0.], [.2, .3, .1, .4], [0., .2, .5, .3]])
+    prediction["constant_agn_fluxes"] = narrow * total
+    prediction["spectral_line_photometry"] = (broad+narrow) * total
+    prediction["spectral_extrapolated_broad_photometry"][:] = 0.
+    prediction["spectral_extrapolated_narrow_photometry"][:] = 0.
+    prediction[joint.BROAD_GROUP_PHOTOMETRY_SITE] = broad[:, :, None] * total[:, :, None] * shares[:, None, :]
+    full = joint.summarize_band_component_fractions(prediction, ["g_sdss"], bands=("g",))
+    floated = dict(prediction)
+    for site in (
+        "pred_fluxes", "variable_agn_fluxes", "constant_agn_fluxes",
+        *joint.BAND_LINE_PHOTOMETRY_SITES,
+        *joint.BAND_FEII_PHOTOMETRY_SITES,
+        *joint.BAND_BALMER_PHOTOMETRY_SITES,
+        joint.BROAD_GROUP_PHOTOMETRY_SITE,
+    ):
+        floated[site] = floated[site].astype(np.float32)
+    result = joint.summarize_band_component_fractions(floated, ["g_sdss"], bands=("g",))
+    for key, expected in full.items():
+        assert result[key] == pytest.approx(expected, abs=2e-8)
+    floated[joint.BROAD_GROUP_PHOTOMETRY_SITE][1, 0, 1] += 1e-3
+    with pytest.raises(ValueError, match="do not sum to broad flux"):
+        joint.summarize_band_component_fractions(floated, ["g_sdss"], bands=("g",))
 
 
 def test_catalog_summary_combines_latent_and_deterministic_scalar_sites():
@@ -1648,6 +1816,7 @@ def test_catalog_prediction_requests_legacy_csv_scalar_sites_via_public_api():
     assert set(joint.M2500_POSTERIOR_SITES) <= set(
         fitter.prediction_kwargs["required_return_sites"]
     )
+    assert joint.BROAD_GROUP_PHOTOMETRY_SITE in fitter.prediction_kwargs["required_return_sites"]
 
 
 def test_sdss_psf_host_fraction_uses_prediction_only_typical_fwhm():
@@ -1675,6 +1844,103 @@ def test_sdss_psf_host_fraction_uses_prediction_only_typical_fwhm():
     )
     np.testing.assert_allclose(result["component_host_fraction"][:, 0], expected)
     assert "component_host_fraction" not in prediction
+
+
+def _host_fraction_prediction(host_scale_arcsec):
+    host_scale_arcsec = np.asarray(host_scale_arcsec, dtype=float)
+    n_draws = host_scale_arcsec.size
+    return {
+        "rest_wave": np.array([2000.0, 3000.0]),
+        "host_total_rest_sed": np.tile([1.0, 3.0], (n_draws, 1)),
+        "dust_rest_sed": np.tile([0.2, 0.4], (n_draws, 1)),
+        "agn_rest_sed": np.tile([4.0, 6.0], (n_draws, 1)),
+        "log_host_capture_scale_arcsec_fit": np.log(host_scale_arcsec),
+    }
+
+
+def test_psf_host_fraction_circular_law_is_bit_identical_to_old_formula():
+    host_scale = np.array([0.3, 1.0, 2.0, 5.0])
+    prediction = _host_fraction_prediction(host_scale)
+    effective_radius = (
+        np.sqrt(2.0) * joint.SDSS_TYPICAL_PSF_FWHM_ARCSEC / 2.354820045
+    )
+    old_capture = effective_radius**2 / (
+        effective_radius**2 + np.exp(np.log(host_scale)) ** 2
+    )
+    host, agn = 2.3, 5.0
+    old_fraction = old_capture * host / (agn + old_capture * host)
+
+    class OldConfig:
+        class galaxy:
+            pass
+
+    for law in (joint.psf_host_response_of(OldConfig()), "circular"):
+        assert law == "circular"
+        result = joint.add_sdss_psf_host_fraction_prediction(
+            prediction, psf_host_response=law
+        )
+        np.testing.assert_array_equal(
+            result["component_host_capture_fraction"][:, 0], old_capture
+        )
+        np.testing.assert_array_equal(
+            result["component_host_fraction"][:, 0], old_fraction
+        )
+
+
+def test_psf_host_fraction_gaussian_fit_law_uses_gaussian_response():
+    from jaxsedfit.model import aperture
+    from scipy.special import exp1
+
+    if not hasattr(aperture, "_gaussian_psf_fit_capture_fraction"):
+        pytest.skip("JAXSEDFit lacks the gaussian_fit PSF host response.")
+    host_scale = np.array([0.3, 1.0, 2.0, 5.0])
+    result = joint.add_sdss_psf_host_fraction_prediction(
+        _host_fraction_prediction(host_scale), psf_host_response="gaussian_fit"
+    )
+    sigma = joint.SDSS_TYPICAL_PSF_FWHM_ARCSEC / 2.354820045
+    a = host_scale**2 / (4.0 * sigma**2)
+    # Gaussian PSF-fit response P(a) = 1 - a exp(a) E1(a), evaluated with scipy.
+    capture = 1.0 - a * np.exp(a) * exp1(a)
+    host, agn = 2.3, 5.0
+    expected = capture * host / (agn + capture * host)
+    np.testing.assert_allclose(
+        result["component_host_capture_fraction"][:, 0], capture, rtol=1e-10
+    )
+    np.testing.assert_allclose(
+        result["component_host_fraction"][:, 0], expected, rtol=1e-10
+    )
+
+
+def test_psf_host_fraction_gaussian_fit_vs_circular_extended_and_compact():
+    from jaxsedfit.model import aperture
+
+    if not hasattr(aperture, "_gaussian_psf_fit_capture_fraction"):
+        pytest.skip("JAXSEDFit lacks the gaussian_fit PSF host response.")
+    fwhm = joint.SDSS_TYPICAL_PSF_FWHM_ARCSEC
+    # Extended host R/FWHM = 1.1, compact host R/FWHM = 0.25.
+    prediction = _host_fraction_prediction(np.array([1.1 * fwhm, 0.25 * fwhm]))
+    circular = joint.add_sdss_psf_host_fraction_prediction(
+        prediction, psf_host_response="circular"
+    )["component_host_fraction"][:, 0]
+    gaussian = joint.add_sdss_psf_host_fraction_prediction(
+        prediction, psf_host_response="gaussian_fit"
+    )["component_host_fraction"][:, 0]
+    assert gaussian[0] > circular[0]
+    assert gaussian[1] < circular[1]
+    assert circular[1] - gaussian[1] < 0.05 * circular[1]
+
+
+def test_psf_host_response_of_reads_config_and_rejects_unknown_law():
+    class Galaxy:
+        psf_host_response = " Gaussian_Fit "
+
+    class Config:
+        galaxy = Galaxy()
+
+    assert joint.psf_host_response_of(Config()) == "gaussian_fit"
+    assert joint.psf_host_response_of(object()) == "circular"
+    with pytest.raises(ValueError, match="Unknown psf_host_response"):
+        joint.psf_host_capture_fraction(1.0, 1.0, "annulus")
 
 
 def test_verify_new_posterior_bundle_requires_v2_schema(tmp_path):
@@ -2526,7 +2792,7 @@ def _dummy_resume_fitter_cls(rec, prediction, filter_names, agn=None):
 
         def plot_sed(self, *, output_path, show, plot_residual=True, rest_frame=False):
             assert rest_frame is True
-            assert plot_residual is False
+            assert plot_residual is True
             assert show is False
             fig = plt.figure()
             fig.savefig(output_path)
@@ -2568,14 +2834,16 @@ def test_resumed_fit_recomputes_and_writes_new_schema(monkeypatch, tmp_path):
     _assert_spectral_fraction_summary(result)
     assert result["fit_ok"] is True
     assert result["execution_mode"] == "resumed"
-    provenance = joint.read_hdf5_provenance(result["fit_result_path"])
-    for field in ("stellar_escaping_uv_specific_rate_scale_gyr_inv", "stellar_to_nuclear_disk_uv_ratio_scale"):
-        assert np.isnan(result[field])
-        assert provenance[field] is None
+    assert np.isnan(result["stellar_escaping_uv_specific_rate_scale_gyr_inv"])
+    assert joint.read_hdf5_provenance(result["fit_result_path"])["stellar_escaping_uv_specific_rate_scale_gyr_inv"] is None
+    assert np.isnan(result["stellar_to_nuclear_disk_uv_ratio_scale"])
+    assert joint.read_hdf5_provenance(result["fit_result_path"])["stellar_to_nuclear_disk_uv_ratio_scale"] is None
     assert result["object_id"] == rec["object_id"]
     assert result["resumed_from_run"] == "old_run"
     assert result["joint_reduced_chi2"] == pytest.approx(9.0)
     assert result["f_AGN_psf_g"] == pytest.approx(0.7)
+    assert result["f_broad_mgii_psf_g"] == pytest.approx(0.01)
+    assert result["f_broad_ciii_psf_g"] == pytest.approx(0.03)
     assert result["f_host_2500_psf"] == pytest.approx(0.35)
     assert result["fracAGN_5100_fit"] == pytest.approx(0.7)
     assert result["fracAGN_5100_fit_err"] == pytest.approx(0.068)
@@ -2622,6 +2890,7 @@ def test_resumed_fit_recomputes_and_writes_new_schema(monkeypatch, tmp_path):
 def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_path, map_case):
     rec = _run_record()
     args = _hybrid_args(tmp_path)
+    args.fit_method = "optax+nuts"
     args.cache_dir = str(tmp_path / "cache")
     args.progress = False
     args.save_fig = False
@@ -2665,12 +2934,10 @@ def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_
             if map_case == "all_nonfinite":
                 raise RuntimeError(joint.MAP_STARTS_ALL_NONFINITE_MESSAGE)
             self.map_result = {
-                "median": {"start_seed": np.array(float(seed + 10))},
-                "starts": [
-                    {"seed": seed + 10 * i, "loss": loss}
-                    for i, loss in enumerate([5.0, 2.0, np.nan, 4.0])
-                ],
+                "median": {"start_seed": np.array(13.)},
                 "best_start": 1,
+                "starts": [{"seed": seed + 10*i, "loss": loss}
+                           for i, loss in enumerate([5., 2., np.nan, 3.])],
             }
 
         @staticmethod
@@ -2695,21 +2962,19 @@ def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_
             )
             return prediction
 
-    fitters = []
     config = SimpleNamespace(
         likelihood=SimpleNamespace(
             reference_spectrum_floor=0.08,
             reference_photometry_floor=0.10,
             reference_agn_floor=0.15,
         ),
-        galaxy=SimpleNamespace(
-            cosmology_h0=70.0, cosmology_om0=0.3,
-            stellar_escaping_uv_specific_rate_scale_gyr_inv=0.30,
-            stellar_to_nuclear_disk_uv_ratio_scale=0.25,
-        ),
+        galaxy=SimpleNamespace(cosmology_h0=70.0, cosmology_om0=0.3,
+                               stellar_escaping_uv_specific_rate_scale_gyr_inv=.30,
+                               stellar_to_nuclear_disk_uv_ratio_scale=.25),
         inference=SimpleNamespace(seed=3, plot_init=False),
         output=SimpleNamespace(plot_init=False),
     )
+    fitters = []
     used_phot = pd.DataFrame({"filter_name": filter_names})
     monkeypatch.setattr(
         joint.legacy, "load_spec_from_cache", lambda *args, **kwargs: DummyHDUL()
@@ -2740,25 +3005,29 @@ def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_
     )
 
     if map_case == "all_nonfinite":
-        assert result["map_all_starts_nonfinite"] is True
+        assert not fitters
         assert result["fit_ok"] is False
+        assert result["map_all_starts_nonfinite"] is True
         assert result["error_message"] == joint.MAP_STARTS_ALL_NONFINITE_MESSAGE
         return
     _assert_spectral_fraction_summary(result)
     (fitter,) = fitters
     assert fitter.map_calls == [3]
-    assert fitter.sampler_init_seed == 13.0
+    assert fitter.sampler_init_seed == 13.
     assert result["map_best_start"] == 1 and result["map_best_seed"] == 13
     assert result["map_loss_start0"] == 5.0 and result["map_loss_start1"] == 2.0
-    assert np.isnan(result["map_loss_start2"]) and result["map_loss_start3"] == 4.0
+    assert np.isnan(result["map_loss_start2"]) and result["map_loss_start3"] == 3.
     assert result["map_all_starts_nonfinite"] is False
     assert result["fit_ok"] is True
     assert result["execution_mode"] == "fresh_missing_bundle"
-    provenance = joint.read_hdf5_provenance(result["fit_result_path"])
-    assert result["stellar_escaping_uv_specific_rate_scale_gyr_inv"] == provenance["stellar_escaping_uv_specific_rate_scale_gyr_inv"] == 0.30
-    assert result["stellar_to_nuclear_disk_uv_ratio_scale"] == provenance["stellar_to_nuclear_disk_uv_ratio_scale"] == 0.25
+    assert result["stellar_escaping_uv_specific_rate_scale_gyr_inv"] == .30
+    assert joint.read_hdf5_provenance(result["fit_result_path"])["stellar_escaping_uv_specific_rate_scale_gyr_inv"] == .30
+    assert result["stellar_to_nuclear_disk_uv_ratio_scale"] == .25
+    assert joint.read_hdf5_provenance(result["fit_result_path"])["stellar_to_nuclear_disk_uv_ratio_scale"] == .25
     assert result["joint_reduced_chi2"] == pytest.approx(9.0)
     assert result["f_AGN_psf_i"] == pytest.approx(0.7)
+    assert result["f_broad_civ_psf_i"] == pytest.approx(0.02)
+    assert result["f_broad_other_broad_psf_i"] == pytest.approx(0.02)
     assert result["f_host_2500_psf"] == pytest.approx(0.35)
     assert result["fracAGN_5100_fit"] == pytest.approx(0.7)
     assert result["fracAGN_5100_fit_err"] == pytest.approx(0.068)
@@ -2791,12 +3060,12 @@ def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_
     assert result["fit_result_path"] == str(saved_path)
 
 
-def test_final_sed_disables_residuals_without_initialization_plots(tmp_path):
+def test_final_sed_draws_residuals_without_initialization_plots(tmp_path):
     class Fitter:
         def plot_sed(self, *, output_path, show, plot_residual=True, rest_frame=False):
             assert rest_frame is True
             assert show is False
-            assert plot_residual is False
+            assert plot_residual is True
             return "final figure"
 
         def fit(self, *, progress_bar):
@@ -2926,7 +3195,6 @@ def test_safe_worker_does_not_swallow_interrupt(tmp_path):
 
 @pytest.mark.parametrize('success', [False, True])
 def test_run_fit_writes_failures_and_reports_status(monkeypatch, tmp_path, success):
-    _skip_without_reference_chi2()
     args = _hybrid_args(tmp_path)
     args.resume_only = True
     args.nproc = 1
@@ -2954,7 +3222,6 @@ def test_run_fit_writes_failures_and_reports_status(monkeypatch, tmp_path, succe
 
 
 def test_run_fit_output_write_errors_remain_fatal(monkeypatch, tmp_path):
-    _skip_without_reference_chi2()
     args = _hybrid_args(tmp_path)
     args.nproc = 1
     args.catalog_progress = False
@@ -3335,7 +3602,9 @@ def test_reference_chi2_schema_and_provenance():
     }
 
 
-def test_summarize_joint_chi2_requires_reference_sites():
+def test_summarize_joint_chi2_requires_reference_sites(monkeypatch):
+    # The guard of --no-allow-missing-reference-chi2.
+    monkeypatch.setattr(joint, "_ALLOW_MISSING_REFERENCE_CHI2", False)
     prediction = {name: np.ones(3) for name in joint.JOINT_CHI2_SITES}
     with pytest.raises(ValueError, match="reference"):
         summarize_joint_chi2(prediction)
@@ -3348,6 +3617,9 @@ def test_summarize_joint_chi2_requires_reference_sites():
 
 def test_require_reference_chi2_support_fails_early_on_old_jaxsedfit(monkeypatch):
     import dataclasses
+
+    # The guard of --no-allow-missing-reference-chi2.
+    monkeypatch.setattr(joint, "_ALLOW_MISSING_REFERENCE_CHI2", False)
 
     @dataclasses.dataclass
     class OldLikelihoodConfig:
@@ -3570,9 +3842,12 @@ def test_sub_lyman_cli_is_off_by_default_and_validated():
 
 def test_sub_lyman_config_is_unchanged_when_off(tmp_path):
     pytest.importorskip("jaxsedfit")
-    _skip_without_reference_chi2()
-    _skip_without_sub_lyman_exclusion()
     off, _ = _sub_lyman_config(tmp_path, 2.6)
+    assert joint.config_photometry_exclusion(off) == {}
+    if not hasattr(off.likelihood, joint.PHOTOMETRY_EXCLUSION_WAVELENGTH_FIELD):
+        with pytest.raises(SystemExit, match="drop-sub-lyman-photometry"):
+            joint.require_photometry_exclusion_support(SimpleNamespace(drop_sub_lyman_photometry=True))
+        return
     assert off.likelihood.exclude_photometry_below_rest_wavelength is None
     on, _ = _sub_lyman_config(tmp_path, 2.6, drop_sub_lyman_photometry=True)
     assert on.likelihood.exclude_photometry_below_rest_wavelength == 912.0
@@ -3598,9 +3873,10 @@ def test_sub_lyman_config_is_unchanged_when_off(tmp_path):
 )
 def test_sub_lyman_bands_dropped_by_redshift(tmp_path, redshift, max_fraction, expected):
     pytest.importorskip("jaxsedfit")
-    _skip_without_reference_chi2()
-    _skip_without_sub_lyman_exclusion()
-    from jaxsedfit.preload import rest_frame_photometry_exclusion
+    preload = pytest.importorskip("jaxsedfit.preload", reason="Optional sub-Lyman branch unavailable")
+    if not hasattr(preload, "rest_frame_photometry_exclusion"):
+        pytest.skip("installed jaxsedfit lacks sub-Lyman exclusion")
+    rest_frame_photometry_exclusion = preload.rest_frame_photometry_exclusion
 
     overrides = {"drop_sub_lyman_photometry": True}
     if max_fraction is not None:
@@ -3834,3 +4110,23 @@ def test_bundle_photometry_exclusion_reads_the_saved_config(monkeypatch, tmp_pat
         "exclude_photometry_below_rest_wavelength": 912.0,
         "exclude_photometry_max_fraction_below": 0.3,
     }
+
+
+def test_single_screen_catalog():
+    def predict(*, required_return_sites, **kwargs):
+        assert "ebv_gal_on_disk" in required_return_sites
+        return dict(ebv_gal_on_disk=np.zeros(2), ebv_gal=np.full(2, 0.4), ebv_agn=np.full(2, 0.03))
+
+    fitter = SimpleNamespace(config=SimpleNamespace(agn=SimpleNamespace(host_screen_on_agn=False)),
+                             predict=predict)
+    prediction = joint.predict_catalog_posterior(fitter, kind="plot")
+    samples = dict(log_agn_amp=np.full(2, np.log(1e38)), pl_slope=np.full(2, -2.3),
+                   pl_bend_loc=np.full(2, 1000.), pl_bend_width=np.full(2, 1.25),
+                   uv_slope=np.full(2, -1.5), pl_cutoff=np.full(2, 1e5))
+    draws = joint.posterior_samples_for_m2500(samples, prediction)
+    result = estimate_m2500_dereddened(draws, redshift=1.)
+    np.testing.assert_equal(draws["ebv_gal"], np.full(2, 0.4))
+    np.testing.assert_equal(result["a_2500_galaxy_draws"], np.zeros(2))
+    assert np.all(result["a_2500_internal_draws"] > 0)
+    np.testing.assert_allclose(result["m_2500_attenuated_model_draws"] - result["m_2500_dereddened_draws"],
+                               result["a_2500_internal_draws"])

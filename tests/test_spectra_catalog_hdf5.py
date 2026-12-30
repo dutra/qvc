@@ -121,7 +121,7 @@ def _add_v3_scalar_schema(frame, joint=None, counts=None):
     return frame
 
 
-def _write_v3_catalog(path, *, include_joint_psf_photometry=True):
+def _write_v3_catalog(path, *, include_joint_psf_photometry=True, single_screen=False):
     frame = pd.DataFrame(
         {
             "object_id": ["101", "102"],
@@ -134,6 +134,10 @@ def _write_v3_catalog(path, *, include_joint_psf_photometry=True):
     psf = np.full((2, 64, 5), np.nan, dtype=np.float32)
     psf[0, :2] = np.array([[0.7] * 5, [0.8] * 5], dtype=np.float32)
     joint, counts, indices, source_counts = _valid_joint_payload()
+    if single_screen:
+        frame["ebv_gal_on_disk"] = np.where(frame.fit_ok, 0.0, np.nan)
+        joint["a_2500_galaxy"][0, :2] = 0
+        joint["a_2500_internal"] = joint["a_2500_total"].copy()
     frame = _add_v3_scalar_schema(frame, joint, counts)
     joint_psf_photometry = None
     joint_psf_provenance = None
@@ -455,3 +459,15 @@ def test_spectra_catalog_v1_validates_draw_counts_and_shapes(
     with pytest.warns(RuntimeWarning, match="explicit v1 compatibility"):
         with pytest.raises(ValueError, match=error_match):
             read_spectra_catalog_hdf5(path, allow_v1=True)
+
+
+def test_single_screen_catalog_round_trip(tmp_path):
+    path = tmp_path / "disk.h5"
+    _write_v3_catalog(path, single_screen=True)
+    result = read_spectra_catalog_hdf5(path)
+    assert result.frame.loc[0, "a_2500_galaxy"] == 0
+    with h5py.File(path, "r+") as h:
+        assert h.attrs["a_2500_galaxy_definition"] == "zero_host_contribution_to_disk_2500"
+        h.attrs["a_2500_galaxy_definition"] = "ebv_gal_times_grahsp_biattenuation_curve_at_2500"
+    with pytest.raises(ValueError, match="a_2500_galaxy_definition"):
+        read_spectra_catalog_hdf5(path)
