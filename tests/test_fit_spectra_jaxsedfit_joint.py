@@ -271,7 +271,7 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
         sed_n_wave=512,
         fit_lines=True,
         fit_fe=False,
-        fit_bc=True,
+        fit_bc=None,
         fit_bal=True,
         line_flux_scale_mjy=0.2,
         photometry_systematics=0.08,
@@ -308,11 +308,7 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     assert config.spectroscopy.resolving_power == pytest.approx(2000.0)
     assert config.spectroscopy.aperture_diameter_arcsec == pytest.approx(2.0)
     assert config.spectroscopy.psf_fwhm_arcsec is None
-    if joint.reference_chi2_supported():
-        assert config.likelihood.reference_spectrum_floor == pytest.approx(0.08)
-    else:
-        assert joint._ALLOW_MISSING_REFERENCE_CHI2
-        assert not hasattr(config.likelihood, "reference_spectrum_floor")
+    assert config.likelihood.reference_spectrum_floor == pytest.approx(0.08)
     assert config.agn.fit_lines is True
     assert config.agn.tied_lines is True
     assert config.agn.fit_feii is False
@@ -445,40 +441,7 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
         args=args,
         aperture_diameter_arcsec=2.0,
     )
-    assert config_with_invalid_blue_edge.agn.fit_balmer_continuum is False
-
-
-def test_balmer_continuum_coverage_gate_uses_inclusive_valid_boundaries():
-    args = SimpleNamespace(fit_bc=True)
-
-    assert joint.balmer_continuum_enabled_for_coverage(
-        args,
-        np.array([3000.0, 3500.0, 4000.0]),
-    )
-    assert not joint.balmer_continuum_enabled_for_coverage(
-        args,
-        np.array([3000.01, 3500.0, 4000.0]),
-    )
-    assert not joint.balmer_continuum_enabled_for_coverage(
-        args,
-        np.array([3000.0, 3500.0, 3999.99]),
-    )
-
-
-def test_balmer_continuum_coverage_ignores_invalid_and_masked_pixels():
-    args = SimpleNamespace(fit_bc=True)
-    wavelength = np.array([2990.0, 3200.0, 3900.0, 4100.0, np.nan])
-
-    assert not joint.balmer_continuum_enabled_for_coverage(
-        args,
-        wavelength,
-        valid_mask=np.array([False, True, True, False, True]),
-    )
-    args.fit_bc = False
-    assert not joint.balmer_continuum_enabled_for_coverage(
-        args,
-        np.array([3000.0, 4000.0]),
-    )
+    assert config_with_invalid_blue_edge.agn.fit_balmer_continuum is True
 
 
 def test_dereddened_m2500_uses_intrinsic_disk_and_both_attenuation_terms():
@@ -535,11 +498,7 @@ def test_m2500_attenuation_matches_jaxsedfit_normalized_curve():
 
 
 def test_alpha_nu_1450_2500_is_exact_bent_disk_secant_with_paired_dust():
-    pytest.importorskip("jaxsedfit")
-    try:
-        from jaxsedfit.model import _powerlaw_jax
-    except ImportError:  # jaxsedfit package layout (upstream #182)
-        from jaxsedfit.model.agn import _powerlaw_jax
+    from jaxsedfit.model.agn import _powerlaw_jax
 
     samples = {
         "log_agn_amp": np.log(np.array([1.0e38, 1.1e38])),
@@ -1553,6 +1512,7 @@ def test_m2500_catalog_validation_requires_same_success_schema():
 
 def _hybrid_args(tmp_path):
     return SimpleNamespace(
+        fit_bc=True,
         resume=str(tmp_path / "old"),
         resume_run_name="old_run",
         resume_only=False,
@@ -1888,11 +1848,8 @@ def test_psf_host_fraction_circular_law_is_bit_identical_to_old_formula():
 
 
 def test_psf_host_fraction_gaussian_fit_law_uses_gaussian_response():
-    from jaxsedfit.model import aperture
     from scipy.special import exp1
 
-    if not hasattr(aperture, "_gaussian_psf_fit_capture_fraction"):
-        pytest.skip("JAXSEDFit lacks the gaussian_fit PSF host response.")
     host_scale = np.array([0.3, 1.0, 2.0, 5.0])
     result = joint.add_sdss_psf_host_fraction_prediction(
         _host_fraction_prediction(host_scale), psf_host_response="gaussian_fit"
@@ -1912,10 +1869,7 @@ def test_psf_host_fraction_gaussian_fit_law_uses_gaussian_response():
 
 
 def test_psf_host_fraction_gaussian_fit_vs_circular_extended_and_compact():
-    from jaxsedfit.model import aperture
 
-    if not hasattr(aperture, "_gaussian_psf_fit_capture_fraction"):
-        pytest.skip("JAXSEDFit lacks the gaussian_fit PSF host response.")
     fwhm = joint.SDSS_TYPICAL_PSF_FWHM_ARCSEC
     # Extended host R/FWHM = 1.1, compact host R/FWHM = 0.25.
     prediction = _host_fraction_prediction(np.array([1.1 * fwhm, 0.25 * fwhm]))
@@ -2058,84 +2012,13 @@ def test_resume_bal_validation_requires_saved_bal_components(tmp_path):
     )
 
 
-@pytest.mark.parametrize(
-    ("wave_obs", "saved_enabled"),
-    [
-        ([6000.0, 7000.0, 8000.0], True),
-        ([6200.0, 7000.0, 8000.0], False),
-        ([6000.0, 7000.0, 7800.0], False),
-    ],
-)
-def test_resume_balmer_continuum_validation_accepts_matching_policy(
-    tmp_path,
-    wave_obs,
-    saved_enabled,
-):
-    fitter = SimpleNamespace(
-        config=SimpleNamespace(
-            agn=SimpleNamespace(fit_balmer_continuum=saved_enabled),
-            spectroscopy=SimpleNamespace(
-                wave_obs=wave_obs,
-                mask=[True] * len(wave_obs),
-            ),
-        )
-    )
-
-    joint.validate_resume_balmer_continuum_fitter(
-        fitter,
-        tmp_path / "samples.h5",
-        SimpleNamespace(fit_bc=True),
-        redshift=1.0,
-    )
-
-
-@pytest.mark.parametrize("saved_enabled", [False, True])
-def test_resume_balmer_continuum_validation_rejects_mismatch(
-    tmp_path,
-    saved_enabled,
-):
-    wave_obs = (
-        [6000.0, 7000.0, 8000.0]
-        if not saved_enabled
-        else [6200.0, 7000.0, 7800.0]
-    )
-    fitter = SimpleNamespace(
-        config=SimpleNamespace(
-            agn=SimpleNamespace(fit_balmer_continuum=saved_enabled),
-            spectroscopy=SimpleNamespace(wave_obs=wave_obs, mask=[True] * 3),
-        )
-    )
-
-    with pytest.raises(
-        joint.IncompatibleBalmerContinuumResumeError,
-        match="current coverage policy requires",
-    ):
-        joint.validate_resume_balmer_continuum_fitter(
-            fitter,
-            tmp_path / "samples.h5",
-            SimpleNamespace(fit_bc=True),
-            redshift=1.0,
-        )
-
-
-def test_resume_balmer_continuum_no_fit_option_always_wins(tmp_path):
-    fitter = SimpleNamespace(
-        config=SimpleNamespace(
-            agn=SimpleNamespace(fit_balmer_continuum=True),
-            spectroscopy=SimpleNamespace(
-                wave_obs=[6000.0, 8000.0],
-                mask=[True, True],
-            ),
-        )
-    )
-
+@pytest.mark.parametrize("enabled", [True, False])
+def test_resume_checks_balmer_setting_independently_of_coverage(tmp_path, enabled):
+    fitter = SimpleNamespace(config=SimpleNamespace(agn=SimpleNamespace(fit_balmer_continuum=enabled)))
+    path = tmp_path / "samples.h5"
+    joint.validate_resume_balmer_continuum_fitter(fitter, path, SimpleNamespace(fit_bc=None if enabled else False))
     with pytest.raises(joint.IncompatibleBalmerContinuumResumeError):
-        joint.validate_resume_balmer_continuum_fitter(
-            fitter,
-            tmp_path / "samples.h5",
-            SimpleNamespace(fit_bc=False),
-            redshift=1.0,
-        )
+        joint.validate_resume_balmer_continuum_fitter(fitter, path, SimpleNamespace(fit_bc=not enabled))
 
 
 def test_resume_preflight_rejects_shared_group_bundle(tmp_path):
@@ -2760,7 +2643,7 @@ def _dummy_resume_fitter_cls(rec, prediction, filter_names, agn=None):
                 reference_photometry_floor=0.10,
                 reference_agn_floor=0.15,
             ),
-            agn=SimpleNamespace(**(agn or {})),
+            agn=SimpleNamespace(fit_balmer_continuum=True, **(agn or {})),
             galaxy=SimpleNamespace(cosmology_h0=70.0, cosmology_om0=0.3),
         )
 
@@ -3602,9 +3485,7 @@ def test_reference_chi2_schema_and_provenance():
     }
 
 
-def test_summarize_joint_chi2_requires_reference_sites(monkeypatch):
-    # The guard of --no-allow-missing-reference-chi2.
-    monkeypatch.setattr(joint, "_ALLOW_MISSING_REFERENCE_CHI2", False)
+def test_summarize_joint_chi2_requires_reference_sites():
     prediction = {name: np.ones(3) for name in joint.JOINT_CHI2_SITES}
     with pytest.raises(ValueError, match="reference"):
         summarize_joint_chi2(prediction)
@@ -3613,30 +3494,6 @@ def test_summarize_joint_chi2_requires_reference_sites(monkeypatch):
     # Posterior-predictive median over draws, as for the fitted-noise sites.
     assert summary["spectroscopy_reduced_chi2_ref"] == pytest.approx(2.0)
     assert summary["spectroscopy_reduced_chi2"] == pytest.approx(1.0)
-
-
-def test_require_reference_chi2_support_fails_early_on_old_jaxsedfit(monkeypatch):
-    import dataclasses
-
-    # The guard of --no-allow-missing-reference-chi2.
-    monkeypatch.setattr(joint, "_ALLOW_MISSING_REFERENCE_CHI2", False)
-
-    @dataclasses.dataclass
-    class OldLikelihoodConfig:
-        systematics_width: float = 0.1
-
-    monkeypatch.setitem(sys.modules, "jaxsedfit", SimpleNamespace(LikelihoodConfig=OldLikelihoodConfig))
-    with pytest.raises(SystemExit, match="reference chi-square"):
-        joint.require_reference_chi2_support()
-
-    @dataclasses.dataclass
-    class NewLikelihoodConfig:
-        reference_spectrum_floor: float = 0.08
-        reference_photometry_floor: float = 0.1
-        reference_agn_floor: float = 0.15
-
-    monkeypatch.setitem(sys.modules, "jaxsedfit", SimpleNamespace(LikelihoodConfig=NewLikelihoodConfig))
-    joint.require_reference_chi2_support()
 
 
 def test_apply_reference_spectrum_floor_updates_shared_config():

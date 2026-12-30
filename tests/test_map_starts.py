@@ -35,3 +35,29 @@ def test_reject_incomplete_or_duplicate_native_starts(tmp_path, seeds):
     fitter = SimpleNamespace(map_result={"starts": [{"seed": seed} for seed in seeds]})
     with pytest.raises(RuntimeError, match="four distinct"):
         joint.map_starts_columns(fitter, tmp_path, {})
+
+
+def _cli(tmp_path, *extra):
+    return joint.parse_args(
+        ["--mode", "fit", str(tmp_path / "out.h5"), "--sed-photometry-path", str(tmp_path / "phot.csv"),
+         "--filter_object_id", "1", *extra]
+    )
+
+
+def test_no_outer_start_control(tmp_path):
+    with pytest.raises(SystemExit):
+        _cli(tmp_path, "--map-starts", "4")
+
+
+@pytest.mark.parametrize("count", [6, 8, 9, 10])
+def test_extra_start_is_exported_and_catalog_columns_stay_fixed(tmp_path, count):
+    rec = dict(z=1., object_id=7, sdss_name="toy")
+    fit = SimpleNamespace(map_result={
+        "starts": [dict(seed=3 + 10 * i, loss=float(count-i)) for i in range(count)],
+        "best_start": count - 1,
+    })
+    cols = joint.map_starts_columns(fit, tmp_path, rec)
+    assert cols["map_best_start"] == count - 1 and cols["map_best_seed"] == 3 + 10 * (count - 1)
+    assert set(cols) == set(joint.empty_map_starts_columns())
+    saved = json.loads(next(tmp_path.glob("*_map_starts.json")).read_text())
+    assert saved["starts"] == fit.map_result["starts"]

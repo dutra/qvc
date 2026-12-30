@@ -87,8 +87,6 @@ SDSS_STATIC_PSF_FWHM_ARCSEC = {
 SDSS_LEGACY_FIBER_DIAMETER_ARCSEC = 3.0
 SDSS_BOSS_FIBER_DIAMETER_ARCSEC = 2.0
 BAL_MIN_REDSHIFT_EXCLUSIVE = 1.5
-BALMER_CONTINUUM_BLUE_COVERAGE_ANGSTROM = 3000.0
-BALMER_CONTINUUM_RED_COVERAGE_ANGSTROM = 4000.0
 HOST_CAPTURE_BUNDLE_ATTR = "qvc_host_capture_model"
 HOST_CAPTURE_BUNDLE_MARKER = "static_sdss_psf_fwhm"
 HOST_CAPTURE_PSF_FWHM_ATTR = "qvc_f_host_2500_psf_fwhm_arcsec"
@@ -437,25 +435,6 @@ def bal_enabled_for_redshift(args, redshift):
     )
 
 
-def balmer_continuum_enabled_for_coverage(args, wavelength_rest, valid_mask=None):
-    """Return whether retained valid pixels bracket the Balmer edge."""
-    if not bool(getattr(args, "fit_bc", True)):
-        return False
-    wavelength_rest = np.asarray(wavelength_rest, dtype=float)
-    valid = np.isfinite(wavelength_rest)
-    if valid_mask is not None:
-        valid_mask = np.asarray(valid_mask, dtype=bool)
-        if valid_mask.shape != wavelength_rest.shape:
-            raise ValueError("Balmer-continuum coverage mask must match wavelengths.")
-        valid &= valid_mask
-    retained = wavelength_rest[valid]
-    return bool(
-        retained.size
-        and np.min(retained) <= BALMER_CONTINUUM_BLUE_COVERAGE_ANGSTROM
-        and np.max(retained) >= BALMER_CONTINUUM_RED_COVERAGE_ANGSTROM
-    )
-
-
 def _fits_table_scalar(hdul, column_name):
     """Return the first scalar found for a column in a spectrum FITS file."""
     for hdu in hdul[1:]:
@@ -550,11 +529,6 @@ REFERENCE_CHI2_FLOOR_FIELDS = (
     "reference_agn_floor",
 )
 DEFAULT_REFERENCE_SPECTRUM_FLOOR = 0.08
-# Set by run_fit from --allow-missing-reference-chi2: with a jaxsedfit that lacks
-# the reference chi-square (for example upstream main), fit without it and leave
-# the *_chi2_ref columns and floors NaN. On by default (the production jaxsedfit
-# lacks it); --no-allow-missing-reference-chi2 makes the guard refuse.
-_ALLOW_MISSING_REFERENCE_CHI2 = True
 # Scalar deterministic sites that the legacy CSV writer received in-memory
 # from JAXSEDFit, but compact v2 posterior bundles intentionally do not retain.
 # Requesting them during prediction lets resume jobs reproduce the same flat
@@ -1608,28 +1582,16 @@ def build_joint_config(
         FitConfig,
         GalaxyConfig,
         InferenceConfig,
-        JAXSEDFit,
         LikelihoodConfig,
         Observation,
         OutputConfig,
         PhotometryData,
         SpectroscopyData,
     )
-    try:  # jaxsedfit flat layout (before upstream #182)
-        from jaxsedfit.filters import load_filter_curves
-        from jaxsedfit.spectral_defaults import build_default_bal_components
-    except ImportError:  # jaxsedfit package layout (upstream #182 and later)
-        from jaxsedfit.data.filters import load_filter_curves
-        from jaxsedfit.spectral.defaults import build_default_bal_components
+    from jaxsedfit.data.filters import load_filter_curves
+    from jaxsedfit.spectral.defaults import build_default_bal_components
+    from jaxsedfit.spectral.reparameterization import TruncatedSplitNormal
 
-    try:
-        from jaxsedfit.spectral.reparameterization import TruncatedSplitNormal
-    except ImportError as error:
-        raise RuntimeError("QVC fits need a JAXSEDFit with the TruncatedSplitNormal prior.") from error
-    for option in ("narrow_line_spatial", "balmer_velocity_sigma_high", "balmer_continuum_ratio_limit"):
-        if not hasattr(AGNConfig, option):
-            raise RuntimeError(f"QVC fits need a JAXSEDFit with agn.{option}.")
-    del JAXSEDFit  # imported here as an early API/version check
     if getattr(args, "spectrum_seeing_path", None) and "_joint_spectrum_seeing_arcsec" not in rec:
         raise RuntimeError(
             f"Object {rec.get('object_id')} has no spectrum seeing; call add_spectrum_seeing "
@@ -1653,11 +1615,6 @@ def build_joint_config(
     )
     if not np.any(spec_good):
         raise RuntimeError("No spectral pixels remain inside the rest wavelength range.")
-    fit_balmer_continuum = balmer_continuum_enabled_for_coverage(
-        args,
-        wave_rf,
-        spec_good,
-    )
 
     psf_fwhm = [
         None if not np.isfinite(legacy.safe_float(value)) else float(value)
@@ -1678,8 +1635,6 @@ def build_joint_config(
         if bal_enabled_for_redshift(args, rec["z"])
         else None
     )
-    # Only explicitly requested options are passed, so default fits stay valid
-    # with jaxsedfit versions that predate them.
     line_extrapolation_kwargs = requested_agn_options(args)
     config = FitConfig(
         observation=Observation(
@@ -1734,7 +1689,7 @@ def build_joint_config(
             tied_lines=args.fit_lines,
             use_smart_line_priors=True,
             fit_feii=args.fit_fe,
-            fit_balmer_continuum=fit_balmer_continuum,
+            **({"fit_balmer_continuum": args.fit_bc} if args.fit_bc is not None else {}),
             line_flux_scale_mjy=args.line_flux_scale_mjy,
             custom_components=bal_components,
             **line_extrapolation_kwargs,
@@ -1743,19 +1698,11 @@ def build_joint_config(
             use_host_capture_model=True,
             systematics_width=args.photometry_systematics,
             spectrum_student_t_df=args.spectrum_student_t_df,
-            **(
-                {}
-                if _ALLOW_MISSING_REFERENCE_CHI2 and not reference_chi2_supported()
-                else {
-                    "reference_spectrum_floor": float(
-                        getattr(args, "reference_spectrum_floor", DEFAULT_REFERENCE_SPECTRUM_FLOOR)
-                    )
-                }
+            reference_spectrum_floor=float(
+                getattr(args, "reference_spectrum_floor", DEFAULT_REFERENCE_SPECTRUM_FLOOR)
             ),
             fit_spectrum_scale=True,
             spectrum_scale_prior_sigma_dex=args.spectrum_scale_prior_sigma_dex,
-            # Passed only when requested, so default fits keep working with
-            # jaxsedfit versions that predate the option.
             **requested_photometry_exclusion(args),
         ),
         inference=InferenceConfig(
@@ -1793,8 +1740,6 @@ def build_joint_config(
     config.prior_config.agn.log_pl_bend_width = dist.TruncatedNormal(
         np.log(0.9), 0.70, low=np.log(0.1), high=np.log(10.0)
     )
-    if not hasattr(config.galaxy, "psf_host_response"):
-        raise RuntimeError("QVC fits need a JAXSEDFit with galaxy.psf_host_response (Gaussian PSF host response).")
     config.galaxy.psf_host_response = "gaussian_fit"
     # Narrow lines as a point source: captured like the nucleus, not like the host.
     config.agn.narrow_line_spatial = "point_like"
@@ -2136,8 +2081,6 @@ def summarize_joint_chi2(prediction):
     symmetric percentile half-width), the same convention for both families.
     """
     sites = JOINT_CHI2_SITES + REFERENCE_CHI2_SITES
-    if _ALLOW_MISSING_REFERENCE_CHI2 and not any(name in prediction for name in REFERENCE_CHI2_SITES):
-        sites = JOINT_CHI2_SITES
     missing = [name for name in sites if name not in prediction]
     if missing:
         raise ValueError(
@@ -2164,170 +2107,6 @@ def empty_joint_chi2_summary():
     return out
 
 
-# --config-variant: an opt-in JSON file of FitConfig changes applied after
-# build_joint_config. Absent (the default), nothing here runs. Keys:
-#   "set": {"agn.feii_group_windows": [...], "likelihood.x": value, ...}  dotted FitConfig fields
-#   "agn_priors": {"uv_slope": {"dist": "Normal", "loc": 0, "scale": 0.3}}  prior_config.agn fields
-#   "spectral_feature_priors": {...}   AGNConfig.spectral_feature_priors (replaced as a whole)
-#   "mask_rest": [[lo, hi], ...]       rest-frame Angstrom ranges whose spectral pixels are dropped
-#   "map_starts_file": true            also write <name>_map_starts.json (default true)
-#   "comment": free text
-CONFIG_VARIANT_KEYS = frozenset(
-    {"set", "agn_priors", "spectral_feature_priors", "mask_rest", "map_starts_file", "comment"}
-)
-_CONFIG_VARIANT_CACHE = {}
-
-
-def load_config_variant(path):
-    """Read and check a --config-variant JSON file (cached per path and content)."""
-    raw = Path(path).read_bytes()
-    key = (str(path), hashlib.sha256(raw).hexdigest())
-    if key in _CONFIG_VARIANT_CACHE:
-        return _CONFIG_VARIANT_CACHE[key]
-    try:
-        variant = json.loads(raw.decode("utf-8"))
-    except UnicodeDecodeError as exc:
-        raise ValueError(f"--config-variant {path}: not UTF-8 text ({exc})") from exc
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"--config-variant {path}: not valid JSON ({exc})") from exc
-    if not isinstance(variant, dict):
-        raise ValueError(f"--config-variant {path}: top level must be a JSON object")
-    unknown = set(variant) - CONFIG_VARIANT_KEYS
-    if unknown:
-        raise ValueError(f"--config-variant {path}: unknown keys {sorted(unknown)}")
-    for name in ("set", "agn_priors", "spectral_feature_priors"):
-        if name in variant and not isinstance(variant[name], dict):
-            raise ValueError(f"--config-variant {path}: '{name}' must be an object")
-    for spec in (variant.get("agn_priors") or {}).values():
-        if not isinstance(spec, dict):
-            raise ValueError(f"--config-variant {path}: agn_priors entries must be objects")
-        try:
-            _config_variant_dist(spec)  # fail early on an unsupported distribution
-        except (KeyError, TypeError) as exc:
-            raise ValueError(f"--config-variant {path}: bad prior {spec!r} ({exc})") from exc
-    _check_config_variant_names(variant, path)
-    mask_rest = variant.get("mask_rest") or []
-    if not isinstance(mask_rest, list):
-        raise ValueError(f"--config-variant {path}: mask_rest must be a list of [lo, hi]")
-    for item in mask_rest:
-        try:
-            ok = len(item) == 2 and float(item[0]) < float(item[1])
-        except (TypeError, ValueError):
-            ok = False
-        if not ok:
-            raise ValueError(f"--config-variant {path}: mask_rest entries must be [lo, hi] with lo < hi")
-    if not isinstance(variant.get("map_starts_file", True), bool):
-        raise ValueError(f"--config-variant {path}: map_starts_file must be true or false")
-    _CONFIG_VARIANT_CACHE[key] = variant
-    return variant
-
-
-def _dataclass_of(hint):
-    """The dataclass in a type hint (unwrapping Optional / Union), else None."""
-    import dataclasses
-    import typing
-
-    if dataclasses.is_dataclass(hint):
-        return hint
-    for arg in typing.get_args(hint):
-        if dataclasses.is_dataclass(arg):
-            return arg
-    return None
-
-
-def _check_config_variant_names(variant, path):
-    """Refuse dotted "set" names and agn_priors names that are not FitConfig fields.
-
-    Checked against jaxsedfit's dataclass definitions, so a typo is refused before
-    submission instead of failing every object at fit time.
-    """
-    import dataclasses
-    import typing
-
-    try:
-        from jaxsedfit import FitConfig
-    except ImportError as exc:
-        raise ValueError(f"--config-variant {path}: cannot import jaxsedfit to check field names ({exc})") from exc
-    for dotted in variant.get("set") or {}:
-        cls = FitConfig
-        parts = str(dotted).split(".")
-        for i, part in enumerate(parts):
-            names = {f.name for f in dataclasses.fields(cls)}
-            if part not in names:
-                raise ValueError(f"--config-variant {path}: no config field {dotted}")
-            if i < len(parts) - 1:
-                cls = _dataclass_of(typing.get_type_hints(cls)[part])
-                if cls is None:
-                    raise ValueError(f"--config-variant {path}: {'.'.join(parts[:i + 1])} is not a config section")
-    if variant.get("spectral_feature_priors"):
-        from jaxsedfit import AGNConfig
-
-        if "spectral_feature_priors" not in {f.name for f in dataclasses.fields(AGNConfig)}:
-            raise ValueError(f"--config-variant {path}: the installed jaxsedfit has no AGNConfig.spectral_feature_priors")
-    if variant.get("agn_priors"):
-        agn_priors = _dataclass_of(typing.get_type_hints(_dataclass_of(typing.get_type_hints(FitConfig)["prior_config"]))["agn"])
-        names = {f.name for f in dataclasses.fields(agn_priors)}
-        for name in variant["agn_priors"]:
-            if name not in names:
-                raise ValueError(f"--config-variant {path}: no prior_config.agn field {name}")
-
-
-def _config_variant_dist(spec):
-    d = dict(spec)
-    name = d.pop("dist", None)
-    if name == "Normal":
-        return dist.Normal(d["loc"], d["scale"])
-    if name == "LogNormal":
-        return dist.LogNormal(d["loc"], d["scale"])
-    if name == "TruncatedNormal":
-        return dist.TruncatedNormal(d["loc"], d["scale"], low=d.get("low"), high=d.get("high"))
-    if name == "TruncatedLogNormal":
-        try:  # jaxsedfit flat layout (before upstream #182)
-            from jaxsedfit.spectral_reparameterization import TruncatedLogNormal
-        except ImportError:  # jaxsedfit package layout
-            from jaxsedfit.spectral.reparameterization import TruncatedLogNormal
-
-        return TruncatedLogNormal(d["loc"], d["scale"], d["high"])
-    if name == "Uniform":
-        return dist.Uniform(d["low"], d["high"])
-    raise ValueError(f"--config-variant: unsupported prior distribution {name!r}")
-
-
-def apply_config_variant(config, variant):
-    """Apply a --config-variant mapping to a built FitConfig (in place) and re-validate it."""
-    for dotted, value in (variant.get("set") or {}).items():
-        obj = config
-        parts = dotted.split(".")
-        for part in parts[:-1]:
-            obj = getattr(obj, part)
-        if not hasattr(obj, parts[-1]):
-            raise ValueError(f"--config-variant: no config field {dotted}")
-        setattr(obj, parts[-1], value)
-    for name, spec in (variant.get("agn_priors") or {}).items():
-        if not hasattr(config.prior_config.agn, name):
-            raise ValueError(f"--config-variant: no prior_config.agn field {name}")
-        setattr(config.prior_config.agn, name, _config_variant_dist(spec))
-    if variant.get("spectral_feature_priors"):
-        if not hasattr(config.agn, "spectral_feature_priors"):
-            raise ValueError("--config-variant: the installed jaxsedfit has no AGNConfig.spectral_feature_priors")
-        config.agn.spectral_feature_priors = dict(variant["spectral_feature_priors"])
-    # Coerce set values (for example an inline feii_template mapping) and normalize priors.
-    config.agn.__post_init__()
-    if variant.get("mask_rest"):
-        spec = config.spectroscopy
-        z = float(config.observation.redshift)
-        rest = np.asarray(spec.wave_obs, float) / (1.0 + z)
-        keep = np.ones(rest.size, bool)
-        for lo, hi in variant["mask_rest"]:
-            keep &= ~((rest >= float(lo)) & (rest <= float(hi)))
-        spec.wave_obs = [float(v) for v in np.asarray(spec.wave_obs)[keep]]
-        spec.fluxes = [float(v) for v in np.asarray(spec.fluxes)[keep]]
-        spec.errors = [float(v) for v in np.asarray(spec.errors)[keep]]
-        spec.mask = [bool(v) for v in np.asarray(spec.mask)[keep]]
-    config.validate()
-    return config
-
-
 MAP_STARTS_ALL_NONFINITE_MESSAGE = "No finite MAP solution in four starts"
 
 
@@ -2338,27 +2117,20 @@ def empty_map_starts_columns():
     return out
 
 
-def map_starts_file_requested(args):
-    """Save the per-start convergence record unless explicitly disabled."""
-    variant_path = getattr(args, "config_variant", None)
-    return not variant_path or load_config_variant(variant_path).get("map_starts_file", True)
-
-
-def map_starts_columns(fitter, output_dir, rec, *, write_file=False):
+def map_starts_columns(fitter, output_dir, rec):
     """Export all attempts, retaining the first four losses in the catalog."""
     result = getattr(fitter, "map_result", None) or {}
     records = result.get("starts", [])
     # Four primary starts, up to four convergence retries and two dust restarts.
-    if not 4 <= len(records) <= 10:
-        raise RuntimeError("Expected four to ten native MAP attempts from JAXSEDFit")
+    if len(records) > 10:
+        raise RuntimeError("Expected at most ten native MAP attempts from JAXSEDFit")
     if len({start["seed"] for start in records[:4]}) != 4:
         raise RuntimeError("Expected four distinct native MAP starts from JAXSEDFit")
     best = result["best_start"]
     starts = {"starts": records, "best_start": best, "best_seed": records[best]["seed"],
               "all_nonfinite": False}
-    if write_file:
-        path = Path(output_dir) / f"{joint_saved_name(rec)}_map_starts.json"
-        path.write_text(json.dumps({"object_id": str(rec["object_id"]), **starts}))
+    path = Path(output_dir) / f"{joint_saved_name(rec)}_map_starts.json"
+    path.write_text(json.dumps({"object_id": str(rec["object_id"]), **starts}))
     out = empty_map_starts_columns()
     out["map_best_start"] = starts["best_start"]
     out["map_best_seed"] = starts["best_seed"]
@@ -2367,29 +2139,6 @@ def map_starts_columns(fitter, output_dir, rec, *, write_file=False):
     for index, start in enumerate(starts["starts"][:4]):
         out[f"map_loss_start{index}"] = start["loss"]
     return out
-
-
-def _compact_for_provenance(value, max_items=50):
-    """Replace long lists by their length and sha256 so the record stays small."""
-    if isinstance(value, dict):
-        return {str(k): _compact_for_provenance(v, max_items) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        if len(value) > max_items:
-            text = json.dumps(value, sort_keys=True, separators=(",", ":"))
-            return {"list_len": len(value), "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
-        return [_compact_for_provenance(v, max_items) for v in value]
-    return value
-
-
-def config_variant_provenance(path):
-    """Provenance entry of a --config-variant file: path, sha256 and the content (long lists compacted)."""
-    raw = Path(path).read_bytes()
-    return {
-        "path": str(path),
-        "sha256": hashlib.sha256(raw).hexdigest(),
-        "size_bytes": len(raw),
-        "content_compact": _compact_for_provenance(load_config_variant(path)),
-    }
 
 
 def uses_laplace(args):
@@ -2408,13 +2157,8 @@ def laplace_settings(args):
     """
     if not uses_laplace(args):
         return None
-    try:
-        from jaxsedfit.approximate import _MIN_EIGENVALUE as floor
-    except Exception:  # older jaxsedfit, or the package layout (upstream #182)
-        try:
-            from jaxsedfit.fitting.approximate import _MIN_EIGENVALUE as floor
-        except Exception:  # older jaxsedfit: the floor is not importable
-            floor = np.nan
+    from jaxsedfit.fitting.approximate import _MIN_EIGENVALUE as floor
+
     seed = int(getattr(args, "seed", 0))
     return {
         "fit_method": "laplace",
@@ -2481,7 +2225,7 @@ def reference_chi2_provenance(config):
     """Return the reference-chi-square variance floors a prediction used."""
     likelihood = config.likelihood
     return {
-        field: float(getattr(likelihood, field, np.nan) if _ALLOW_MISSING_REFERENCE_CHI2 else getattr(likelihood, field))
+        field: float(getattr(likelihood, field))
         for field in REFERENCE_CHI2_FLOOR_FIELDS
     }
 
@@ -2589,40 +2333,6 @@ def reference_chi2_origin(execution_mode):
         "reference_chi2_source": "re-prediction" if execution_mode == "resumed" else "fit",
         "reference_chi2_jaxsedfit_commit": str(git.get("commit", "")).strip() or "unavailable",
     }
-
-
-def reference_chi2_supported():
-    """True when the installed jaxsedfit has every reference chi-square floor field."""
-    import dataclasses
-
-    from jaxsedfit import LikelihoodConfig
-
-    fields = {field.name for field in dataclasses.fields(LikelihoodConfig)}
-    return all(name in fields for name in REFERENCE_CHI2_FLOOR_FIELDS)
-
-
-def require_reference_chi2_support():
-    """Fail once, before any object, if jaxsedfit cannot report reference chi2."""
-    import dataclasses
-
-    from jaxsedfit import LikelihoodConfig
-
-    fields = {field.name for field in dataclasses.fields(LikelihoodConfig)}
-    missing = [name for name in REFERENCE_CHI2_FLOOR_FIELDS if name not in fields]
-    if missing and _ALLOW_MISSING_REFERENCE_CHI2:
-        print(
-            "WARNING: the installed jaxsedfit lacks the reference chi-square "
-            f"({missing}); --allow-missing-reference-chi2 leaves the *_chi2_ref columns NaN.",
-            flush=True,
-        )
-        return
-    if missing:
-        raise SystemExit(
-            "The installed jaxsedfit does not report the fixed-definition "
-            "reference chi-square (*_chi2_ref) used by the Hubble quality cuts "
-            f"(LikelihoodConfig lacks {missing}). Install a jaxsedfit with the "
-            "reference chi-square diagnostics."
-        )
 
 
 def empty_psf_agn_fraction_summary(bands=PSF_AGN_FRACTION_BANDS):
@@ -3534,8 +3244,6 @@ def annotate_posterior_bundle(
     }
     if getattr(args, "spectrum_seeing_path", None):
         inputs["spectrum_seeing"] = args.spectrum_seeing_path
-    if getattr(args, "config_variant", None):
-        inputs["config_variant"] = args.config_variant
     record = build_run_record(
         "qvc.spectra.fit_spectra_jaxsedfit_joint",
         args,
@@ -3548,8 +3256,6 @@ def annotate_posterior_bundle(
         stellar_escaping_uv_specific_rate_scale_gyr_inv
     )
     record["stellar_to_nuclear_disk_uv_ratio_scale"] = stellar_to_nuclear_disk_uv_ratio_scale
-    if getattr(args, "config_variant", None):
-        record["config_variant"] = config_variant_provenance(args.config_variant)
     if uses_laplace(args):
         record["laplace"] = laplace_settings(args)
         value = np.nan if laplace_min_eigenvalue is None else float(laplace_min_eigenvalue)
@@ -3687,64 +3393,18 @@ def validate_resume_bal_fitter(fitter, path, *, expected_enabled=True):
         )
 
 
-def validate_resume_balmer_continuum_fitter(
-    fitter,
-    path,
-    args,
-    *,
-    redshift,
-):
-    """Require a resume bundle to match the current spectral-coverage BC policy."""
-    config = getattr(fitter, "config", None)
-    spectroscopy = getattr(config, "spectroscopy", None)
-    if spectroscopy is None:
-        spectra = []
-    elif isinstance(spectroscopy, (list, tuple)):
-        spectra = list(spectroscopy)
-    else:
-        spectra = [spectroscopy]
+def validate_resume_balmer_continuum_fitter(fitter, path, args):
+    """Require the saved Balmer component to match the requested model."""
+    saved = fitter.config.agn.fit_balmer_continuum
+    expected = args.fit_bc
+    if expected is None:
+        from jaxsedfit import AGNConfig
 
-    retained_rest = []
-    z = legacy.safe_float(redshift)
-    if np.isfinite(z) and z > -1.0:
-        for spectrum in spectra:
-            wave_obs = np.asarray(getattr(spectrum, "wave_obs", ()), dtype=float)
-            if wave_obs.size == 0:
-                continue
-            mask = getattr(spectrum, "mask", None)
-            if mask is None:
-                valid = np.ones(wave_obs.shape, dtype=bool)
-            else:
-                valid = np.asarray(mask, dtype=bool)
-                if valid.shape != wave_obs.shape:
-                    raise IncompatibleBalmerContinuumResumeError(
-                        f"Resume bundle {path} has a spectroscopy mask whose shape "
-                        "does not match its wavelength grid."
-                    )
-            valid &= np.isfinite(wave_obs)
-            retained_rest.append(wave_obs[valid] / (1.0 + z))
-
-    wavelength_rest = (
-        np.concatenate(retained_rest) if retained_rest else np.asarray([], dtype=float)
-    )
-    expected_enabled = balmer_continuum_enabled_for_coverage(
-        args,
-        wavelength_rest,
-    )
-    agn = getattr(config, "agn", None)
-    saved_enabled = bool(getattr(agn, "fit_balmer_continuum", False))
-    if saved_enabled != expected_enabled:
-        if wavelength_rest.size:
-            coverage = (
-                f"{np.min(wavelength_rest):.1f}--{np.max(wavelength_rest):.1f} Angstrom"
-            )
-        else:
-            coverage = "no retained valid rest-frame pixels"
+        expected = AGNConfig.fit_balmer_continuum
+    if saved != expected:
         raise IncompatibleBalmerContinuumResumeError(
-            f"Resume bundle {path} has fit_balmer_continuum={saved_enabled}, but "
-            f"the current coverage policy requires {expected_enabled} for {coverage}. "
-            "BC requires retained rest-frame coverage at or below 3000 Angstrom "
-            "and at or above 4000 Angstrom, and --no-fit-bc always disables it."
+            f"Resume bundle {path} has fit_balmer_continuum={saved}, "
+            f"but the requested fit requires {expected}."
         )
 
 
@@ -4166,8 +3826,6 @@ def run_one_fit(
             args,
             aperture_diameter_arcsec=aperture_diameter_arcsec,
         )
-        if getattr(args, "config_variant", None):
-            config = apply_config_variant(config, load_config_variant(args.config_variant))
         uv_scale = getattr(config.galaxy, "stellar_escaping_uv_specific_rate_scale_gyr_inv", None)
         result["stellar_escaping_uv_specific_rate_scale_gyr_inv"] = legacy.safe_float(uv_scale)
         ratio_scale = getattr(config.galaxy, "stellar_to_nuclear_disk_uv_ratio_scale", None)
@@ -4178,14 +3836,7 @@ def run_one_fit(
         fit_result = fit_with_saved_initialization_plots(fitter, rec, args)
         result.update(laplace_fit_columns(args, fitter))
         if getattr(fitter, "map_result", None) or getattr(args, "fit_method", None) in ("optax", "optax+nuts", "laplace"):
-            result.update(
-                map_starts_columns(
-                    fitter,
-                    args.output_dir,
-                    rec,
-                    write_file=map_starts_file_requested(args),
-                )
-            )
+            result.update(map_starts_columns(fitter, args.output_dir, rec))
         prediction = predict_catalog_posterior(
             fitter,
             kind="plot",
@@ -4394,12 +4045,7 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
         source_path,
         expected_enabled=bal_enabled_for_redshift(args, rec["z"]),
     )
-    validate_resume_balmer_continuum_fitter(
-        fitter,
-        source_path,
-        args,
-        redshift=rec["z"],
-    )
+    validate_resume_balmer_continuum_fitter(fitter, source_path, args)
     config = fitter.config
     uv_scale = getattr(config.galaxy, "stellar_escaping_uv_specific_rate_scale_gyr_inv", None)
     result["stellar_escaping_uv_specific_rate_scale_gyr_inv"] = legacy.safe_float(uv_scale)
@@ -4868,16 +4514,7 @@ def require_supported_agn_options(args):
 
 
 def run_fit(args):
-    global _ALLOW_MISSING_REFERENCE_CHI2
-    _ALLOW_MISSING_REFERENCE_CHI2 = bool(getattr(args, "allow_missing_reference_chi2", True))
-    if not args.resume:
-        if getattr(args, "config_variant", None):
-            print(f"Spectral configuration variant: {args.config_variant}", flush=True)
-        else:
-            print("Using built-in Fe II settings. Production Full Response requires "
-                  "--config-variant /path/to/full_response.json.", flush=True)
     require_supported_agn_options(args)
-    require_reference_chi2_support()
     require_photometry_exclusion_support(args)
     records = build_records(args)
     if not records:
@@ -4931,16 +4568,9 @@ def run_fit(args):
                 if getattr(args, "spectrum_seeing_path", None)
                 else {}
             ),
-            **(
-                {"config_variant": args.config_variant}
-                if getattr(args, "config_variant", None)
-                else {}
-            ),
         },
         event_type="catalog_shard",
     )
-    if getattr(args, "config_variant", None):
-        provenance["config_variant"] = config_variant_provenance(args.config_variant)
     if uses_laplace(args):
         provenance["laplace"] = laplace_settings(args)
     validate_m2500_catalog_rows(rows)
@@ -5094,30 +4724,6 @@ def parse_args(argv=None):
         ),
     )
     parser.add_argument(
-        "--allow-missing-reference-chi2",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "Fit with a jaxsedfit that lacks the fixed-definition reference chi-square "
-            "(the production jaxsedfit lacks it): the *_chi2_ref columns and floors are "
-            "NaN. On by default; --no-allow-missing-reference-chi2 refuses to fit "
-            "without it."
-        ),
-    )
-    parser.add_argument(
-        "--config-variant",
-        metavar="PATH",
-        default=argparse.SUPPRESS,
-        help=(
-            "JSON file of FitConfig changes applied after the wrapper builds each "
-            "object's configuration (keys: set, agn_priors, spectral_feature_priors, "
-            "mask_rest, comment); its path, sha256 and content are recorded in the "
-            "output provenance. Cannot be combined with --resume. Fresh fits use built-in Fe II settings. "
-            "For production Full Response, pass --config-variant /path/to/full_response.json "
-            "with the external pilot Fe II template included in the JSON."
-        ),
-    )
-    parser.add_argument(
         "--xla-memory-saving",
         action="store_true",
         default=argparse.SUPPRESS,
@@ -5137,12 +4743,8 @@ def parse_args(argv=None):
     parser.add_argument(
         "--nuts-target-accept",
         type=float,
-        default=None,
-        help=(
-            "NUTS step-size target (0.9 by default, 0.8 for variability responsivity, 0.65 for other variants). NUTS starts from the MAP with jaxsedfit's Laplace "
-            "metric (fixed inverse-Hessian mass matrix, chains at Laplace draws), "
-            "where a lower target than the old adapted-metric runs is used."
-        ),
+        default=0.8,
+        help="NUTS target acceptance probability (default: %(default)s).",
     )
     parser.add_argument(
         "--dense-mass",
@@ -5186,7 +4788,7 @@ def parse_args(argv=None):
     parser.set_defaults(
         fit_lines=True,
         fit_fe=True,
-        fit_bc=True,
+        fit_bc=None,
         fit_bal=True,
         save_fig=True,
         save_jaxsedfit_samples=True,
@@ -5346,19 +4948,6 @@ def parse_args(argv=None):
         0.0 <= args.sub_lyman_max_fraction < 1.0
     ):
         parser.error("--sub-lyman-max-fraction must lie in [0, 1).")
-    if getattr(args, "config_variant", None) is not None:
-        if args.resume:
-            parser.error("--config-variant cannot be combined with --resume.")
-        try:
-            variant = load_config_variant(args.config_variant)
-        except Exception as exc:  # any malformed file: a clean argparse error, not a traceback
-            parser.error(f"--config-variant rejected: {exc}")
-    if args.nuts_target_accept is None:
-        if getattr(args, "config_variant", None):
-            response = variant.get("set", {}).get("likelihood.fit_agn_variability_responsivity")
-            args.nuts_target_accept = 0.8 if response else 0.65
-        else:
-            args.nuts_target_accept = 0.9
     args.dense_mass = {"true": True, "false": False}.get(args.dense_mass, args.dense_mass)
     return args
 

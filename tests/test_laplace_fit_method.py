@@ -16,12 +16,11 @@ from qvc.provenance import read_hdf5_provenance
 from qvc.spectra import fit_spectra_jaxsedfit_joint as joint
 
 import test_sfitspectra as L
-from test_config_variant_option import _common, _config_args, _launch
+from test_joint_spectral_defaults import _build, _common, _launch
 from test_fit_spectra_jaxsedfit_joint import (
     _assert_spectral_fraction_summary,
     _component_prediction,
     _hybrid_args,
-    _record_with_ugriz,
     _run_record,
 )
 
@@ -36,11 +35,6 @@ LAPLACE_COLUMNS = {
 }
 
 
-@pytest.fixture(autouse=True)
-def _allow_missing_reference_chi2(monkeypatch):
-    monkeypatch.setattr(joint, "_ALLOW_MISSING_REFERENCE_CHI2", True)
-
-
 # ---------------------------------------------------------------- wrapper
 
 def test_parse_args_accepts_laplace_and_keeps_the_default(tmp_path):
@@ -51,15 +45,9 @@ def test_parse_args_accepts_laplace_and_keeps_the_default(tmp_path):
 
 
 def test_build_joint_config_passes_method_laplace(tmp_path):
-    record = {**_record_with_ugriz(), "object_id": "1", "sdss_name": "000000.00+000000.0", "z": 1.0,
-              "ra": 0.0, "dec": 0.0, "mjd": 55000.0}
-    lam = np.linspace(3800.0, 9000.0, 400)
-    args = _config_args(tmp_path)
-    args.fit_method = "laplace"
-    config, _ = joint.build_joint_config(
-        record, pd.DataFrame(), lam=lam, flux=np.ones_like(lam), err=0.1 * np.ones_like(lam),
-        resolving_power=2000.0, args=args, aperture_diameter_arcsec=2.0,
-    )
+    options = ["--fit-method", "laplace", "--nuts-samples", "10", "--optax-steps", "20", "--seed", "3"]
+    args = joint.parse_args([*_common(tmp_path), *options])
+    config, _ = _build(tmp_path, *options)
     assert config.inference.method == "laplace"
     assert config.inference.num_samples == args.nuts_samples  # the number of Laplace draws
     assert config.inference.map_steps == args.optax_steps and config.inference.seed == args.seed
@@ -94,8 +82,6 @@ def test_jaxsedfit_laplace_draw_seed_is_seed_plus_two():
 
     from jaxsedfit import JAXSEDFit
 
-    if not hasattr(JAXSEDFit, "fit_laplace"):
-        pytest.skip("installed jaxsedfit has no fit_laplace")
     source = inspect.getsource(JAXSEDFit.fit_laplace)
     assert "PRNGKey(self.config.inference.seed + 2)" in source
     assert "refiner.winning_curvature" in source
