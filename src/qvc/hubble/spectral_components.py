@@ -17,6 +17,7 @@ LUMINOSITY_INPUTS = (
     "spectral_balmer_tau", "spectral_feature_amplitude_scale", "log_dust_luminosity_fit",
     "fcov",
 )
+FEII_LOG_RATIO = "spectral_feii_log_op_over_uv"
 # Clip bounds of fracAGN_5100_fit in the fit (jaxsedfit model.py:3888-3892).
 FRAC_AGN_5100_CLIP = (1.0e-4, 0.999)
 FEII_PIVOT_A = 4575.0
@@ -101,8 +102,13 @@ def add_component_luminosities(frame: pd.DataFrame) -> dict:
         frac_ok = np.where(valid, frac, 0.5)
         frame["log_L_host_5100"] = np.where(
             valid, (log_amp + np.log((1.0 - frac_ok) / frac_ok)) / np.log(10.0), np.nan)
+        # Single-template catalogs have no separate optical amplitude.
+        feii = num["spectral_feii_norm"]
+        if FEII_LOG_RATIO in frame:
+            ratio = pd.to_numeric(frame[FEII_LOG_RATIO], errors="coerce").to_numpy(dtype=float)
+            feii = feii * np.exp(ratio)
         frame["log_L_feii_4575"] = _log_nu_l_nu(
-            num["spectral_feii_norm"] / scale * FEII_WINDOW_MEAN, FEII_PIVOT_A, z, d_l)
+            feii / scale * FEII_WINDOW_MEAN, FEII_PIVOT_A, z, d_l)
         tau = num["spectral_balmer_tau"]
         shape = (-np.expm1(-tau * (BALMER_PIVOT_A / BALMER_EDGE_A) ** 3)
                  * _planck_lambda(BALMER_PIVOT_A, BALMER_TE_K)

@@ -58,7 +58,9 @@ the derived luminosity.
   model.py:2144/2383) and L_disc the intrinsic disc only (no torus). Hence
   L_host = L_disc (1 - f) / f. The fit clips f to [1e-4, 0.999]; rows at a
   clip bound (host unconstrained relative to the disc) and NaN rows are NaN.
-- Fe II: ``spectral_feii_norm / spectral_feature_amplitude_scale`` is the
+- Fe II: for a separate optical component, multiply spectral_feii_norm by
+  exp(spectral_feii_log_op_over_uv) first. The resulting amplitude divided
+  by spectral_feature_amplitude_scale is the
   model's f_nu (mJy, SED/photometry flux calibration) of the Fe II template at
   rest 4575 A: the sampled amplitude lives in the observed spectrum's scale
   and is divided by the spectrum scale before being added to the SED-calibrated
@@ -117,7 +119,7 @@ import pandas as pd
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-plt.style.use(Path(__file__).resolve().parents[1] / "src/qvc/hubble/style.mplstyle")
+plt.style.use(Path(__file__).resolve().parents[1] / "src/style.mplstyle")
 
 from qvc.hubble.hubble_plotting import plot_spectral_fractions_cut_sample  # noqa: E402
 
@@ -134,7 +136,7 @@ COMPONENT_PANELS = (
 Y_FLOOR = 2e-6  # Lower y limit used by plot_spectral_fractions_cut_sample.
 
 from qvc.hubble.spectral_components import (
-    AMPLITUDE_PANELS, FRAC_AGN_5100_CLIP, LUMINOSITY_INPUTS,
+    AMPLITUDE_PANELS, FEII_LOG_RATIO, FRAC_AGN_5100_CLIP, LUMINOSITY_INPUTS,
     add_component_luminosities,
 )
 
@@ -150,7 +152,7 @@ def load_catalog(path: Path) -> pd.DataFrame:
     wanted = {
         "object_id", "z",
         *(name for name, _ in COMPONENT_PANELS),
-        *LUMINOSITY_INPUTS,
+        *LUMINOSITY_INPUTS, FEII_LOG_RATIO,
     }
     with h5py.File(path, "r") as handle:
         group = handle["catalog"]
@@ -234,7 +236,7 @@ def main(argv=None) -> None:
 
     frame = load_catalog(args.catalog)
     panels = [(name, label) for name, label in COMPONENT_PANELS if name in frame.columns]
-    if not panels:
+    if not panels and args.figures != "amplitudes":
         raise SystemExit("No component-fraction columns found in the catalog.")
 
     z = pd.to_numeric(frame["z"], errors="coerce").to_numpy(dtype=float)
