@@ -64,7 +64,13 @@ Use the JAXSEDFit revision pinned in `pyproject.toml`. New joint fits use a
 normal prior on log10 surviving stellar mass in solar units (mean 10.8,
 standard deviation 0.5) and soft priors on escaping stellar UV specific rate
 (0.30 Gyr⁻¹) and stellar-to-nuclear disk UV ratio (0.25) at 2800 Å.
-Resumed fits retain their saved priors. For new MAP fits, JAXSEDFit runs
+
+JAXSEDFit downloads and verifies the Tsuzuki UV Fe II template on first use.
+Before running on offline nodes, run `python -m jaxsedfit.context.tsuzuki`
+on a connected host with the same shared cache. The template is stored in
+`${XDG_CACHE_HOME:-$HOME/.cache}/jaxsedfit/uvtemp.tab`.
+
+For new MAP fits, JAXSEDFit runs
 four initial starts spaced by 10 from the requested seed. The catalog lists
 the four initial losses. Each object's `*_map_starts.json` records convergence
 checks, losses and the selected solution, including any retries.
