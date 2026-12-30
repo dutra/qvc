@@ -93,6 +93,7 @@ run_spectra() {
   log "running joint SED and spectrum fit for object ${DEMO_OBJECT_ID}"
   python -m qvc.spectra.fit_spectra_jaxsedfit_joint \
     --mode fit \
+    --no-spectrum-seeing \
     "results/data/spectra/${DEMO_PREFIX}.h5" \
     --sed-photometry-path "${QVC_SED_PHOTOMETRY_PATH:-${QVC_DATA_DIR}/demo_J233151.91+003258.3_sed.csv}" \
     --cache-dir "${QVC_DATA_DIR}/spectra_cache_all" \
