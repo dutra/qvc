@@ -40,10 +40,7 @@ def test_binned_ratios_use_median_excess_variance_ratio():
 
 def test_toy_lyman_alpha_dilutes_u_more_than_r_at_z_two():
     pytest.importorskip("jaxsedfit")
-    resource_dir = script.jaxsedfit_resource_dir()
-    if not (resource_dir / "templates" / "Fe_d11-m20-20.5.txt").is_file():
-        pytest.skip("installed jaxsedfit lacks the Fe_d11-m20-20.5 Fe II template the toy reads")
-    toy = script.DilutionToy(resource_dir, [1.0, 2.0])
+    toy = script.DilutionToy(script.jaxsedfit_resource_dir(), [1.0, 2.0])
     params = dict(ew_fe=0.0, f_bc=0.0, r_line=0.0, r_bc=0.0, r_fe=0.0)
     dilution = toy.log_dilution(params)
 
@@ -52,3 +49,16 @@ def test_toy_lyman_alpha_dilutes_u_more_than_r_at_z_two():
     # Fully responsive lines and no Fe II or Balmer continuum give no dilution.
     no_dilution = toy.log_dilution({**params, "r_line": 1.0})
     assert np.allclose(no_dilution.to_numpy(), 0.0)
+
+
+def test_toy_feii_has_unit_uv_equivalent_width_and_optical_flux():
+    pytest.importorskip("jaxsedfit")
+    toy = script.DilutionToy(script.jaxsedfit_resource_dir(), [1.0])
+    uv = (toy.wave >= 2200.0) & (toy.wave <= 3090.0)
+    optical = (toy.wave >= 4434.0) & (toy.wave <= 4684.0)
+    fe = toy.components["fe"]
+    assert np.isfinite(fe).all()
+    ratio = fe[uv] / toy.components["cont"][uv]
+    assert np.trapezoid(ratio, toy.wave[uv]) == pytest.approx(1.0)
+    assert np.trapezoid(fe[optical], toy.wave[optical]) > 0
+    assert np.all(fe >= 0)

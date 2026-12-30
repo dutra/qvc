@@ -1,0 +1,55 @@
+# --- Fonts ---
+font.size: 16
+# (overridden below) axes.labelsize: 16
+axes.titlesize: 16
+# (overridden below) legend.fontsize: 14
+# (overridden below) xtick.labelsize: 14
+# (overridden below) ytick.labelsize: 14
+figure.titlesize: 16
+text.usetex: False  # Enable if using LaTeX math or font rendering
+
+# --- Figure and Axes ---
+figure.figsize: 6, 6
+axes.linewidth: 1.8
+axes.facecolor: white
+axes.grid: False
+
+# --- Ticks ---
+xtick.direction: in
+xtick.top: True
+xtick.minor.visible: True
+xtick.major.size: 6
+xtick.major.width: 1.8
+xtick.minor.size: 3
+xtick.minor.width: 1.2
+
+ytick.direction: in
+ytick.right: True
+ytick.minor.visible: True
+ytick.major.size: 6
+ytick.major.width: 1.8
+ytick.minor.size: 3
+ytick.minor.width: 1.2
+
+# --- Lines and Errorbars ---
+lines.linewidth: 1.5
+lines.markersize: 4
+errorbar.capsize: 3
+
+# --- Savefig ---
+savefig.dpi: 300
+savefig.bbox: tight
+savefig.facecolor: white
+savefig.pad_inches: 0.1
+
+# --- Optional Enhancements ---
+# image.cmap: RdBu_r
+
+# --- Default figure style (user, 10 Dec 2026): old paper style above + larger fonts ---
+# Reference figure: plots/band_ratio_campaign/band_ratio_plots/hubble_wrelax22k_dec06/lf_faint_test/excess_dust_z1/a2500_vs_color_and_z.pdf (14 x 11.5 in, 2 x 2 panels)
+# Bold one-line title at top left: fig.text(0.01, 0.985, ..., weight="bold", fontsize=18)
+axes.labelsize : 19
+xtick.labelsize : 16
+ytick.labelsize : 16
+legend.fontsize : 14
+legend.frameon : False

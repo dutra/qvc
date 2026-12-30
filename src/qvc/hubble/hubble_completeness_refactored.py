@@ -2137,6 +2137,7 @@ def get_completeness_function_2d(
             _plot_magnitude_tail_diagnostics(
                 completeness2d, os.path.join(plot_path or "plots/hubble", "completeness")
             )
+    completeness2d.paper_count_grid = (mag_edges, z_edges, H_obs_s, H_true_s * count_scale_used)
     return completeness2d, mag_centers, z_centers, dm, dz, sigma_mag
 
 
@@ -2551,6 +2552,9 @@ def get_completeness_function_3d_fhost(
         fig.savefig(os.path.join(plot_dir, "completeness_map_m2500_fhost.pdf"), dpi=600)
         plt.close(fig)
 
+    scale = (_estimate_mock_count_scale(H_obs_s, H_true_s, mag_centers)
+             if mock_count_scale is None else max(float(mock_count_scale), eps))
+    completeness3d.paper_count_grid = (mag_edges, z_edges, H_obs_s.sum(axis=2), H_true_s.sum(axis=2) * scale)
     return (
         completeness3d,
         mag_centers,
@@ -2856,6 +2860,9 @@ def get_completeness_function_4d_fhost_alpha(
         fig.savefig(os.path.join(plot_dir, "completeness_map_m2500_alpha_lambda.pdf"), dpi=600)
         plt.close(fig)
 
+    scale = (_estimate_mock_count_scale(H_obs_s, H_true_s, mag_centers)
+             if mock_count_scale is None else max(float(mock_count_scale), eps))
+    completeness4d.paper_count_grid = (mag_edges, z_edges, H_obs_s.sum(axis=(2, 3)), H_true_s.sum(axis=(2, 3)) * scale)
     return (
         completeness4d,
         mag_centers,

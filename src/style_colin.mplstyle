@@ -1,0 +1,57 @@
+# Style matching Colin's figures (the jaxsedfit style sheet:
+# jaxsedfit/src/jaxsedfit/resources/styles/jaxsedfit.mplstyle), as used for
+# docs/notes/figures/band_amplitude_ratios_vs_z_full_toy.pdf
+# (scripts/plot_band_amplitude_dilution.py).
+#
+# Usage:  plt.style.use("src/style_colin.mplstyle")
+#
+# Choices made in his plotting code, not in the style sheet (set these per figure):
+#   - stacked panels: figsize=(7, 9), sharex=True, gridspec_kw=dict(hspace=0.05)
+#   - data: black filled circles, ms=4, capped error bars, label "SDSS S82 excess RMS"
+#   - curves: dashed C0 (blue), dotted C1 (orange), solid C3 (red)
+#   - legend: fontsize=8, loc="lower left", default light frame
+#   - x label r"$z$"; y labels r"$\log_{10}(\sigma_u/\sigma_r)$" etc.
+
+font.size: 16
+axes.labelsize: 16
+axes.titlesize: 16
+legend.fontsize: 14
+xtick.labelsize: 14
+ytick.labelsize: 14
+figure.titlesize: 16
+text.usetex: False
+
+figure.figsize: 6, 6
+axes.linewidth: 1.8
+axes.facecolor: white
+axes.grid: False
+
+# default matplotlib color cycle (C0 blue, C1 orange, C2 green, C3 red, ...)
+axes.prop_cycle: cycler('color', ['1f77b4', 'ff7f0e', '2ca02c', 'd62728', '9467bd', '8c564b', 'e377c2', '7f7f7f', 'bcbd22', '17becf'])
+
+xtick.direction: in
+xtick.top: True
+xtick.minor.visible: True
+xtick.major.size: 6
+xtick.major.width: 1.8
+xtick.minor.size: 3
+xtick.minor.width: 1.2
+
+ytick.direction: in
+ytick.right: True
+ytick.minor.visible: True
+ytick.major.size: 6
+ytick.major.width: 1.8
+ytick.minor.size: 3
+ytick.minor.width: 1.2
+
+lines.linewidth: 1.5
+lines.markersize: 4
+errorbar.capsize: 3
+
+legend.frameon: True
+
+savefig.dpi: 300
+savefig.bbox: tight
+savefig.facecolor: white
+savefig.pad_inches: 0.1
