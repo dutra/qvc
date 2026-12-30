@@ -67,7 +67,7 @@ import numpy as np
 
 SAMPLER_ENV = "QVC_HUBBLE_SAMPLER"
 PRECISION_ENV = "QVC_HUBBLE_PRECISION"
-SAMPLERS = ("dynesty", "nss")
+SAMPLERS = ("dynesty", "nss", "nuts")
 H0_REF = 70.0
 REPARAM_SUFFIX = "_h70"
 NSS_COSMO_MODELS = ("FlatLambdaCDM", "FlatwCDM", "Flatw0waCDM")
@@ -89,14 +89,18 @@ def sampler_name_from_env(environ=None):
     raw = str(environ.get(SAMPLER_ENV, "")).strip().lower()
     if raw in ("", "dynesty"):
         return "dynesty"
-    if raw == "nss":
-        return "nss"
-    raise ValueError(f"{SAMPLER_ENV} must be unset, 'dynesty' or 'nss', got {raw!r}.")
+    if raw in SAMPLERS:
+        return raw
+    raise ValueError(f"{SAMPLER_ENV} must be unset, 'dynesty', 'nss' or 'nuts', got {raw!r}.")
 
 
 def sampler_class_from_env(default, environ=None):
-    """The sampler class hubble_fit builds: ``default`` (dynesty) unless QVC_HUBBLE_SAMPLER=nss."""
-    return NssDynestyAdapter if sampler_name_from_env(environ) == "nss" else default
+    """The sampler class hubble_fit builds: ``default`` (dynesty) unless nss or nuts was requested."""
+    name = sampler_name_from_env(environ)
+    if name == "nuts":
+        from qvc.hubble.hubble_nuts import NutsDynestyAdapter
+        return NutsDynestyAdapter
+    return NssDynestyAdapter if name == "nss" else default
 
 
 def precision_from_env(environ=None):
@@ -448,27 +452,28 @@ def _select_device(name):
 # dynesty-compatible adapter used by hubble_fit
 # ---------------------------------------------------------------------------
 def check_sigma_clip_second_pass(apply_two_pass, second_pass_mode, environ=None):
-    """Refuse the warm-start second sigma-clipping pass with QVC_HUBBLE_SAMPLER=nss (called before pass 1).
+    """Refuse the warm-start second sigma-clipping pass with NSS and NUTS (called before pass 1).
 
     The warm second pass seeds dynesty's live points with the pass-1 posterior, which nested slice sampling does
     not support; the fresh second pass is an ordinary run and works.  Dynesty (variable unset): no effect.
     """
-    if sampler_name_from_env(environ) != "nss" or not apply_two_pass:
+    name = sampler_name_from_env(environ)
+    if name == "dynesty" or not apply_two_pass:
         return
     if str(second_pass_mode).strip().lower() == "warm":
         raise NotImplementedError(
-            f"{SAMPLER_ENV}=nss does not support the warm-start second sigma-clipping pass (the default). "
-            "Use --sigma_clip_second_pass_mode fresh (two full nested-sampling runs) or --disable_sigma_clip_pass "
+            f"{SAMPLER_ENV}={name} does not support the warm-start second sigma-clipping pass (the default). "
+            "Use --sigma_clip_second_pass_mode fresh (two full runs) or --disable_sigma_clip_pass "
             "(one pass)."
         )
 
 
-def check_supported(logl_kwargs, ndim, labels):
+def check_supported(logl_kwargs, ndim, labels, *, sampler="nss"):
     """Raise for every configuration the nested slice sampler does not reproduce."""
     from qvc.hubble.hubble_eiv_lf import EIV_MODE_LATENT_LF, resolve_eiv_mode
 
     kw = logl_kwargs
-    prefix = f"{SAMPLER_ENV}=nss"
+    prefix = f"{SAMPLER_ENV}={sampler}"
     if kw.get("only_sna", False) or not kw.get("only_agn", False):
         raise NotImplementedError(f"{prefix} supports only AGN-only fits (--only_agn); unset it for supernova fits.")
     if kw.get("agn_calibrators_data") is not None:
