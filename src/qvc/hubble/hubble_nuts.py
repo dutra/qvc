@@ -227,6 +227,7 @@ def _build_likelihood(payload):
         payload["cosmo_model"],
         early_de_guard=payload["early_de_guard"],
         selection=payload.get("selection"),
+        sel_lmode="nodes",  # match the NumPy quadrature used for posterior checks
         distance_mode=payload.get("distance_mode", "exact"),
     )
 

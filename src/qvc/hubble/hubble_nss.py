@@ -553,7 +553,7 @@ class NssDynestyAdapter:
                 _log(f"variability-selection term on: table {selection['path']}, numerator "
                      f"{hubble_eiv_lf.EIV_SELECTION_NUMERATOR}, quadrature {hubble_eiv_lf.EIV_SELECTION_QUAD}")
             lik = EivJaxLikelihood(static, kw["cosmo_model"], early_de_guard=bool(kw.get("early_de_guard", False)),
-                                   precision=s["precision"], selection=selection)
+                                   precision=s["precision"], selection=selection, sel_lmode="nodes")
             init_u = space.draw_prior_unit(rng, int(s["nlive"]))
             run = run_nested_slice(space.cube_loglike(lik.loglike), space.log_prior, init_u,
                                    num_delete=s["num_delete"], inner_steps=s["inner_steps"], dlogz=s["dlogz"],

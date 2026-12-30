@@ -175,3 +175,21 @@ def test_nuts_checkpoint_preserves_chains_without_evidence(monkeypatch, tmp_path
     assert saved["nuts_chain_samples"].shape[:2] == (2, 10)
     assert saved["nuts_chain_diverging"].shape == (2, 10)
     assert saved["dmi_posterior_median"].shape == (len(df),)
+
+
+def test_nuts_selection_matches_numpy_quadrature(tmp_path, monkeypatch):
+    from test_eiv_selection import _table, _kw
+    from qvc.hubble import hubble_eiv_lf as E
+
+    data = _mock(n=20, seed=17)
+    data["z_err"] = np.zeros(20)
+    monkeypatch.setattr(E, "EIV_SELECTION_TABLE", str(_table(tmp_path / "sel.npz", data["object_id"])))
+    monkeypatch.setattr(E, "EIV_SELECTION_QUAD", "plain")
+    p = dict(TRUTH, H0=72., Om0=.31)
+    lik = N._build_likelihood(dict(static=J.eiv_static_inputs(data, _pivot_context().values),
+                                   cosmo_model="FlatLambdaCDM", early_de_guard=False,
+                                   selection=E._selection_for(data)))
+    kw = _kw(data, p)
+    expected, _ = E.eiv_lf_agn_loglike(p, data, **kw)
+    terms, valid = lik.per_object_from_distances(p, kw["mu_cosmo"], kw["sigma_lens"], kw["sigma_mu_z"])
+    assert valid and float(terms.sum()) == pytest.approx(expected, abs=1e-9)
