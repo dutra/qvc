@@ -1724,6 +1724,7 @@ def build_joint_config(
             extend_dust=True,
             extended_dust_max=1.0,
             stellar_escaping_uv_specific_rate_scale_gyr_inv=0.30,
+            stellar_to_nuclear_disk_uv_ratio_scale=0.25,
         ),
         agn=AGNConfig(
             agn_type=1,
@@ -1799,7 +1800,8 @@ def build_joint_config(
     config.agn.balmer_continuum_ratio_limit = None
     config.agn.balmer_continuum_ratio_sigma = 0.35
     config.prior_config.likelihood.log_host_capture_scale_arcsec = host_size_prior(rec["z"])
-    config.prior_config.stellar_mass = None  # Native StudentT(df=5, loc=10, scale=2).
+    # Log10 surviving stellar mass in solar units.
+    config.prior_config.stellar_mass = dist.Normal(10.8, 0.5)
     config.galaxy.host_sfh_model = "delayed_burst"
     config.prior_config.host.log_sfh_burst_age_gyr = dist.Uniform(
         np.log(0.01), np.log(0.5)
@@ -3510,6 +3512,7 @@ def annotate_posterior_bundle(
     sampled_agn_options=None,
     laplace_min_eigenvalue=None,
     stellar_escaping_uv_specific_rate_scale_gyr_inv=None,
+    stellar_to_nuclear_disk_uv_ratio_scale=None,
 ):
     """Attach QVC provenance after JAXSEDFit has finished writing its bundle."""
     path = verify_new_posterior_bundle(path)
@@ -3538,6 +3541,7 @@ def annotate_posterior_bundle(
     record["stellar_escaping_uv_specific_rate_scale_gyr_inv"] = (
         stellar_escaping_uv_specific_rate_scale_gyr_inv
     )
+    record["stellar_to_nuclear_disk_uv_ratio_scale"] = stellar_to_nuclear_disk_uv_ratio_scale
     if getattr(args, "config_variant", None):
         record["config_variant"] = config_variant_provenance(args.config_variant)
     if uses_laplace(args):
@@ -3863,6 +3867,7 @@ def _base_result(rec, args, *, execution_mode, resumed_from_path=""):
             ),
             "joint_posterior_draw_source": str(execution_mode),
             "stellar_escaping_uv_specific_rate_scale_gyr_inv": np.nan,
+            "stellar_to_nuclear_disk_uv_ratio_scale": np.nan,
         }
     )
     # Explicitly requested prediction options: the value used for this row and
@@ -4159,6 +4164,8 @@ def run_one_fit(
             config = apply_config_variant(config, load_config_variant(args.config_variant))
         uv_scale = getattr(config.galaxy, "stellar_escaping_uv_specific_rate_scale_gyr_inv", None)
         result["stellar_escaping_uv_specific_rate_scale_gyr_inv"] = legacy.safe_float(uv_scale)
+        ratio_scale = getattr(config.galaxy, "stellar_to_nuclear_disk_uv_ratio_scale", None)
+        result["stellar_to_nuclear_disk_uv_ratio_scale"] = legacy.safe_float(ratio_scale)
         from jaxsedfit import JAXSEDFit
 
         fitter = JAXSEDFit(config)
@@ -4308,6 +4315,7 @@ def run_one_fit(
                 event_type=execution_mode,
                 source_path=resumed_from_path or None,
                 stellar_escaping_uv_specific_rate_scale_gyr_inv=uv_scale,
+                stellar_to_nuclear_disk_uv_ratio_scale=ratio_scale,
                 **(
                     {"laplace_min_eigenvalue": result["laplace_hessian_min_eigenvalue"]}
                     if uses_laplace(args)
@@ -4389,6 +4397,8 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
     config = fitter.config
     uv_scale = getattr(config.galaxy, "stellar_escaping_uv_specific_rate_scale_gyr_inv", None)
     result["stellar_escaping_uv_specific_rate_scale_gyr_inv"] = legacy.safe_float(uv_scale)
+    ratio_scale = getattr(config.galaxy, "stellar_to_nuclear_disk_uv_ratio_scale", None)
+    result["stellar_to_nuclear_disk_uv_ratio_scale"] = legacy.safe_float(ratio_scale)
     check_resume_fit_method(config, args, source_path)
     if uses_laplace(args):
         result["laplace_hessian_min_eigenvalue"] = saved_laplace_min_eigenvalue(source_path)
@@ -4581,6 +4591,7 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
                 source_path=source_path,
                 sampled_agn_options=sampled_options,
                 stellar_escaping_uv_specific_rate_scale_gyr_inv=uv_scale,
+                stellar_to_nuclear_disk_uv_ratio_scale=ratio_scale,
                 **(
                     {"laplace_min_eigenvalue": result["laplace_hessian_min_eigenvalue"]}
                     if uses_laplace(args)

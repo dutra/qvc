@@ -338,7 +338,13 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     assert config.likelihood.use_host_capture_model is True
     assert config.galaxy.host_sfh_model == "delayed_burst"
     assert config.galaxy.stellar_escaping_uv_specific_rate_scale_gyr_inv == pytest.approx(0.30)
-    assert config.prior_config.stellar_mass is None
+    assert config.galaxy.stellar_to_nuclear_disk_uv_ratio_scale == pytest.approx(0.25)
+    dist = pytest.importorskip("numpyro.distributions")
+    stellar_mass = config.prior_config.stellar_mass
+    assert isinstance(stellar_mass, dist.Normal)
+    assert float(stellar_mass.loc) == pytest.approx(10.8)
+    assert float(stellar_mass.scale) == pytest.approx(0.5)
+    assert float(stellar_mass.log_prob(11.3) - stellar_mass.log_prob(10.8)) == pytest.approx(-0.5)
     assert config.agn.balmer_continuum_ratio_limit is None
     slope = config.prior_config.agn.pl_slope
     assert float(slope.base_dist.loc) == pytest.approx(-2.33)
@@ -2830,6 +2836,8 @@ def test_resumed_fit_recomputes_and_writes_new_schema(monkeypatch, tmp_path):
     assert result["execution_mode"] == "resumed"
     assert np.isnan(result["stellar_escaping_uv_specific_rate_scale_gyr_inv"])
     assert joint.read_hdf5_provenance(result["fit_result_path"])["stellar_escaping_uv_specific_rate_scale_gyr_inv"] is None
+    assert np.isnan(result["stellar_to_nuclear_disk_uv_ratio_scale"])
+    assert joint.read_hdf5_provenance(result["fit_result_path"])["stellar_to_nuclear_disk_uv_ratio_scale"] is None
     assert result["object_id"] == rec["object_id"]
     assert result["resumed_from_run"] == "old_run"
     assert result["joint_reduced_chi2"] == pytest.approx(9.0)
@@ -2961,7 +2969,8 @@ def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_
             reference_agn_floor=0.15,
         ),
         galaxy=SimpleNamespace(cosmology_h0=70.0, cosmology_om0=0.3,
-                               stellar_escaping_uv_specific_rate_scale_gyr_inv=.30),
+                               stellar_escaping_uv_specific_rate_scale_gyr_inv=.30,
+                               stellar_to_nuclear_disk_uv_ratio_scale=.25),
         inference=SimpleNamespace(seed=3, plot_init=False),
         output=SimpleNamespace(plot_init=False),
     )
@@ -3013,6 +3022,8 @@ def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_
     assert result["execution_mode"] == "fresh_missing_bundle"
     assert result["stellar_escaping_uv_specific_rate_scale_gyr_inv"] == .30
     assert joint.read_hdf5_provenance(result["fit_result_path"])["stellar_escaping_uv_specific_rate_scale_gyr_inv"] == .30
+    assert result["stellar_to_nuclear_disk_uv_ratio_scale"] == .25
+    assert joint.read_hdf5_provenance(result["fit_result_path"])["stellar_to_nuclear_disk_uv_ratio_scale"] == .25
     assert result["joint_reduced_chi2"] == pytest.approx(9.0)
     assert result["f_AGN_psf_i"] == pytest.approx(0.7)
     assert result["f_broad_civ_psf_i"] == pytest.approx(0.02)
