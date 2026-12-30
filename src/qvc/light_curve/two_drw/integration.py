@@ -641,11 +641,8 @@ def refine_prediction(design, previous, stats, *, seed, index=None):
     this object fit. Audit the returned table with prediction_audit.
     """
     from .fit import summarize
-    from qvc.hubble.conditional_population import (
-        TAU_PIVOT,
-        TAU_POPULATION_DAYS,
-        TAU_POPULATION_DEX,
-    )
+    from qvc.hubble.conditional_population import TAU_PIVOT
+    from .reference import TAU_POPULATION_DEX, reference_tau_center
 
     data = design.clean()
     gp = Likelihood(data, INDEPENDENT)
@@ -653,7 +650,7 @@ def refine_prediction(design, previous, stats, *, seed, index=None):
     _validate_previous(gp, previous, seed, "qvc.two-drw.v1")
     if index is None:
         index = int(previous["index"])
-    t0 = np.log10(TAU_POPULATION_DAYS / TAU_PIVOT)
+    t0 = reference_tau_center(TAU_PIVOT)
     proxy = Guide(
         np.array([0.0, t0, 0.0]), np.diag(np.square([0.53, TAU_POPULATION_DEX, 1.05]))
     )

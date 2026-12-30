@@ -340,6 +340,7 @@ def fit_samples(
     draws=96,
     seed=50637,
     standalone=None,
+    reference_pivots=None,
 ):
     """Run the uncut sample and named cuts on a single parent catalogue.
 
@@ -350,7 +351,12 @@ def fit_samples(
 
     Pass the standalone object fits keyed by AGN ID for Hubble plots. Their
     diagnostics are evaluated at each fitted colour law. Fitting the population
-    does not require these tables and does not depend on them.
+    does not require these tables and does not depend on them. With standalone
+    tables, report the population at the equal sample-average physical posterior
+    means of magnitude-equivalent RMS amplitude and rest-frame timescale.
+    Optional reference_pivots=(sigma_mag, T_rest_days)
+    uses the same reporting coordinates across paired samples. Native p, EIV
+    nodes, optimizer starts and bounds retain their original coordinates.
     """
     from . import quality_cuts as qc
 
@@ -402,10 +408,20 @@ def fit_samples(
                 raise ValueError(f"Prediction and EIV priors differ for AGN {oid}")
             if not digest or digest != str(prediction.get("design_digest", "")):
                 raise ValueError(f"Prediction and EIV designs differ for AGN {oid}")
+    if reference_pivots is not None and standalone is None:
+        raise ValueError("Reporting pivots require standalone prediction tables")
+
+    def predict(fit, sample_spectra):
+        audit = prediction_audit(fit, standalone, spectra=sample_spectra,
+                                 reference_pivots=reference_pivots)
+        fit.update(p_centered=audit["p_centered"], reporting_pivots=audit["pivots"],
+                   reporting_pivot_units=audit["pivot_units"])
+        return audit
+
     result["fits"]["all"] = solve(masks["all"])
     if standalone is not None:
         result["predictions"] = {
-            "all": prediction_audit(result["fits"]["all"], standalone, spectra=spectra)
+            "all": predict(result["fits"]["all"], spectra)
         }
     if not samples:
         return result
@@ -439,9 +455,7 @@ def fit_samples(
                    provisional=fit.get("provisional", not fit["integration_ok"]) or training_provisional)
         result["fits"][name] = fit
         if standalone is not None:
-            result["predictions"][name] = prediction_audit(
-                fit, standalone, spectra=spectra.take(np.flatnonzero(retained))
-            )
+            result["predictions"][name] = predict(fit, spectra.take(np.flatnonzero(retained)))
     return result
 
 
@@ -500,15 +514,22 @@ def refinement_checks(runs, spectra, object_ids):
 
 
 def prediction_audit(
-    fit, standalone, prior_name="jeffreys_tau_population", *, spectra=None
+    fit, standalone, *, spectra=None,
+    reference_pivots=None,
 ):
     """Check distances actually reported at the fitted colour law.
 
     A standalone prediction uses the two light-curve streams with the
     measurement prior, never the EIV posterior or the Hubble magnitude.
     Supply a mapping from AGN ID to standalone fit or refined table.
+    The sample physical pivots average per-AGN posterior means, including
+    flagged rows. Pass fixed reference_pivots for paired comparisons.
+    Native term and stream_terms remain available for archived consumers;
+    residual and reported population use the translated reporting chart.
     """
     from .conditional_population import prediction_log_prior, prediction_residual
+    from qvc.light_curve.two_drw.reference import DIRECT_REFERENCE
+    from .prediction_pivots import NATIVE_PIVOTS, report_prediction
     from scipy.special import softmax
 
     pars, ids = fit["p"], np.asarray(fit["object_id"])
@@ -519,6 +540,8 @@ def prediction_audit(
     halves = np.empty((len(ids), 2))
     term = np.empty(len(ids))
     variance = np.empty(len(ids))
+    physical_means = np.empty((len(ids), 2))
+    log_means = np.empty((len(ids), 2))
     for i, oid in enumerate(ids):
         r = standalone[int(oid)]
         if (
@@ -532,13 +555,17 @@ def prediction_audit(
         if a.ndim != 3 or a.shape[0] != 2 or a.shape[2] != 4 or j.shape != a.shape[:2]:
             raise ValueError(f"Invalid standalone nodes for {oid}")
         s, t, u, m = np.moveaxis(a, -1, 0)
-        w = m + prediction_log_prior(pars, t, u, j, prior_name)
+        w = m + prediction_log_prior(pars, t, u, j)
         if not np.isfinite(a).all() or not np.isfinite(w).all():
             raise ValueError(f"Nonfinite standalone nodes for {oid}")
         stats[i] = diagnostics(w, r["ancestor"])
         v = pars[2] * s + pars[3] * t
         halves[i] = (softmax(w, axis=1) * v).sum(axis=1)
         prob = softmax(w)
+        log_means[i] = (np.sum(prob * s), np.sum(prob * t))
+        physical_means[i] = NATIVE_PIVOTS * np.array(
+            [np.sum(prob * np.power(10., s)), np.sum(prob * np.power(10., t))]
+        )
         term[i] = np.sum(prob * v)
         variance[i] = np.sum(prob * (v - term[i]) ** 2)
     flagged = np.array([not reliable(row) for row in stats], dtype=bool)
@@ -558,13 +585,19 @@ def prediction_audit(
         variance=variance,
         flagged=flagged,
         integration_ok=not flagged.any(),
-        prior=prior_name,
+        prior="jeffreys_tau_population",
+        direct_reference=DIRECT_REFERENCE,
         prior_digest=stamp,
     )
+    out.update(report_prediction(pars, physical_means, log_means, halves,
+                                 reference_pivots=reference_pivots))
     if spectra is not None:
         if len(spectra.z) != len(ids):
             raise ValueError("Need aligned spectra for the direct prediction")
-        _, total = prediction_residual(pars, spectra, out)
+        residual, total = prediction_residual(
+            out["p_centered"], spectra, {**out, "term": out["centered_term"]}
+        )
+        out["residual"] = residual
         if not np.all(np.isfinite(total) & (total > 0)):
             raise ValueError("Invalid total prediction uncertainty")
         # A split in a posterior mean can be large even if normalizers agree.

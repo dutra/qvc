@@ -95,15 +95,13 @@ def test_summary_priors(sample):
     line[0, 1], line[0, 3] = grid, np.exp(-.5 * (grid - .2)**2 / .4**2)
     flat = np.zeros((1, len(grid)))
     tilt = 2.5 * grid[None]
-    alone = cp.light_curve_summary(P0, line, tilt, "jeffreys")
-    assert alone["log_tau"][0] == pytest.approx(.2 + 2.5 * .4**2)
-    center, width = np.log10(940 / 200), .55
+    center, width = np.log10(940 / cp.TAU_PIVOT), .55
     both = cp.light_curve_summary(P0, line, tilt)
     var = 1 / (.4**-2 + width**-2)
     assert both["log_tau"][0] == pytest.approx(var * (.2 / .4**2 + center / width**2 + 2.5))
-    assert cp.light_curve_summary(P0, line, flat, "jeffreys")["log_tau"][0] == pytest.approx(.2)
-    with pytest.raises(ValueError, match="prior"):
-        cp.light_curve_summary(P0, line, flat, "uniform")
+    assert cp.light_curve_summary(P0, line, flat)["log_tau"][0] == pytest.approx(
+        var * (.2 / .4**2 + center / width**2)
+    )
     out = cp.light_curve_summary(P0, up, np.zeros((40, up.shape[2])))
     residual, variance = cp.prediction_residual(P0, s, out)
     assert np.isfinite(residual).all() and (variance > out["variance"]).all()

@@ -24,6 +24,9 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.optimize import minimize
 from scipy.special import softmax
+from qvc.light_curve.two_drw.reference import (
+    TAU_POPULATION_DAYS, TAU_POPULATION_DEX, reference_log_prior,
+)
 
 jax.config.update("jax_enable_x64", True)
 
@@ -35,8 +38,6 @@ BOUNDS = np.array([(.01, .99), (-26., -18.), (5., 20.), (-8., 2.), (np.log(.03),
 SCALE = np.array([.105, .35, .8, .27, .105, .045, .024, .08, .25, .125, .2])
 H0 = 70.0  # fixed; M0 absorbs any other choice
 SIGMA_PIVOT, TAU_PIVOT = 0.2, 200.0
-TAU_POPULATION_DAYS, TAU_POPULATION_DEX = 940.0, 0.55
-SUMMARY_PRIORS = ("jeffreys", "jeffreys_tau_population")
 _GX, _GW = np.polynomial.legendre.leggauss(32)
 
 
@@ -210,7 +211,7 @@ class ConditionalPopulationFit:
         return dict(p=records[best]["p"], loss=records[best]["loss"], best=best, agree=agree, starts=records)
 
 
-def prediction_log_prior(p, t, u, log_jeffreys, prior="jeffreys_tau_population"):
+def prediction_log_prior(p, t, u, log_jeffreys):
     """Log density to apply to the likelihood-only nodes for a direct distance.
 
     t is log10(T/200 days) and u is the standardized colour exponent.
@@ -218,28 +219,25 @@ def prediction_log_prior(p, t, u, log_jeffreys, prior="jeffreys_tau_population")
     would feed the observed magnitude back into the direct distance.
     The additive constant cancels in both stream ratios and posterior means.
     """
-    if prior not in SUMMARY_PRIORS:
-        raise ValueError(f"prior must be one of {SUMMARY_PRIORS}")
-    lw = -.5 * ((u - p[8]) * np.exp(-p[9]))**2 + np.asarray(log_jeffreys, dtype=float)
-    if prior == "jeffreys_tau_population":
-        lw = lw - .5 * ((t - np.log10(TAU_POPULATION_DAYS / TAU_PIVOT)) / TAU_POPULATION_DEX)**2
-    return lw
+    return (
+        -.5 * ((u - p[8]) * np.exp(-p[9]))**2
+        + reference_log_prior(t, log_jeffreys, pivot_days=TAU_PIVOT)
+    )
 
 
-def light_curve_summary(p, light_curve, log_jeffreys, prior="jeffreys_tau_population"):
+def light_curve_summary(p, light_curve, log_jeffreys):
     """Posterior means of q and of alpha s + beta t from the light curve alone.
 
     ``log_jeffreys`` is ln sqrt(det I) at each node (see
-    ``qvc.light_curve.jeffreys_prior``). ``jeffreys`` uses that prior by itself.
-    ``jeffreys_tau_population`` multiplies it by a lognormal timescale
-    distribution centered on 940 d with a scatter of 0.55 dex. No magnitude or
-    distance enters either choice.
+    ``qvc.light_curve.jeffreys_prior``). Multiply it by the shared lognormal
+    timescale reference centered on 940 d with a scatter of 0.55 dex.
+    No magnitude or distance enters this prior.
     """
     table = np.asarray(light_curve, dtype=float)
     alpha, beta = p[2:4]
     s, t, u, mass = np.moveaxis(table, 1, 0)
     with np.errstate(divide="ignore"):
-        lw = np.log(mass) + prediction_log_prior(p, t, u, log_jeffreys, prior)
+        lw = np.log(mass) + prediction_log_prior(p, t, u, log_jeffreys)
     w = softmax(lw, axis=1)
     term = alpha * s + beta * t
     mean = (w * term).sum(1)

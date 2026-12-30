@@ -14,6 +14,10 @@ from .priors import (
     stored_prior_digest, require_current_prior,
 )
 from . import sampler
+from .reference import (
+    DIRECT_REFERENCE, FIXED_DIRECT_REFERENCE, HISTORICAL_DIRECT_REFERENCE,
+    TAU_POPULATION_DAYS, TAU_POPULATION_DEX, reference_log_prior,
+)
 
 
 def diagnostics(log_mass, ancestors=None):
@@ -94,8 +98,7 @@ def direct_weights(prior, X, W, J):
         W
         - prior.log_interim(X)
         - 0.5 * q[..., 2] ** 2
-        - 0.5 * ((X[..., 1] - np.log(900.0)) / (0.55 * LN10)) ** 2
-        + J
+        + reference_log_prior(X[..., 1] / LN10, J, pivot_days=1.0)
     )
 
 
@@ -120,6 +123,7 @@ def summarize(model, X, W, roots):
     mean = prob @ cols
     cov = ((cols - mean).T * prob) @ (cols - mean)
     return dict(
+        **_direct_reference_metadata(p.fixed, complete=True),
         post_mean=mean,
         post_cov=cov,
         lc_nodes=likelihood_table(p, X, W),
@@ -193,6 +197,83 @@ def fit(
     )
 
 
+def _direct_reference_metadata(fixed, *, complete):
+    result = dict(
+        direct_reference=FIXED_DIRECT_REFERENCE if fixed else DIRECT_REFERENCE,
+        direct_summary_complete=complete,
+    )
+    if not fixed:
+        result.update(
+            direct_tau_days=TAU_POPULATION_DAYS,
+            direct_tau_dex=TAU_POPULATION_DEX,
+        )
+    return result
+
+
+def _load_direct_reference(result, fixed):
+    """Reweight recoverable archived quantities without relabeling old moments.
+
+    Compressed likelihoods contain the three population coordinates rather
+    than all physical nuisance coordinates. Keep old full moments explicitly
+    archival when the full draws are unavailable.
+    """
+    if fixed:
+        result.setdefault("direct_reference", FIXED_DIRECT_REFERENCE)
+        return
+    stamp = str(result.get("direct_reference", HISTORICAL_DIRECT_REFERENCE))
+    if stamp == DIRECT_REFERENCE:
+        return
+    summary = (
+        "log_direct", "post_mean", "post_cov", "post_median", "direct_stats",
+        "loo", "loo_median", "loo_source",
+    )
+    required = (
+        "lc_nodes", "log_jeffreys", "ancestor", "population_pivot",
+        "population_units",
+    )
+    if not any(k in result for k in summary) and not all(k in result for k in required):
+        return
+    result["archived_direct_reference"] = stamp
+    for key in (
+        *summary, "integration_ok", "direct_summary_complete", "direct_tau_days",
+        "direct_tau_dex",
+    ):
+        if key in result:
+            result["archived_" + key] = result.pop(key)
+    if not all(k in result for k in required):
+        result["direct_reference"] = stamp
+        result["direct_summary_complete"] = False
+        return
+
+    nodes = np.asarray(result["lc_nodes"], dtype=float)
+    j = np.asarray(result["log_jeffreys"], dtype=float)
+    pivot = np.asarray(result["population_pivot"], dtype=float)
+    units = np.asarray(result["population_units"], dtype=float)
+    if (
+        nodes.ndim != 3 or nodes.shape[0] != 2 or nodes.shape[-1] != 4
+        or nodes.shape[:2] != j.shape or pivot.shape != (3,) or units.shape != (3,)
+        or not np.isfinite(nodes[..., :3]).all() or not np.isfinite(j).all()
+        or np.any(np.isnan(nodes[..., 3]) | np.isposinf(nodes[..., 3]))
+        or not np.isfinite(nodes[..., 3]).any(axis=1).all()
+        or not np.isfinite(pivot).all() or not np.all(np.isfinite(units) & (units > 0))
+    ):
+        raise ValueError("Invalid stored two-DRW direct reference nodes")
+    t = (pivot[1] + units[1] * nodes[..., 1]) / LN10
+    lw = (
+        nodes[..., 3] - 0.5 * nodes[..., 2] ** 2
+        + reference_log_prior(t, j, pivot_days=1.0)
+    )
+    result.update(
+        **_direct_reference_metadata(False, complete=False),
+        log_direct=lw - logsumexp(lw),
+        direct_stats=diagnostics(lw, result["ancestor"]),
+    )
+    if "interim_stats" in result:
+        result["integration_ok"] = all(
+            reliable(result[k]) for k in ("interim_stats", "direct_stats")
+        )
+
+
 def save(result, path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -222,4 +303,5 @@ def load(path, *, model=DEFAULT_MODEL):
         result.pop("modes", None)
         result.pop("starts", None)
     result["prior_digest"] = stamp
+    _load_direct_reference(result, p.fixed)
     return result

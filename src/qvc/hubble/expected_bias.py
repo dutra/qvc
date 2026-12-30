@@ -15,8 +15,10 @@ covariance of each AGN. That is an approximation.
 import numpy as np
 from scipy.special import softmax
 
-from qvc.hubble.conditional_population import (
-    SUMMARY_PRIORS, TAU_PIVOT, TAU_POPULATION_DAYS, TAU_POPULATION_DEX, population_moments)
+from qvc.hubble.conditional_population import TAU_PIVOT, population_moments
+from qvc.light_curve.two_drw.reference import (
+    TAU_POPULATION_DEX, reference_tau_center, reference_log_prior,
+)
 
 
 def _population_mean(mean, cov, table, mass_row):
@@ -27,21 +29,18 @@ def _population_mean(mean, cov, table, mass_row):
 
 
 def expected_bias(p, spectra, light_curve, log_jeffreys, targeting, cut_targeting=None,
-                  prior="jeffreys_tau_population", chunk=64):
+                  chunk=64):
     """Delta per AGN in magnitudes and its four parts.
 
     ``targeting`` is the table without quality cuts and ``cut_targeting`` the
     one from ``quality_cuts.correct_tables``. ``light_curve`` must be the table
-    without cuts. ``prior`` must be the one used for the plotted distance.
+    without cuts. Use the shared reference prior of the plotted distance.
     """
-    if prior not in SUMMARY_PRIORS:
-        raise ValueError(f"prior must be one of {SUMMARY_PRIORS}")
     light_curve, log_jeffreys = np.asarray(light_curve, float), np.asarray(log_jeffreys, float)
     mean, cov, modulus, _ = population_moments(p, spectra.arrays())
     a = np.array([p[2], p[3], 0.])
-    tau = prior == "jeffreys_tau_population"
-    precision = np.array([0., tau / TAU_POPULATION_DEX**2, np.exp(-2 * p[9])])
-    center = np.array([0., np.log10(TAU_POPULATION_DAYS / TAU_PIVOT), p[8]])
+    precision = np.array([0., TAU_POPULATION_DEX**-2, np.exp(-2 * p[9])])
+    center = np.array([0., reference_tau_center(TAU_PIVOT), p[8]])
     n = len(mean)
     targeted, passed, pull = np.empty((n, 3)), np.empty((n, 3)), np.empty((n, 3))
     for start in range(0, n, chunk):
@@ -51,8 +50,11 @@ def expected_bias(p, spectra, light_curve, log_jeffreys, targeting, cut_targetin
             mean[k], cov[k], np.asarray(cut_targeting[k], float), 4)
         q, lj = light_curve[k, :3], log_jeffreys[k]
         with np.errstate(divide="ignore"):
-            lw = np.log(light_curve[k, 3]) + lj - .5 * np.einsum(
-                "j,njk->nk", precision, (q - center[:, None])**2)
+            lw = (
+                np.log(light_curve[k, 3])
+                + reference_log_prior(q[:, 1], lj, pivot_days=TAU_PIVOT)
+                - .5 * precision[2] * (q[:, 2] - center[2])**2
+            )
         w = softmax(lw, axis=1)
         e = q - np.einsum("nk,njk->nj", w, q)[:, :, None]
         V = np.einsum("nk,nak,nbk->nab", w, e, e)
