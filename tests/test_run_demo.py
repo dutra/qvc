@@ -140,5 +140,6 @@ def test_light_curve_downloads_single_object_before_fitting(tmp_path, docker):
     assert calls[0]["args"] == ["-m", "qvc.setup_data", "--light-curve"]
     args = calls[1]["args"]
     assert args[:2] == ["-m", "qvc.light_curve.fit_light_curves"]
+    assert args[args.index("--model_variant") + 1] == "shared_latent_blr"
     assert args[args.index("--filter_object_id") + 1] == "1448770"
     assert (work / "data/S82/Catalog.parquet").is_file()

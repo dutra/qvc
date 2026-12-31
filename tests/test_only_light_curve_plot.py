@@ -11,7 +11,7 @@ from qvc.light_curve import fit_light_curves as fit
 @pytest.mark.parametrize('flag', ['--only-light-curve-plot', '--only_light_curve_plot'])
 def test_cli_alias_implies_plot(monkeypatch, flag):
     import sys
-    monkeypatch.setattr(sys, 'argv', ['fit_light_curves', flag, '--disable_plot_psd'])
+    monkeypatch.setattr(sys, 'argv', ['fit_light_curves', '--model_variant', 'shared_latent_blr', flag, '--disable_plot_psd'])
     with pytest.raises(SystemExit) as error:
         fit.main()
     assert error.value.code == 2

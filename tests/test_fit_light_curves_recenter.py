@@ -95,6 +95,15 @@ def _make_raw_public(n_band):
     }
 
 
+def test_default_eta_sigma_prior_is_untruncated_normal():
+    prior = eta_sigma_prior()
+    assert fit_lc.DEFAULT_ETA_PRIOR_PROFILE == "default"
+    assert isinstance(prior, fit_lc.dist.Normal)
+    assert float(prior.loc) == pytest.approx(-0.48)
+    assert float(prior.scale) == pytest.approx(0.25)
+    assert np.isfinite(prior.log_prob(jnp.array(0.1)))
+
+
 def test_modified_eta_prior_profile_has_requested_normal_priors():
     sigma_prior = eta_sigma_prior("modified")
     tau_prior = eta_tau_prior("modified")

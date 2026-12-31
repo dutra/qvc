@@ -1,4 +1,4 @@
-"""Default truncated eta profile: support, inference, diagnostics and provenance."""
+"""Default eta profile: support, inference, diagnostics and provenance."""
 
 import sys
 import warnings
@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from scipy.stats import truncnorm
+from scipy.stats import norm, truncnorm
 
 from qvc.light_curve import fit_light_curves as fit
 from qvc.light_curve import multiband_fit_utils as utils
@@ -38,11 +38,29 @@ def object_data():
     return obj, lam
 
 
-@pytest.mark.parametrize("name,loc,low,high", [
-    ("eta_sigma", -.8, -1.5, 0.), ("eta_tau", .5, 0., 1.5),
-])
-def test_distribution_matches_normalized_scipy_and_support(name, loc, low, high):
-    prior = getattr(fit, f"{name}_prior")(PROFILE)
+def test_eta_sigma_distribution_matches_normalized_scipy_and_support():
+    prior = fit.eta_sigma_prior(PROFILE)
+    assert isinstance(prior, fit.dist.Normal)
+    assert float(prior.loc) == pytest.approx(-.48)
+    assert float(prior.scale) == pytest.approx(.25)
+    reference = norm(loc=-.48, scale=.25)
+    x = np.linspace(-2., .5, 51)
+    np.testing.assert_allclose(prior.log_prob(x), reference.logpdf(x), atol=2e-13)
+    # Verify former truncation limits are no longer support boundaries.
+    assert np.asarray(prior.support(x)).all()
+    assert np.isfinite(np.asarray(prior.log_prob(x))).all()
+    nodes, weights = np.polynomial.legendre.leggauss(64)
+    grid = -.48 + 2.5 * nodes
+    integral = np.sum(np.exp(prior.log_prob(grid)) * weights) * 2.5
+    np.testing.assert_allclose(integral, 1., atol=2e-13)
+    samples = prior.sample(jax.random.PRNGKey(13), (2048,))
+    assert np.asarray(prior.support(samples)).all()
+    assert np.isfinite(jax.grad(prior.log_prob)(jnp.asarray(-.48)))
+
+
+def test_eta_tau_distribution_matches_normalized_scipy_and_support():
+    prior = fit.eta_tau_prior(PROFILE)
+    loc, low, high = .5, 0., 1.5
     assert type(prior).__name__.endswith("TruncatedDistribution")
     assert float(prior.base_dist.loc) == pytest.approx(loc)
     assert float(prior.base_dist.scale) == pytest.approx(.25)
@@ -68,7 +86,7 @@ def test_distribution_matches_normalized_scipy_and_support(name, loc, low, high)
 
 @pytest.mark.parametrize("variant", ["shared_latent_blr", "mag_flux_linearized_erlang"])
 @pytest.mark.parametrize("explicit", [False, True])
-def test_inference_and_kl_use_the_selected_truncated_profile(variant, explicit):
+def test_inference_and_kl_use_the_selected_profile(variant, explicit):
     obj, lam = object_data()
     shared = variant == "shared_latent_blr"
     profile_kwargs = {"eta_prior_profile": PROFILE} if explicit else {}
@@ -81,13 +99,15 @@ def test_inference_and_kl_use_the_selected_truncated_profile(variant, explicit):
     for name in names:
         prior = sites[name]["fn"]
         expected = getattr(fit, f"{name}_prior")(PROFILE)
-        assert float(prior.base_dist.scale) == .25
+        assert type(prior) is type(expected)
+        grid = jnp.array([-1.6, .1]) if name == "eta_sigma" else jnp.array([.1, 1.4])
+        np.testing.assert_allclose(prior.log_prob(grid), expected.log_prob(grid))
         np.testing.assert_allclose(prior.log_prob(sites[name]["value"]),
                                    expected.log_prob(sites[name]["value"]))
     raw = {k: np.asarray(v["value"]) for k, v in sites.items()
            if v["type"] in {"sample", "deterministic"} and not v.get("is_observed", False)}
     draws = {k: np.stack([v] * 32) for k, v in raw.items()}
-    draws["eta_sigma"] = np.linspace(-1., -.6, 32)
+    draws["eta_sigma"] = np.linspace(-1.6, .1, 32)
     if not shared:
         draws["eta_tau"] = np.linspace(.2, .8, 32)
     explicit = fit.add_model_prediction_params(draws, lam, model_variant=variant, disk_order=1)
@@ -99,8 +119,8 @@ def test_inference_and_kl_use_the_selected_truncated_profile(variant, explicit):
     assert ("eta_tau_kl" in result) == (not shared)
     for name in names:
         x = draws[name]
-        loc, low, high = (-.8, -1.5, 0.) if name == "eta_sigma" else (.5, 0., 1.5)
-        prior = truncnorm((low-loc)/.25, (high-loc)/.25, loc=loc, scale=.25)
+        prior = (norm(loc=-.48, scale=.25) if name == "eta_sigma"
+                 else truncnorm(-2., 4., loc=.5, scale=.25))
         variance = x.var(ddof=1) + 1e-12
         log_q = -.5 * np.log(2*np.pi*variance) - .5 * (x-x.mean())**2 / variance
         np.testing.assert_allclose(result[f"{name}_kl"], np.mean(log_q-prior.logpdf(x)), atol=2e-12)
@@ -125,10 +145,10 @@ def test_cli_accepts_profile_without_running_fit(monkeypatch, flag, variant, pro
 
 
 @pytest.mark.parametrize("name", ["eta_sigma", "eta_tau"])
-def test_default_helpers_match_tight_and_reject_retired_name(name):
+def test_default_helpers_match_explicit_and_reject_retired_name(name):
     helper = getattr(fit, f"{name}_prior")
     default, explicit = helper(), helper(PROFILE)
-    grid = jnp.linspace(float(explicit.low), float(explicit.high), 51)
+    grid = jnp.linspace(-2., .5, 51) if name == "eta_sigma" else jnp.linspace(0., 1.5, 51)
     np.testing.assert_array_equal(default.log_prob(grid), explicit.log_prob(grid))
     with pytest.raises(ValueError, match="eta_prior_profile must be one of"):
         helper("modified_tight")
