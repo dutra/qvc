@@ -60,11 +60,20 @@ First, create and activate a Python environment. We recommend Conda (https://www
 conda create -n jaxcpu -c conda-forge python=3.12.11 pip
 conda activate jaxcpu
 pip install -e .
-pip install --force-reinstall --no-deps "jaxsedfit @ git+https://github.com/dutra/jaxsedfit.git@30c06c32dd108d6f70c5d2a09d38087c33fb1c74"
 ```
 
-The HMsoft branch pins JAXSEDFit to the verified native HMsoft implementation. The
-final command reinstalls that exact revision when updating an existing environment.
+QVC pins the JAXSEDFit revision in [pyproject.toml](pyproject.toml).
+When updating an existing environment, reinstall that exact revision with
+
+```bash
+pip install --force-reinstall --no-deps "$(python -c '
+import tomllib
+with open("pyproject.toml", "rb") as f:
+    deps = tomllib.load(f)["project"]["dependencies"]
+print(next(dep for dep in deps if dep.startswith("jaxsedfit @ ")))
+')"
+```
+
 Catalog manifests record the installed revision for provenance.
 
 Run the published Hubble replication workflow:
@@ -246,6 +255,20 @@ which includes the 10-row UV/near-IR/WISE SED table, installs its packaged prove
 and prepares the stellar templates and dust maps. SDSS ugriz photometry comes
 from the object's light-curve means. No additional SED download is needed.
 To install just these inputs, run `python -m qvc.setup_data --spectra`.
+
+For SDSS means over multiple epochs, the joint fit estimates one shared
+positive fractional width per object (Normal prior centred on 5% with a
+2% standard deviation, truncated at zero). Its contribution in quadrature
+with the measurement error replaces the usual total systematic, AGN template
+and epoch variability terms. The likelihood, residuals and χ² use the
+same errors. Single visits and unmarked catalog measurements keep the
+ordinary error model.
+
+The default light curves provide the number of retained epochs per band.
+Rows supplied through `--sdss-psf-photometry-path` replace these measurements
+and their epoch counts. Supply a boolean `time_averaged` per row or the
+retained `n_epochs` for a mean. An explicit boolean takes precedence.
+When a visit is removed from a mean, update its flux, error and count together.
 
 Default outputs:
 

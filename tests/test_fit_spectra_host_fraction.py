@@ -163,6 +163,7 @@ def test_prepare_sample_df_uses_only_concat_psf_photometry(monkeypatch):
         [
             {
                 "object_id": "1458203",
+                "times": {band: np.arange(n) for n, band in enumerate("ugriz", 1)},
                 "mags_mean": [20.0, 21.0, 19.5, 19.25, 18.9],
                 "mags_mean_err": [0.07, 0.06, 0.05, 0.04, 0.03],
             }
@@ -191,6 +192,7 @@ def test_prepare_sample_df_uses_only_concat_psf_photometry(monkeypatch):
     out = fit_spectra.prepare_sample_df(sample_df, filter_sdss_name=["221958.21+003709.1"])
 
     row = out.iloc[0]
+    assert [row[f"psf_n_epochs_{band}"] for band in "ugriz"] == [1, 2, 3, 4, 5]
     assert [row[f"psf_mag_{band}"] for band in "ugri"] == [20.0, 21.0, 19.5, 19.25]
     assert [row[f"psf_mag_err_{band}"] for band in "ugri"] == [0.07, 0.06, 0.05, 0.04]
     assert "mean_corrected_u" not in out.columns

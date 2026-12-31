@@ -1493,6 +1493,23 @@ def add_spectrum_seeing(records, path):
         rec["_joint_spectrum_seeing_arcsec"] = float(value)
 
 
+def _time_averaged_measurements(phot):
+    """Preserve explicit measurement semantics and derive missing SDSS flags."""
+    sdss_names = {f"{band}_sdss" for band in legacy.SDSS_BANDS}
+    flags = []
+    for row in phot.itertuples(index=False):
+        count = legacy.safe_float(getattr(row, "n_epochs", None))
+        flag = getattr(row, "time_averaged", None)
+        if pd.isna(flag):
+            flag = row.filter_name in sdss_names and count > 1 and count.is_integer()
+        elif not isinstance(flag, (bool, np.bool_)):
+            raise ValueError("time_averaged must be a boolean or missing.")
+        elif flag and np.isfinite(count) and count <= 1:
+            raise ValueError("time_averaged=True requires multiple epochs.")
+        flags.append(bool(flag))
+    return flags
+
+
 def add_qvc_psf_photometry(rec, phot):
     """Add selected ugriz fluxes with static, typical SDSS PSF FWHMs."""
     phot = phot.copy()
@@ -1516,6 +1533,7 @@ def add_qvc_psf_photometry(rec, phot):
                 {
                     "source_id": str(rec["object_id"]),
                     "catalog": "qvc_light_curve",
+                    "n_epochs": rec.get(f"psf_n_epochs_{band}"),
                     "band": band,
                     "filter_name": f"{band}_sdss",
                     "flux_mjy": float(ab_mag_to_mjy(mag)),
@@ -1534,6 +1552,8 @@ def add_qvc_psf_photometry(rec, phot):
             )
     if rows:
         phot = pd.concat([phot, pd.DataFrame(rows)], ignore_index=True, sort=False)
+    # A catalog override cannot inherit the light curve's epoch count.
+    phot["time_averaged"] = _time_averaged_measurements(phot)
     limit_values = phot.get(
         "is_upper_limit", pd.Series(False, index=phot.index)
     ).to_numpy()
@@ -1646,6 +1666,7 @@ def build_joint_config(
             fluxes=phot["flux_mjy"].astype(float).tolist(),
             errors=phot["flux_err_mjy"].astype(float).tolist(),
             is_upper_limit=phot["is_upper_limit"].astype(bool).tolist(),
+            time_averaged=phot["time_averaged"].tolist(),
             psf_fwhm_arcsec=psf_fwhm,
             aperture_diameter_arcsec=aperture_diameter,
             photometry_method=methods,
@@ -4844,7 +4865,9 @@ def parse_args(argv=None):
         help=(
             "Optional experiment-only long-form table containing exactly one "
             "finite, positive ugriz SDSS PSF flux and error per selected object. "
-            "When supplied, these rows replace the default QVC light-curve means."
+            "These rows replace the default QVC light-curve means. Supply "
+            "time_averaged booleans or the retained n_epochs per band. Without "
+            "either, rows use ordinary photometric errors."
         ),
     )
     parser.add_argument(

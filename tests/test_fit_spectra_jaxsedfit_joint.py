@@ -212,6 +212,37 @@ def test_qvc_psf_photometry_replaces_saved_sdss_and_includes_z():
     assert actual_fwhm == joint.SDSS_STATIC_PSF_FWHM_ARCSEC
 
 
+def test_override_epoch_counts_replace_lc_provenance_per_band(tmp_path):
+    rec = _record_with_ugriz()
+    rec.update({f"psf_n_epochs_{band}": 20 for band in "ugriz"})
+    rows = pd.DataFrame({
+        "object_id": rec["object_id"],
+        "filter_name": [f"{band}_sdss" for band in "zirgu"],
+        "flux_mjy": 1.0, "flux_err_mjy": 0.1,
+        "n_epochs": [5, 1, None, 2, 1],
+    })
+    path = tmp_path / "overrides.csv"
+    rows.to_csv(path, index=False)
+    rec["_joint_sdss_psf_photometry"] = joint.load_sdss_psf_photometry_overrides(path).to_dict("records")
+    other = pd.DataFrame({"filter_name": ["W1", "i_sdss"], "n_epochs": [5, 20]})
+    used = add_qvc_psf_photometry(rec, other)
+    assert used.filter_name.tolist() == ["W1", *rows.filter_name]
+    assert used.time_averaged.tolist() == [False, True, False, False, True, False]
+
+
+def test_explicit_temporal_metadata_takes_precedence():
+    phot = pd.DataFrame({
+        "filter_name": ["W1", "u_sdss", "r_sdss", "i_sdss"],
+        "n_epochs": [5, 2, None, 3],
+        "time_averaged": [True, False, True, None],
+    })
+    assert joint._time_averaged_measurements(phot) == [True, False, True, True]
+    with pytest.raises(ValueError, match="multiple epochs"):
+        joint._time_averaged_measurements(phot.assign(n_epochs=1))
+    with pytest.raises(ValueError, match="boolean"):
+        joint._time_averaged_measurements(phot.assign(time_averaged="False"))
+
+
 def test_sdss_override_replaces_qvc_means_without_changing_values():
     override = joint.load_sdss_psf_photometry_overrides(
         REPO_ROOT / "experiments/j013453_sdss_dr16_psf_photometry.ecsv"
@@ -257,6 +288,7 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     pytest.importorskip("jaxsedfit")
     record = {
         **_record_with_ugriz(),
+        **{f"psf_n_epochs_{band}": n for n, band in enumerate("ugriz", 1)},
         "sdss_name": "000000.00+000000.0",
         "z": 2.0,
         "ra": 0.0,
@@ -305,6 +337,7 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     )
 
     assert len(used_phot) == 5
+    assert config.photometry.time_averaged == [False, True, True, True, True]
     assert config.spectroscopy.resolving_power == pytest.approx(2000.0)
     assert config.spectroscopy.aperture_diameter_arcsec == pytest.approx(2.0)
     assert config.spectroscopy.psf_fwhm_arcsec is None

@@ -1385,6 +1385,9 @@ def load_lc_psf_photometry_by_object_id(object_ids):
         mags_mean_err = obj.get("mags_mean_err", [])
         row = {}
         for band in SDSS_BANDS:
+            # These are the retained observations used for the weighted mean.
+            times = obj.get("times", {}).get(band, ())
+            row[f"psf_n_epochs_{band}"] = np.unique(times).size
             row[f"psf_mag_{band}"] = np.nan
             row[f"psf_mag_err_{band}"] = np.nan
         for band, mag, mag_err in zip(SDSS_BANDS, mags_mean, mags_mean_err):
@@ -1401,6 +1404,7 @@ def load_lc_psf_photometry_by_object_id(object_ids):
 def _attach_lc_psf_photometry(sample_df):
     sample_df = sample_df.copy()
     for band in SDSS_BANDS:
+        sample_df[f"psf_n_epochs_{band}"] = 0
         sample_df[f"psf_mag_{band}"] = np.nan
         sample_df[f"psf_mag_err_{band}"] = np.nan
     object_ids = sample_df["object_id"].astype(str).tolist()
@@ -1410,6 +1414,7 @@ def _attach_lc_psf_photometry(sample_df):
         if row is None:
             continue
         for band in SDSS_BANDS:
+            sample_df.at[idx, f"psf_n_epochs_{band}"] = row.get(f"psf_n_epochs_{band}", 0)
             sample_df.at[idx, f"psf_mag_{band}"] = row.get(f"psf_mag_{band}", np.nan)
             sample_df.at[idx, f"psf_mag_err_{band}"] = row.get(
                 f"psf_mag_err_{band}", np.nan
