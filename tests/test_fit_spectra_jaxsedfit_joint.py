@@ -1741,6 +1741,7 @@ def test_broad_group_float32_budget_roundoff_and_correlated_draws():
 def test_catalog_summary_combines_latent_and_deterministic_scalar_sites():
     samples = {
         "pl_slope": np.array([-1.9, -1.7]),
+        "s_sdss": np.array([0.04, 0.06]),
         "latent_vector": np.ones((2, 3)),
     }
     prediction = {
@@ -1755,6 +1756,8 @@ def test_catalog_summary_combines_latent_and_deterministic_scalar_sites():
     assert result["fracAGN_5100_fit"] == pytest.approx(0.7)
     assert result["formed_stellar_mass"] == pytest.approx(1.1e10)
     assert "pl_slope_err" in result
+    assert result["s_sdss"] == pytest.approx(0.05)
+    assert result["s_sdss_err"] > 0.0
     assert "fracAGN_5100_fit_err" in result
     assert "formed_stellar_mass_err" in result
     assert "latent_vector" not in result

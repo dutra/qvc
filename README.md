@@ -63,7 +63,7 @@ pip install -e .
 Use the JAXSEDFit revision pinned in `pyproject.toml`. New joint fits use a
 normal prior on log10 surviving stellar mass in solar units (mean 10.8,
 standard deviation 0.5) and soft priors on escaping stellar UV specific rate
-(0.30 Gyr⁻¹) and stellar-to-nuclear disk UV ratio (0.25) at 2800 Å.
+(0.30 Gyr⁻¹) and stellar-to-nuclear disk UV ratio (0.25) at 2800 Å. The angular host half-light radius has a log-normal prior with median 0.75 arcsec and natural-log standard deviation 0.5. The shared SDSS mean-photometry fractional floor is fitted per object with a Normal(0.05, 0.02) prior truncated below at zero.
 
 JAXSEDFit downloads and verifies the Tsuzuki UV Fe II template on first use.
 Before running on offline nodes, run `python -m jaxsedfit.context.tsuzuki`
