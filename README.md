@@ -60,7 +60,7 @@ First, create and activate a Python environment. We recommend Conda (https://www
 conda create -n jaxcpu -c conda-forge python=3.12.11 pip
 conda activate jaxcpu
 pip install -e .
-pip install --force-reinstall --no-deps "jaxsedfit @ git+https://github.com/dutra/jaxsedfit.git@31a773c1699705ccf0520d95cbd837510fcf02ee"
+pip install --force-reinstall --no-deps "jaxsedfit @ git+https://github.com/dutra/jaxsedfit.git@30c06c32dd108d6f70c5d2a09d38087c33fb1c74"
 ```
 
 The HMsoft branch pins JAXSEDFit to the verified native HMsoft implementation. The

@@ -11151,21 +11151,6 @@
     "inference.max_tree_depth": 8,
     "inference.staged_map": true,
     "agn.spectrum_calibration_on_all_light": true,
-    "likelihood.photometry_band_agn_width": {
-      "u_sdss": 0.0,
-      "g_sdss": 0.0,
-      "r_sdss": 0.0,
-      "i_sdss": 0.0,
-      "z_sdss": 0.0
-    },
-    "likelihood.photometry_band_floor": {
-      "u_sdss": 0.05,
-      "g_sdss": 0.05,
-      "r_sdss": 0.05,
-      "i_sdss": 0.05,
-      "z_sdss": 0.05
-    },
-    "likelihood.photometry_band_floor_replaces_variability": true,
     "likelihood.fit_spectrum_agn_variability": true,
     "likelihood.spectrum_agn_variability_prior_sigma_dex": 0.1,
     "likelihood.fit_agn_variability_index": true,

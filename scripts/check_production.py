@@ -36,7 +36,9 @@ def main():
         check(preset["inference.staged_map"] and not hasattr(jaxsedfit.InferenceConfig(), "map_screen_starts"), "Check staged MAP and JAXSEDFit #194")
         check(preset["likelihood.fit_agn_variability_responsivity"] and preset["galaxy.extend_dust"]
               and preset["agn.spectrum_calibration_on_all_light"], "Check full response")
-        check(preset["likelihood.photometry_band_floor"] == {f"{b}_sdss": 0.05 for b in "ugriz"}, "Check floor")
+        check(not jaxsedfit.LikelihoodConfig().photometry_band_floor
+              and not any(key.startswith("likelihood.photometry_band_") for key in preset),
+              "Use the native sampled SDSS mean-photometry floor")
         for path in [sed, data / Path(config.dsps_ssp_fn).name]:
             check(path.is_file() and path.stat().st_size > 0, f"Missing {path}")
         seeing = fitter.load_spectrum_seeing(config.spectrum_seeing_path)["seeing_fwhm"]

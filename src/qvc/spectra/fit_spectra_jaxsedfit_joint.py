@@ -1567,29 +1567,6 @@ def add_qvc_psf_photometry(rec, phot):
     return phot
 
 
-# Prior on the host half-light radius of every new fit: normal in log10(R / kpc).
-HOST_SIZE_PRIOR_KPC = 5.0
-HOST_SIZE_PRIOR_SIGMA_DEX = 0.25
-
-
-def host_size_prior(redshift):
-    """Prior on ln(host half-light radius / arcsec) for an object at ``redshift``.
-
-    The prior is the same physical size at every redshift, log10(R / kpc) ~
-    Normal(log10 5, 0.25), converted to an angle with the Planck 2018 cosmology.
-    """
-    from astropy.cosmology import Planck18
-
-    redshift = float(redshift)
-    if not (np.isfinite(redshift) and redshift > 0):
-        raise ValueError(f"The host size prior needs a positive redshift, got {redshift}.")
-    arcsec_per_kpc = float(Planck18.arcsec_per_kpc_proper(redshift).value)
-    return dist.Normal(
-        float(np.log(HOST_SIZE_PRIOR_KPC * arcsec_per_kpc)),
-        float(HOST_SIZE_PRIOR_SIGMA_DEX * np.log(10.0)),
-    )
-
-
 def build_joint_config(
     rec,
     phot,
@@ -1799,7 +1776,6 @@ def build_joint_config(
     config.agn.balmer_velocity_sigma_high = 0.3
     config.agn.balmer_continuum_ratio_limit = None
     config.agn.balmer_continuum_ratio_sigma = 0.35
-    config.prior_config.likelihood.log_host_capture_scale_arcsec = host_size_prior(rec["z"])
     # Log10 surviving stellar mass in solar units.
     config.prior_config.stellar_mass = dist.Normal(10.8, 0.5)
     config.galaxy.host_sfh_model = "delayed_burst"
