@@ -44,6 +44,7 @@ fit_script = "fit_spectra_jaxsedfit_joint.py"
 
 # Required only by fit_spectra_jaxsedfit_joint.py
 sed_photometry_path = "data/jul14_master_input_file_chisqgt20_bandwagon_photometry.csv"
+spectrum_seeing_path = "data/qvc_seeing_master.fits"
 
 # Optional exclusion file
 #exclude_csv = "results/data/jaxqsofit/aug28_0111pm_spectrafit_f6a63a3_chisqgt20_N8000_nested_fhostpsf_delayedburst_galexauto_successful_object_ids.csv"
@@ -136,6 +137,18 @@ def saved_submission_inputs(script_content):
         return None
     inputs = ((record or {}).get("resolved") or {}).get("inputs")
     return inputs if isinstance(inputs, dict) else None
+
+
+def saved_submission_fit_method(script_content):
+    """Return the --fit-method a saved script's run used (the fitter's default when not given), or None."""
+    try:
+        record = decode_record(parse_saved_export(script_content, PROVENANCE_ENV))
+    except ValueError:
+        return None
+    wrapper_args = ((record or {}).get("resolved") or {}).get("wrapper_args")
+    if not isinstance(wrapper_args, dict):
+        return None
+    return str(wrapper_args.get("fit_method") or "optax+nuts")
 
 
 def file_sha256(path):
@@ -316,7 +329,10 @@ def format_array_spec(task_ids):
 def retry_unsuccessful_tasks(job_name):
     saved_script, num_tasks = load_retry_artifacts(job_name)
     saved_inputs = saved_submission_inputs(saved_script.read_text(encoding="utf-8"))
-    problem = frozen_selection_problem(saved_inputs) or recorded_photometry_problem(saved_inputs)
+    problem = (
+        frozen_selection_problem(saved_inputs)
+        or recorded_photometry_problem(saved_inputs)
+    )
     if problem:
         raise ValueError(
             f"Refusing to retry {job_name}: {problem}; the retried tasks would fit "
@@ -430,16 +446,6 @@ parser.add_argument(
     help="Spectrum-fitting backend to run.",
 )
 parser.add_argument(
-    "--map-starts",
-    type=int,
-    default=None,
-    help=(
-        "Pass --map-starts N to fit_spectra_jaxsedfit_joint.py (number of MAP starts, "
-        "lowest final loss kept; 1 = single-start MAP). Absent: not passed (the "
-        "fitter's default, 3 starts; on --resume, the resumed run's value)."
-    ),
-)
-parser.add_argument(
     "--fit-bal",
     action="store_true",
     help=(
@@ -540,11 +546,45 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
+    "--fit-method",
+    choices=("optax", "nuts", "optax+nuts", "laplace"),
+    default=argparse.SUPPRESS,
+    help=(
+        "Pass --fit-method to fit_spectra_jaxsedfit_joint.py (optax = MAP only; "
+        "laplace = the same MAP, then --nuts-samples draws from jaxsedfit's Laplace "
+        "approximation). Absent: not passed (the fitter's default, optax+nuts)."
+    ),
+)
+parser.add_argument(
+    "--pjrt-nproc",
+    type=positive_int,
+    default=argparse.SUPPRESS,
+    help=(
+        "Export PJRT_NPROC=N in the job: the size of XLA's CPU thread pool. With "
+        "parallel NUTS chains each chain's gradient callback holds one pool thread, so a "
+        "pool of chains or fewer threads deadlocks (jaxsedfit's upstream default is the "
+        "CPU count, e.g. 4 for --cpus-per-task 4) and chains + 1 leaves one thread for "
+        "all the work; cpus-per-task + chains keeps every CPU busy. Must exceed "
+        "--nuts-chains when chains > 1. Absent: not exported (jaxsedfit's default)."
+    ),
+)
+parser.add_argument(
+    "--xla-memory-saving",
+    action="store_true",
+    default=argparse.SUPPRESS,
+    help=(
+        "Memory-saving XLA flag for the fits: the job exports QVC_XLA_MEMORY_SAVING=1 "
+        "(read by qvc.spectra.fit_spectra when it sets XLA_FLAGS at import) and passes "
+        "--xla-memory-saving, which makes the fitter refuse to run if the flag is not "
+        "active. Absent: neither."
+    ),
+)
+parser.add_argument(
     "--cpus-per-task",
     type=positive_int,
-    default=cpus_per_task,
+    default=None,
     help=(
-        f"SLURM CPUs per task (default from the settings block: {cpus_per_task}). "
+        "SLURM CPUs per task (default one per chain). "
         "The fitter gets one XLA CPU device per CPU, so NUTS chains run in "
         "parallel only up to this number; with fewer CPUs than chains they run "
         "one after another, about chains/CPUs times the wall time."
@@ -580,9 +620,9 @@ parser.add_argument(
 parser.add_argument(
     "--nuts-chains",
     type=positive_int,
-    default=1,
+    default=None,
     help=(
-        "Number of NUTS chains passed to the fitter (default: 1). Chains run in "
+        "Number of NUTS chains passed to the fitter (default: 4 for fresh joint NUTS fits). Chains run in "
         "parallel only up to --cpus-per-task; set --cpus-per-task (and --mem) "
         "to the number of chains to run them in parallel."
     ),
@@ -638,6 +678,16 @@ cli_args = parser.parse_args()
 # count of a retried task is fixed by its saved script (NUM_CORES).
 mem = cli_args.mem
 time_limit = cli_args.time_limit
+# Keep legacy defaults for retries, resume and non-sampling methods.
+fresh_joint_nuts = (
+    not cli_args.retry and not cli_args.resume
+    and cli_args.fit_script == "fit_spectra_jaxsedfit_joint.py"
+    and getattr(cli_args, "fit_method", "optax+nuts") in ("nuts", "optax+nuts")
+)
+if cli_args.nuts_chains is None:
+    cli_args.nuts_chains = 4 if fresh_joint_nuts else 1
+if cli_args.cpus_per_task is None:
+    cli_args.cpus_per_task = cli_args.nuts_chains if fresh_joint_nuts else cpus_per_task
 cpus_per_task = cli_args.cpus_per_task
 if cli_args.nuts_chains > cpus_per_task:
     print(
@@ -654,7 +704,6 @@ fresh_run_options = (
     "--description",
     "--fit-script",
     "--fit-bal",
-    "--map-starts",
     "--line-extrapolation-anchor",
     "--line-extrapolation-ew-scope",
     "--narrow-line-extrapolation",
@@ -673,6 +722,9 @@ fresh_run_options = (
     "--resume-only",
     "--resume-compare-catalog",
     "--allow-resume-without-submission-record",
+    "--xla-memory-saving",
+    "--fit-method",
+    "--pjrt-nproc",
 )
 fresh_run_option_was_explicit = any(
     arg == option or arg.startswith(f"{option}=")
@@ -699,12 +751,6 @@ if cli_args.resume_only and not resume_run_name:
     parser.error("--resume-only requires --resume")
 if cli_args.fit_bal and fit_script != "fit_spectra_jaxsedfit_joint.py":
     parser.error("--fit-bal is supported only with fit_spectra_jaxsedfit_joint.py")
-if cli_args.map_starts is not None:
-    if fit_script != "fit_spectra_jaxsedfit_joint.py":
-        parser.error("--map-starts is supported only with fit_spectra_jaxsedfit_joint.py")
-    if cli_args.map_starts < 1:
-        parser.error("--map-starts must be at least 1")
-map_starts_env = "" if cli_args.map_starts is None else str(cli_args.map_starts)
 joint_prediction_options = {
     "--line-extrapolation-anchor": cli_args.line_extrapolation_anchor,
     "--line-extrapolation-ew-scope": cli_args.line_extrapolation_ew_scope,
@@ -815,6 +861,27 @@ if cli_args.sed_photometry_path is not None:
         parser.error(f"--sed-photometry-path contains whitespace or shell characters: {photometry_file}")
     sed_photometry_path = str(photometry_file)
     sed_photometry_sha256 = file_sha256(photometry_file)
+if getattr(cli_args, "xla_memory_saving", False):
+    if fit_script != "fit_spectra_jaxsedfit_joint.py":
+        parser.error("--xla-memory-saving is supported only with fit_spectra_jaxsedfit_joint.py")
+    joint_prediction_args.append("--xla-memory-saving")
+if getattr(cli_args, "fit_method", None) is not None:
+    if fit_script != "fit_spectra_jaxsedfit_joint.py":
+        parser.error("--fit-method is supported only with fit_spectra_jaxsedfit_joint.py")
+    joint_prediction_args.extend(["--fit-method", cli_args.fit_method])
+pjrt_nproc = getattr(cli_args, "pjrt_nproc", None)
+if pjrt_nproc is not None:
+    if fit_script != "fit_spectra_jaxsedfit_joint.py":
+        parser.error("--pjrt-nproc is supported only with fit_spectra_jaxsedfit_joint.py")
+    if cli_args.nuts_chains > 1 and pjrt_nproc <= cli_args.nuts_chains:
+        parser.error(
+            f"--pjrt-nproc {pjrt_nproc} <= --nuts-chains {cli_args.nuts_chains}: the NUTS "
+            "gradient callbacks would hold every pool thread and deadlock"
+        )
+pjrt_nproc_export = f'export PJRT_NPROC="{pjrt_nproc}"\n' if pjrt_nproc is not None else ""
+xla_memory_saving_export = (
+    'export QVC_XLA_MEMORY_SAVING="1"\n' if getattr(cli_args, "xla_memory_saving", False) else ""
+)
 if cli_args.require_sed_photometry and fit_script != "fit_spectra_jaxsedfit_joint.py":
     parser.error("--require-sed-photometry is supported only with fit_spectra_jaxsedfit_joint.py")
 if cli_args.require_sed_photometry and cli_args.resume_only:
@@ -933,6 +1000,20 @@ if resume_dir:
             file=sys.stderr,
         )
     else:
+        # Laplace draws and NUTS/MAP draws must not be mixed in one catalogue:
+        # resumed rows keep the method their bundles were made with.
+        resumed_fit_method = saved_submission_fit_method(resumed_script.read_text(encoding="utf-8"))
+        this_fit_method = getattr(cli_args, "fit_method", None) or "optax+nuts"
+        if (
+            resumed_fit_method is not None
+            and "laplace" in (resumed_fit_method, this_fit_method)
+            and resumed_fit_method != this_fit_method
+        ):
+            parser.error(
+                f"--resume {resume_run_name} used --fit-method {resumed_fit_method}, this run "
+                f"{this_fit_method}; resumed and fresh fallback rows would use different "
+                "posterior methods. Pass the same --fit-method or start a fresh run."
+            )
         problem = frozen_selection_problem(resumed_inputs)
         if problem:
             parser.error(
@@ -1070,6 +1151,14 @@ if fit_script == "fit_spectra_jaxsedfit_joint.py":
         raise FileNotFoundError(
             f"SED photometry input not found: {sed_photometry_file}"
         )
+    # Every fit reads its spectrum seeing from this file.
+    spectrum_seeing_file = REPO_ROOT / spectrum_seeing_path
+    if not spectrum_seeing_file.is_file():
+        raise FileNotFoundError(f"Spectrum seeing file not found: {spectrum_seeing_file}")
+    spectrum_seeing_sha256 = file_sha256(spectrum_seeing_file)
+    joint_prediction_args.extend(["--spectrum-seeing-path", spectrum_seeing_path])
+else:
+    spectrum_seeing_path = spectrum_seeing_sha256 = None
 
 chisq_path = Path(cli_args.chisq_csv).expanduser()
 if not chisq_path.is_absolute():
@@ -1249,6 +1338,8 @@ submission = submission_record(
             "exclude_csv": exclude_csv,
             "sed_photometry_path": sed_photometry_path,
             "sed_photometry_sha256": sed_photometry_sha256,
+            "spectrum_seeing_path": spectrum_seeing_path,
+            "spectrum_seeing_sha256": spectrum_seeing_sha256,
             "dr16q_fits": "data/dr16q_prop_May01_2024.fits",
             "cache_dir": cache_dir,
             "sdss_spectrum_selection_path": sdss_spectrum_selection_path,
@@ -1274,6 +1365,7 @@ submission = submission_record(
             "nproc": nproc,
             "chunk_size": chunk_size,
             "python_bin": python_bin,
+            **({"pjrt_nproc": pjrt_nproc} if pjrt_nproc is not None else {}),
         },
         "nuts": {
             "warmup": cli_args.nuts_warmup,
@@ -1290,6 +1382,7 @@ script_content = f"""#!/usr/bin/env bash
 #SBATCH --output={log_dir}/fit_%A_%a.out
 #SBATCH --error={log_dir}/fit_%A_%a.err
 #SBATCH --nodes=1
+#SBATCH --ntasks=1
 #SBATCH --cpus-per-task={cpus_per_task}
 #SBATCH --time={time_limit}
 #SBATCH --mem={mem}
@@ -1302,7 +1395,6 @@ export PREFIX="{prefix}"
 export FIT_SCRIPT="{fit_script}"
 export FIT_MODULE="{fit_module}"
 export FIT_BAL="{int(cli_args.fit_bal)}"
-export MAP_STARTS="{map_starts_env}"
 export JOINT_PREDICTION_ARGS="{' '.join(joint_prediction_args)}"
 export RESUME_ONLY="{int(cli_args.resume_only)}"
 export SED_PHOTOMETRY_PATH="{sed_photometry_path}"
@@ -1324,8 +1416,9 @@ export {PROVENANCE_ENV}="{encoded_submission}"
 
 export TASK_ID="${{SLURM_ARRAY_TASK_ID:-0}}"
 
+export PYTHONPATH="{SRC_ROOT}${{PYTHONPATH:+:$PYTHONPATH}}"
 export JAX_ENABLE_X64="True"
-export QT_QPA_PLATFORM="offscreen"
+{xla_memory_saving_export}{pjrt_nproc_export}export QT_QPA_PLATFORM="offscreen"
 export NUM_CORES="${{CPUS_PER_TASK}}"
 export QVC_DATA_DIR="${{QVC_DATA_DIR}}"
 
@@ -1360,7 +1453,6 @@ prefix = os.environ["PREFIX"]
 fit_script = os.environ["FIT_SCRIPT"]
 fit_module = os.environ["FIT_MODULE"]
 fit_bal = os.environ["FIT_BAL"] == "1"
-map_starts = os.environ.get("MAP_STARTS", "")
 joint_prediction_args = os.environ["JOINT_PREDICTION_ARGS"].split()
 resume_only = os.environ["RESUME_ONLY"] == "1"
 sed_photometry_path = os.environ["SED_PHOTOMETRY_PATH"]
@@ -1430,8 +1522,6 @@ elif fit_script == "fit_spectra_jaxsedfit_joint.py":
     ])
     if fit_bal:
         cmd.append("--fit-bal")
-    if map_starts:
-        cmd.extend(["--map-starts", map_starts])
     cmd.extend(joint_prediction_args)
     if resume_dir:
         cmd.extend([

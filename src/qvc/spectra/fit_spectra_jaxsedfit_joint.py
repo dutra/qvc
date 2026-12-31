@@ -20,6 +20,7 @@ import hashlib
 import inspect
 import json
 import multiprocessing as mp
+import os
 import traceback
 import warnings
 from functools import partial
@@ -45,6 +46,7 @@ from qvc.provenance import (
 )
 from tqdm import tqdm
 
+from qvc.spectra import selection_draws
 from qvc.spectra import fit_spectra as legacy
 from qvc.spectra.catalog_hdf5 import (
     ALPHA_NU_BLUE_WAVELENGTH_ANGSTROM,
@@ -73,6 +75,8 @@ PSF_AGN_FRACTION_BANDS = tuple(legacy.SDSS_BANDS)
 QVC_PSF_HOST_CAPTURE_GROUP = "qvc_sdss_psf"
 HOST_FRACTION_REST_WAVELENGTH_ANGSTROM = 2500.0
 SDSS_TYPICAL_PSF_FWHM_ARCSEC = 1.4
+# Seeing of each spectrum's plate. The constants here are for SDSS imaging, not spectra.
+SPECTRUM_SEEING_FILE = "qvc_seeing_master.fits"
 SDSS_STATIC_PSF_FWHM_ARCSEC = {
     "u": 1.53,
     "g": 1.44,
@@ -83,8 +87,6 @@ SDSS_STATIC_PSF_FWHM_ARCSEC = {
 SDSS_LEGACY_FIBER_DIAMETER_ARCSEC = 3.0
 SDSS_BOSS_FIBER_DIAMETER_ARCSEC = 2.0
 BAL_MIN_REDSHIFT_EXCLUSIVE = 1.5
-BALMER_CONTINUUM_BLUE_COVERAGE_ANGSTROM = 3000.0
-BALMER_CONTINUUM_RED_COVERAGE_ANGSTROM = 4000.0
 HOST_CAPTURE_BUNDLE_ATTR = "qvc_host_capture_model"
 HOST_CAPTURE_BUNDLE_MARKER = "static_sdss_psf_fwhm"
 HOST_CAPTURE_PSF_FWHM_ATTR = "qvc_f_host_2500_psf_fwhm_arcsec"
@@ -125,6 +127,10 @@ class IncompatibleBALResumeError(RuntimeError):
 
 class IncompatibleBalmerContinuumResumeError(RuntimeError):
     """Raised when a resume bundle disagrees with the active BC policy."""
+
+
+class IncompatibleFitMethodResumeError(RuntimeError):
+    """Raised when a resume would mix Laplace draws with another method's draws."""
 
 
 def requested_agn_options(args):
@@ -429,25 +435,6 @@ def bal_enabled_for_redshift(args, redshift):
     )
 
 
-def balmer_continuum_enabled_for_coverage(args, wavelength_rest, valid_mask=None):
-    """Return whether retained valid pixels bracket the Balmer edge."""
-    if not bool(getattr(args, "fit_bc", True)):
-        return False
-    wavelength_rest = np.asarray(wavelength_rest, dtype=float)
-    valid = np.isfinite(wavelength_rest)
-    if valid_mask is not None:
-        valid_mask = np.asarray(valid_mask, dtype=bool)
-        if valid_mask.shape != wavelength_rest.shape:
-            raise ValueError("Balmer-continuum coverage mask must match wavelengths.")
-        valid &= valid_mask
-    retained = wavelength_rest[valid]
-    return bool(
-        retained.size
-        and np.min(retained) <= BALMER_CONTINUUM_BLUE_COVERAGE_ANGSTROM
-        and np.max(retained) >= BALMER_CONTINUUM_RED_COVERAGE_ANGSTROM
-    )
-
-
 def _fits_table_scalar(hdul, column_name):
     """Return the first scalar found for a column in a spectrum FITS file."""
     for hdu in hdul[1:]:
@@ -749,7 +736,7 @@ def posterior_samples_for_m2500(samples, prediction=None):
                 f"dust sites: {missing_dust}."
             )
     prediction = prediction or {}
-    for name in M2500_POSTERIOR_SITES:
+    for name in (*M2500_POSTERIOR_SITES, "ebv_gal_on_disk"):
         if name in prediction:
             combined[name] = prediction[name]
 
@@ -826,8 +813,7 @@ def estimate_m2500_dereddened(samples, redshift, *, h0=70.0, om0=0.3):
     unattenuated accretion-disk luminosity, excluding host starlight, lines,
     Fe II, Balmer continuum, and torus emission. Inputs were already corrected
     for Milky-Way extinction when ``Observation.apply_mw_deredden`` is enabled.
-    The returned attenuation includes both JAXSEDFit's foreground host-galaxy
-    ``ebv_gal`` and nuclear ``ebv_agn`` terms.
+    Only count foreground host dust when the model applies it to the disk.
     """
     from astropy.cosmology import FlatLambdaCDM
 
@@ -856,7 +842,7 @@ def estimate_m2500_dereddened(samples, redshift, *, h0=70.0, om0=0.3):
     flux_nu_mjy = luminosity_nu / (4.0 * np.pi * distance_m**2) / 1e-29
     intrinsic_mag = -2.5 * np.log10(flux_nu_mjy / AB_ZEROPOINT_MJY)
 
-    ebv_gal = _sample_draws(samples, "ebv_gal")
+    ebv_gal = _sample_draws(samples, "ebv_gal_on_disk" if "ebv_gal_on_disk" in samples else "ebv_gal")
     ebv_agn = _sample_draws(samples, "ebv_agn")
     ebv_gal, ebv_agn, intrinsic_mag = _broadcast_draws(
         ebv_gal, ebv_agn, intrinsic_mag
@@ -929,7 +915,7 @@ def estimate_alpha_nu_1450_2500(samples, *, m2500_draws=None):
     denominator = np.log10(red_wave / blue_wave)
     intrinsic = np.log10(blue_nu / red_nu) / denominator
     if m2500_draws is None:
-        ebv_gal = _sample_draws(samples, "ebv_gal")
+        ebv_gal = _sample_draws(samples, "ebv_gal_on_disk" if "ebv_gal_on_disk" in samples else "ebv_gal")
         ebv_agn = _sample_draws(samples, "ebv_agn")
         ebv_gal, ebv_agn, intrinsic = _broadcast_draws(
             ebv_gal, ebv_agn, intrinsic
@@ -983,6 +969,44 @@ def estimate_joint_hubble_posterior_draws(
             "Joint Hubble posterior products have incompatible draw counts."
         )
     return draws
+
+
+def linearized_hubble_draws(samples, redshift, *, h0=70.0, om0=0.3):
+    """Propagate the paired Laplace perturbations to magnitudes and slopes.
+
+    Use symmetric directional differences near the center so Gaussian tails
+    outside the disk support never enter the nonlinear continuum equations.
+    """
+    values = {k: _sample_draws(samples, k) for k in (*M2500_POSTERIOR_SITES, "ebv_gal_on_disk")
+              if k in samples}
+    center = {k: np.median(v) for k, v in values.items()}
+    step = 1e-4
+
+    def evaluate(scale):
+        local = {k: center[k] + scale * (v - center[k]) for k, v in values.items()}
+        return estimate_joint_hubble_posterior_draws(local, redshift, h0=h0, om0=om0)
+
+    base, plus, minus = evaluate(0.), evaluate(step), evaluate(-step)
+    result = {k: base[k] + (plus[k] - minus[k]) / (2 * step) for k in base}
+    # Linearize positive dust amplitudes in log space, then impose the
+    # attenuation identities on the same correlated draws. A disabled
+    # foreground screen stays exactly zero.
+    for key in ("a_2500_galaxy_draws", "a_2500_internal_draws"):
+        a0 = float(base[key][0])
+        if a0 == 0 and np.all(result[key] == 0):
+            continue
+        if not a0 > 0:
+            raise M2500ReconstructionError("Invalid Laplace attenuation center")
+        result[key] = a0 * np.exp((result[key] - a0) / a0)
+    total = result["a_2500_galaxy_draws"] + result["a_2500_internal_draws"]
+    result["a_2500_total_draws"] = total
+    result["m_2500_attenuated_model_draws"] = result["m_2500_dereddened_draws"] + total
+    ratio = ALPHA_NU_BLUE_WAVELENGTH_ANGSTROM / ALPHA_NU_RED_WAVELENGTH_ANGSTROM
+    result["alpha_nu_attenuated_1450_2500_draws"] = (
+        result["alpha_nu_intrinsic_1450_2500_draws"]
+        - 0.4 * total * (ratio**GRAHSP_ATTENUATION_OPTICAL_INDEX - 1.) / np.log10(1./ratio)
+    )
+    return _validate_m2500_draws(result)
 
 
 def summarize_joint_hubble_posterior_draws(draws):
@@ -1138,6 +1162,7 @@ def summarize_spectral_convergence(
     if not grouped_samples:
         return empty_hubble_convergence_summary()
     summary_samples, chain_shape = _scalar_grouped_samples(grouped_samples)
+    summary_samples.pop("ebv_gal_on_disk", None)  # constant by construction
     if chain_shape is None:
         return empty_hubble_convergence_summary()
     derived = estimate_joint_hubble_posterior_draws(
@@ -1393,6 +1418,81 @@ def load_sdss_spectrum_selection_overrides(path):
     return frame
 
 
+def default_spectrum_seeing_path():
+    """Location of the seeing file: SPECTRUM_SEEING_FILE in QVC_DATA_DIR, else in data/."""
+    return str(Path(os.environ.get("QVC_DATA_DIR") or "data").expanduser() / SPECTRUM_SEEING_FILE)
+
+
+def load_spectrum_seeing(path):
+    """Load the seeing FWHM (arcsec) of each object's spectrum, indexed by object ID.
+
+    The CSV or FITS file needs the columns object_id, plate, mjd and seeing_fwhm.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Spectrum seeing file not found: {path}. Put {SPECTRUM_SEEING_FILE} in "
+            "QVC_DATA_DIR or pass --spectrum-seeing-path."
+        )
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        frame = pd.read_csv(path, low_memory=False)
+    elif suffix in {".fits", ".fit"}:
+        from astropy.table import Table
+
+        frame = Table.read(path, hdu=1).to_pandas()
+    else:
+        raise ValueError(f"Unsupported seeing file format {suffix!r}; use CSV or FITS.")
+    columns = ["object_id", "plate", "mjd", "seeing_fwhm"]
+    missing = sorted(set(columns) - set(frame))
+    if missing:
+        raise ValueError(f"{path} lacks seeing columns: {missing}")
+    frame = frame.loc[:, columns].copy()
+    frame["object_id"] = frame["object_id"].map(legacy.normalize_object_id)
+    if (frame["object_id"] == "").any():
+        raise ValueError(f"{path} contains an empty object_id.")
+    duplicates = frame["object_id"].duplicated()
+    if duplicates.any():
+        raise ValueError(
+            f"{path} contains duplicate object IDs: "
+            f"{frame.loc[duplicates, 'object_id'].unique().tolist()[:10]}."
+        )
+    for column in columns[1:]:
+        frame[column] = pd.to_numeric(frame[column], errors="coerce").astype(float)
+    return frame.set_index("object_id")
+
+
+def add_spectrum_seeing(records, path):
+    """Set the spectrum seeing of every record; stop if any object has no usable value."""
+    table = load_spectrum_seeing(path)
+    ids = [str(rec["object_id"]) for rec in records]
+    missing = [object_id for object_id in ids if object_id not in table.index]
+    if missing:
+        raise ValueError(
+            f"Seeing file {path} lacks {len(missing)} selected object ID(s): {missing[:10]}."
+        )
+    rows = table.loc[ids]
+    seeing = rows["seeing_fwhm"].to_numpy()
+    bad = ~(np.isfinite(seeing) & (seeing > 0.0))
+    if bad.any():
+        raise ValueError(
+            f"Seeing file {path} has no positive seeing for {int(bad.sum())} selected "
+            f"object ID(s): {rows.index[bad].tolist()[:10]}."
+        )
+    other = [
+        rec_id
+        for rec_id, rec, plate, mjd in zip(ids, records, rows["plate"], rows["mjd"])
+        if (float(rec["plate"]), float(rec["mjd"])) != (plate, mjd)
+    ]
+    if other:
+        raise ValueError(
+            f"Seeing file {path} gives another plate or MJD than the fitted spectrum for "
+            f"{len(other)} object ID(s): {other[:10]}."
+        )
+    for rec, value in zip(records, seeing):
+        rec["_joint_spectrum_seeing_arcsec"] = float(value)
+
+
 def add_qvc_psf_photometry(rec, phot):
     """Add selected ugriz fluxes with static, typical SDSS PSF FWHMs."""
     phot = phot.copy()
@@ -1459,21 +1559,21 @@ def build_joint_config(
         FitConfig,
         GalaxyConfig,
         InferenceConfig,
-        JAXSEDFit,
         LikelihoodConfig,
         Observation,
         OutputConfig,
         PhotometryData,
         SpectroscopyData,
     )
-    try:  # jaxsedfit flat layout (before upstream #182)
-        from jaxsedfit.filters import load_filter_curves
-        from jaxsedfit.spectral_defaults import build_default_bal_components
-    except ImportError:  # jaxsedfit package layout (upstream #182 and later)
-        from jaxsedfit.data.filters import load_filter_curves
-        from jaxsedfit.spectral.defaults import build_default_bal_components
+    from jaxsedfit.data.filters import load_filter_curves
+    from jaxsedfit.spectral.defaults import build_default_bal_components
+    from jaxsedfit.spectral.reparameterization import TruncatedSplitNormal
 
-    del JAXSEDFit  # imported here as an early API/version check
+    if getattr(args, "spectrum_seeing_path", None) and "_joint_spectrum_seeing_arcsec" not in rec:
+        raise RuntimeError(
+            f"Object {rec.get('object_id')} has no spectrum seeing; call add_spectrum_seeing "
+            "on its record first."
+        )
     phot = add_qvc_psf_photometry(rec, phot)
     if len(phot) == 0:
         raise RuntimeError("No usable broadband photometry is available.")
@@ -1492,11 +1592,6 @@ def build_joint_config(
     )
     if not np.any(spec_good):
         raise RuntimeError("No spectral pixels remain inside the rest wavelength range.")
-    fit_balmer_continuum = balmer_continuum_enabled_for_coverage(
-        args,
-        wave_rf,
-        spec_good,
-    )
 
     psf_fwhm = [
         None if not np.isfinite(legacy.safe_float(value)) else float(value)
@@ -1517,8 +1612,6 @@ def build_joint_config(
         if bal_enabled_for_redshift(args, rec["z"])
         else None
     )
-    # Only explicitly requested options are passed, so default fits stay valid
-    # with jaxsedfit versions that predate them.
     line_extrapolation_kwargs = requested_agn_options(args)
     config = FitConfig(
         observation=Observation(
@@ -1548,6 +1641,11 @@ def build_joint_config(
             aperture_diameter_arcsec=float(aperture_diameter_arcsec),
             epoch_mjd=float(rec["mjd"]),
             resolving_power=float(resolving_power),
+            **(
+                {"psf_fwhm_arcsec": float(rec["_joint_spectrum_seeing_arcsec"])}
+                if "_joint_spectrum_seeing_arcsec" in rec
+                else {}
+            ),
         ),
         galaxy=GalaxyConfig(
             dsps_ssp_fn=args.dsps_ssp_fn,
@@ -1555,14 +1653,17 @@ def build_joint_config(
             rest_wave_min=100.0,
             rest_wave_max=3.0e6,
             fit_host_kinematics=True,
+            stellar_escaping_uv_specific_rate_scale_gyr_inv=0.30,
+            stellar_to_nuclear_disk_uv_ratio_scale=0.25,
         ),
         agn=AGNConfig(
             agn_type=1,
+            host_screen_on_agn=False,
+            disk_ebv_half_t_scale=0.03,
             fit_lines=args.fit_lines,
             tied_lines=args.fit_lines,
             use_smart_line_priors=True,
             fit_feii=args.fit_fe,
-            fit_balmer_continuum=fit_balmer_continuum,
             line_flux_scale_mjy=args.line_flux_scale_mjy,
             custom_components=bal_components,
             **line_extrapolation_kwargs,
@@ -1576,8 +1677,6 @@ def build_joint_config(
             ),
             fit_spectrum_scale=True,
             spectrum_scale_prior_sigma_dex=args.spectrum_scale_prior_sigma_dex,
-            # Passed only when requested, so default fits keep working with
-            # jaxsedfit versions that predate the option.
             **requested_photometry_exclusion(args),
         ),
         inference=InferenceConfig(
@@ -1601,6 +1700,27 @@ def build_joint_config(
             show_plot=False,
         ),
     )
+    # Common to every newly built QVC fit. Saved bundles restore their own config.
+    config.prior_config.agn.pl_slope = dist.TruncatedNormal(-2.33, 0.30, low=-2.7, high=-1.0)
+    # Hot dust peak in micron: narrower toward short wavelengths, where the component would
+    # otherwise replace Balmer continuum or starlight.
+    config.prior_config.agn.hot_lam = None
+    config.prior_config.agn.log_hot_lam = TruncatedSplitNormal(
+        np.log(2.0), 0.15, 0.35, low=np.log(1.4), high=np.log(5.5)
+    )
+    config.prior_config.agn.log_hot_width = None
+    config.prior_config.agn.hot_width = dist.Uniform(0.20, 0.65)
+    config.prior_config.agn.pl_bend_loc = dist.TruncatedNormal(900.0, 500.0, low=500.0, high=1500.0)
+    config.prior_config.agn.log_pl_bend_width = dist.TruncatedNormal(
+        np.log(0.9), 0.70, low=np.log(0.1), high=np.log(10.0)
+    )
+    # Balmer continuum: velocity prior width 0.4 below and 0.3 above its center (in ln).
+    # The tested HostUV model leaves its strength to the native prior.
+    config.agn.balmer_velocity_sigma_high = 0.3
+    config.agn.balmer_continuum_ratio_limit = None
+    config.agn.balmer_continuum_ratio_sigma = 0.35
+    # Log10 surviving stellar mass in solar units.
+    config.prior_config.stellar_mass = dist.Normal(10.8, 0.5)
     config.galaxy.host_sfh_model = "delayed_burst"
     config.prior_config.host.log_sfh_burst_age_gyr = dist.Uniform(
         np.log(0.01), np.log(0.5)
@@ -1640,11 +1760,25 @@ def predict_catalog_posterior(fitter, *, kind, **prediction_kwargs):
     columns and exact bent-disk physical parameters from compact resume bundles,
     including log-parameterized configurations.
     """
+    required = M2500_POSTERIOR_SITES + (BROAD_GROUP_PHOTOMETRY_SITE,)
+    agn = getattr(getattr(fitter, "config", None), "agn", None)
+    if not getattr(agn, "host_screen_on_agn", True):
+        required += ("ebv_gal_on_disk",)
     return fitter.predict(
         kind=kind,
         extra_return_sites=LEGACY_CSV_SCALAR_PREDICTION_SITES,
-        required_return_sites=M2500_POSTERIOR_SITES,
+        required_return_sites=required,
         **prediction_kwargs,
+    )
+
+
+def psf_host_capture_fraction(effective_radius_arcsec, host_scale_arcsec):
+    """Use the same Gaussian PSF response as JAXSEDFit's photometry model."""
+    from jaxsedfit.model.aperture import _gaussian_psf_fit_capture_fraction
+
+    return np.asarray(
+        _gaussian_psf_fit_capture_fraction(effective_radius_arcsec, host_scale_arcsec),
+        dtype=float,
     )
 
 
@@ -1653,12 +1787,12 @@ def add_sdss_psf_host_fraction_prediction(
     *,
     rest_wavelength=HOST_FRACTION_REST_WAVELENGTH_ANGSTROM,
     psf_fwhm_arcsec=SDSS_TYPICAL_PSF_FWHM_ARCSEC,
+    linearized=False,
 ):
-    """Add posterior PSF host fractions using main's fitted host scale.
+    """Predict the host fraction for a Gaussian PSF with typical SDSS seeing.
 
-    The typical SDSS FWHM is used only for this derived prediction. It is not
-    supplied to the fitted photometry and therefore cannot change the
-    likelihood or sampled latent sites.
+    This derived quantity uses the fitted host scale. The photometric seeing
+    and the circular spectroscopic fiber apertures in the fit are unchanged.
     """
     required = (
         "rest_wave",
@@ -1735,11 +1869,32 @@ def add_sdss_psf_host_fraction_prediction(
     effective_radius = (
         np.sqrt(2.0) * float(psf_fwhm_arcsec) / 2.354820045
     )
-    host_scale = np.exp(log_scale)
-    capture = effective_radius**2 / (effective_radius**2 + host_scale**2)
-    captured_host = capture * host_2500
-    denominator = agn_2500 + captured_host
-    fractions = np.where(denominator > 0.0, captured_host / denominator, np.nan)
+    if linearized:
+        # Linearize log(host / AGN) at the paired center. The inverse logit
+        # keeps fractions physical while preserving their first derivative.
+        from scipy.special import expit
+        h, a, scale = map(np.median, (host_2500, agn_2500, log_scale))
+        if h < 0 or a < 0 or h + a <= 0:
+            raise ValueError("Invalid host or AGN flux at the Laplace center.")
+        step = 1.e-4
+        cap = psf_host_capture_fraction(
+            effective_radius, np.exp(scale + np.array([-step, 0., step]))
+        )
+        if not np.all(np.isfinite(cap)) or np.any(cap <= 0):
+            raise ValueError("Invalid PSF capture at the Laplace center.")
+        slope = (np.log(cap[2]) - np.log(cap[0])) / (2 * step)
+        capture = psf_host_capture_fraction(effective_radius, np.exp(log_scale))
+        if h == 0 or a == 0:
+            fractions = np.full(n_draws, float(a == 0))
+        else:
+            odds = np.log(cap[1]) + np.log(h) - np.log(a)
+            fractions = expit(odds + (host_2500-h)/h - (agn_2500-a)/a + slope*(log_scale-scale))
+    else:
+        host_scale = np.exp(log_scale)
+        capture = psf_host_capture_fraction(effective_radius, host_scale)
+        captured_host = capture * host_2500
+        denominator = agn_2500 + captured_host
+        fractions = np.where(denominator > 0.0, captured_host / denominator, np.nan)
     if not np.all(np.isfinite(fractions)) or np.any((fractions < 0.0) | (fractions > 1.0)):
         raise ValueError("Derived f_host_2500_psf draws are not finite within [0, 1].")
 
@@ -1857,7 +2012,7 @@ def summarize_spectral_component_fractions(prediction, redshift):
 
 
 def summarize_joint_chi2(prediction):
-    """Summarize the required chi-square sites, fitted-noise and reference.
+    """Summarize the required chi-square sites, fixed-noise and their reference aliases.
 
     Each column is the posterior-predictive median over draws (``_err`` its
     symmetric percentile half-width), the same convention for both families.
@@ -1887,6 +2042,120 @@ def empty_joint_chi2_summary():
     out["resume_compare_catalog"] = ""
     out["resume_prediction_mismatch"] = ""
     return out
+
+
+MAP_STARTS_ALL_NONFINITE_MESSAGE = "No finite MAP solution in four starts"
+
+
+def empty_map_starts_columns():
+    """Catalog columns of the MAP starts, NaN-filled (resumed or failed rows)."""
+    out = {"map_best_start": np.nan, "map_best_seed": np.nan, "map_all_starts_nonfinite": False}
+    out.update({f"map_loss_start{i}": np.nan for i in range(4)})
+    return out
+
+
+def map_starts_columns(fitter, output_dir, rec):
+    """Export all attempts, retaining the first four losses in the catalog."""
+    result = getattr(fitter, "map_result", None) or {}
+    records = result.get("starts", [])
+    # Four primary starts, up to four convergence retries and two dust restarts.
+    if len(records) > 10:
+        raise RuntimeError("Expected at most ten native MAP attempts from JAXSEDFit")
+    if len({start["seed"] for start in records[:4]}) != 4:
+        raise RuntimeError("Expected four distinct native MAP starts from JAXSEDFit")
+    best = result["best_start"]
+    starts = {"starts": records, "best_start": best, "best_seed": records[best]["seed"],
+              "all_nonfinite": False}
+    path = Path(output_dir) / f"{joint_saved_name(rec)}_map_starts.json"
+    path.write_text(json.dumps({"object_id": str(rec["object_id"]), **starts}))
+    out = empty_map_starts_columns()
+    out["map_best_start"] = starts["best_start"]
+    out["map_best_seed"] = starts["best_seed"]
+    out["map_all_starts_nonfinite"] = bool(starts["all_nonfinite"])
+    # The catalog keeps the first four losses; the JSON file has every start.
+    for index, start in enumerate(starts["starts"][:4]):
+        out[f"map_loss_start{index}"] = start["loss"]
+    return out
+
+
+def uses_laplace(args):
+    """True when the run fits with jaxsedfit's Laplace approximation."""
+    return str(getattr(args, "fit_method", "") or "").lower() == "laplace"
+
+
+def laplace_settings(args):
+    """Settings of a --fit-method laplace run, or None for every other method.
+
+    jaxsedfit's ``JAXSEDFit.fit`` runs the same staged MAP as ``optax`` (same
+    steps, learning rate and seed), then draws ``inference.num_samples``
+    (= --nuts-samples) points from a Gaussian in unconstrained space with the
+    exact (``jax.hessian``) inverse Hessian as covariance. Eigenvalues below
+    the floor are raised to the floor. The draws use PRNGKey(seed + 2).
+    """
+    if not uses_laplace(args):
+        return None
+    from jaxsedfit.fitting.approximate import _MIN_EIGENVALUE as floor
+
+    seed = int(getattr(args, "seed", 0))
+    return {
+        "fit_method": "laplace",
+        "laplace_num_draws": int(getattr(args, "nuts_samples")),
+        "laplace_hessian": "exact",
+        "laplace_hessian_eigenvalue_floor": float(floor),
+        "laplace_map_seed": seed,
+        "laplace_draw_seed": seed + 2,
+    }
+
+
+def laplace_fit_columns(args, fitter=None):
+    """Per-row Laplace columns; empty (no columns) unless --fit-method laplace.
+
+    ``laplace_hessian_min_eigenvalue`` is the smallest eigenvalue of the
+    Hessian of the negative log posterior in unconstrained space; below
+    ``laplace_hessian_eigenvalue_floor`` at least one direction was floored
+    (flat, non-convex, or unconverged MAP). NaN when unavailable (failed or
+    resumed rows).
+    """
+    settings = laplace_settings(args)
+    if settings is None:
+        return {}
+    out = dict(settings)
+    out["laplace_hessian_min_eigenvalue"] = np.nan
+    approx = getattr(fitter, "approx_result", None) if fitter is not None else None
+    if isinstance(approx, dict) and approx.get("method") == "laplace":
+        value = approx.get("hessian_min_eigenvalue")
+        if value is not None:
+            out["laplace_hessian_min_eigenvalue"] = float(value)
+    return out
+
+
+def check_resume_fit_method(config, args, source_path):
+    """Refuse a resume whose --fit-method differs from the bundle's, when Laplace is involved.
+
+    Only pairs with "laplace" on one side are refused, so resumes of MAP and NUTS
+    bundles behave exactly as before.
+    """
+    saved = str(getattr(getattr(config, "inference", None), "method", "") or "").lower()
+    requested = str(getattr(args, "fit_method", "") or "").lower()
+    if "laplace" in (saved, requested) and saved != requested:
+        raise IncompatibleFitMethodResumeError(
+            f"Posterior bundle {source_path} was made with method {saved!r}, this run "
+            f"requests --fit-method {requested!r}; resumed rows would mix posterior "
+            "methods. Pass the bundle's method or start a fresh run."
+        )
+
+
+def saved_laplace_min_eigenvalue(source_path):
+    """Smallest Hessian eigenvalue recorded in a Laplace bundle's provenance, else NaN."""
+    try:
+        record = read_hdf5_provenance(source_path) or {}
+    except (OSError, ValueError):
+        return np.nan
+    value = (record.get("laplace") or {}).get("laplace_hessian_min_eigenvalue")
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return np.nan
 
 
 def reference_chi2_provenance(config):
@@ -2001,23 +2270,6 @@ def reference_chi2_origin(execution_mode):
         "reference_chi2_source": "re-prediction" if execution_mode == "resumed" else "fit",
         "reference_chi2_jaxsedfit_commit": str(git.get("commit", "")).strip() or "unavailable",
     }
-
-
-def require_reference_chi2_support():
-    """Fail once, before any object, if jaxsedfit cannot report reference chi2."""
-    import dataclasses
-
-    from jaxsedfit import LikelihoodConfig
-
-    fields = {field.name for field in dataclasses.fields(LikelihoodConfig)}
-    missing = [name for name in REFERENCE_CHI2_FLOOR_FIELDS if name not in fields]
-    if missing:
-        raise SystemExit(
-            "The installed jaxsedfit does not report the fixed-definition "
-            "reference chi-square (*_chi2_ref) used by the Hubble quality cuts "
-            f"(LikelihoodConfig lacks {missing}). Install a jaxsedfit with the "
-            "reference chi-square diagnostics."
-        )
 
 
 def empty_psf_agn_fraction_summary(bands=PSF_AGN_FRACTION_BANDS):
@@ -2161,6 +2413,17 @@ def deterministic_compact_posterior_indices(
     return np.sort(
         rng.choice(source_draw_count, size=draw_count, replace=False)
     ).astype(np.int32)
+
+
+def _nuts_selection_payload(result, prediction, derived, filters, object_id, seed):
+    indices = deterministic_compact_posterior_indices(
+        result["_joint_posterior_source_draw_count"],
+        object_id=object_id,
+        seed=seed,
+        draw_count=selection_draws.MAX_DRAWS,
+    )
+    return selection_draws.extract(prediction, derived, filters, indices)
+
 
 
 def extract_compact_joint_posterior_draws(
@@ -2417,14 +2680,14 @@ def validate_m2500_catalog_rows(rows):
     )
     ebv = np.asarray(
         [
-            [row.get("ebv_gal", np.nan), row.get("ebv_agn", np.nan)]
+            [row.get("ebv_gal_on_disk", row.get("ebv_gal", np.nan)), row.get("ebv_agn", np.nan)]
             for row in resumed
         ],
         dtype=float,
     )
     log_ebv = np.asarray(
         [
-            [row.get("log_ebv_gal", np.nan), row.get("log_ebv_agn", np.nan)]
+            [np.nan if "ebv_gal_on_disk" in row else row.get("log_ebv_gal", np.nan), row.get("log_ebv_agn", np.nan)]
             for row in resumed
         ],
         dtype=float,
@@ -2462,6 +2725,7 @@ def write_joint_fit_results_hdf5(path, rows, *, provenance=None):
     joint_indices = []
     joint_source_counts = []
     joint_psf_photometry = []
+    nuts_draws = []
     joint_psf_provenance = None
     selection_seeds = set()
     for row in rows:
@@ -2476,6 +2740,8 @@ def write_joint_fit_results_hdf5(path, rows, *, provenance=None):
             )
         )
         counts.append(int(row.get("_psf_agn_fraction_valid_count", 0)))
+        samples = row.get("_nuts_selection_draws")
+        nuts_draws.append(None if samples is None else samples[None])
         payload = row.get("_joint_posterior_draws", {})
         for name in JOINT_POSTERIOR_DRAW_FIELDS:
             joint_draws[name].append(
@@ -2589,6 +2855,10 @@ def write_joint_fit_results_hdf5(path, rows, *, provenance=None):
                 },
                 **{
                     name: pd.Series(dtype=float)
+                    for name in empty_band_component_fraction_summary()
+                },
+                **{
+                    name: pd.Series(dtype=float)
                     for name in JOINT_POSTERIOR_SCALAR_SUMMARY_FIELDS
                 },
             }
@@ -2605,6 +2875,9 @@ def write_joint_fit_results_hdf5(path, rows, *, provenance=None):
             joint_source_counts, dtype=np.int32
         ),
         joint_posterior_selection_seed=selection_seed,
+        nuts_selection_draws=selection_draws.combine(
+            nuts_draws, [[count] for count in joint_source_counts]
+        ),
         joint_psf_photometry_draws=joint_psf_photometry_array,
         joint_psf_photometry_provenance=joint_psf_provenance,
         provenance=provenance,
@@ -2684,7 +2957,13 @@ BAND_FEII_PHOTOMETRY_SITES = (
     "spectral_extrapolated_feii_photometry",
 )
 BAND_BALMER_PHOTOMETRY_SITES = ("spectral_balmer_photometry",)
-BAND_COMPONENT_FRACTION_NAMES = ("cont", "line", "feii", "bc", "host")
+BROAD_GROUP_PHOTOMETRY_SITE = "spectral_broad_group_photometry"
+BROAD_GROUP_NAMES = ("mgii", "civ", "ciii", "other_broad")
+BROAD_GROUP_FRACTION_NAMES = tuple(f"broad_{name}" for name in BROAD_GROUP_NAMES)
+BAND_COMPONENT_FRACTION_NAMES = (
+    "cont", "line", "broad", "narrow", "feii", "bc", "host",
+    *BROAD_GROUP_FRACTION_NAMES,
+)
 
 
 def empty_band_component_fraction_summary(bands=PSF_AGN_FRACTION_BANDS):
@@ -2705,15 +2984,17 @@ def summarize_band_component_fractions(
 ):
     """Summarize the posterior flux decomposition of each SDSS PSF band.
 
-    Each fraction is a component's share of the total predicted band flux.
-    ``line`` sums broad and narrow emission lines, including lines that fall
-    outside the spectrum. ``feii`` is the Fe II pseudo-continuum and ``bc``
-    the Balmer continuum. ``host`` is the captured host light. ``cont`` is the
-    remaining AGN light, which is the accretion-disk continuum. The five
-    fractions sum to one in every draw.
+    Use total predicted PSF flux as the denominator for every component.
+    In every draw, cont + broad + narrow + feii + bc + host = 1. The
+    diagnostic total line = broad + narrow includes extrapolated lines.
+    Only broad contributes to the discrete-line echoes. The captured host
+    and narrow lines dilute the variability. Quantiles need not add up.
 
-    The light-curve model uses ``1 - f_cont`` as the dilution of the
-    continuum variability amplitude in magnitudes.
+    QVC uses the joint spectral engine with no custom emission-line species.
+    JAXSEDFit already applies the aperture capture to its steady AGN flux.
+    Broad-family central fractions preserve the native broad posterior
+    median, with shares from means of the paired group/total fractions.
+    Their uncertainties are the individual per-draw fraction uncertainties.
     """
     required = (
         "pred_fluxes",
@@ -2723,13 +3004,26 @@ def summarize_band_component_fractions(
         *BAND_FEII_PHOTOMETRY_SITES,
         *BAND_BALMER_PHOTOMETRY_SITES,
     )
-    missing = [name for name in required if prediction.get(name) is None]
+    missing = [
+        name for name in (*required, BROAD_GROUP_PHOTOMETRY_SITE)
+        if prediction.get(name) is None
+    ]
     if missing:
         raise ValueError(
             "JAXSEDFit prediction is missing band component sites: "
             f"{missing}."
         )
     arrays = {name: np.asarray(prediction[name], dtype=float) for name in required}
+    # Use the precision of the native inputs when allowing roundoff. This
+    # matters if separately projected component products are float32.
+    broad_budget_sites = (
+        *BAND_LINE_PHOTOMETRY_SITES, "constant_agn_fluxes", BROAD_GROUP_PHOTOMETRY_SITE
+    )
+    budget_dtypes = [np.asarray(prediction[name]).dtype for name in broad_budget_sites]
+    budget_epsilon = max(
+        (np.finfo(dtype).eps for dtype in budget_dtypes if np.issubdtype(dtype, np.floating)),
+        default=np.finfo(float).eps,
+    )
     total = arrays["pred_fluxes"]
     if total.ndim != 2:
         raise ValueError(
@@ -2741,6 +3035,13 @@ def summarize_band_component_fractions(
         raise ValueError(
             "JAXSEDFit band component predictions must match pred_fluxes in "
             f"shape. Mismatched sites: {bad_shape}."
+        )
+    group_fluxes = np.asarray(prediction[BROAD_GROUP_PHOTOMETRY_SITE], dtype=float)
+    expected_group_shape = total.shape + (len(BROAD_GROUP_NAMES),)
+    if group_fluxes.shape != expected_group_shape:
+        raise ValueError(
+            "JAXSEDFit broad group photometry must have shape (draw, filter, group); "
+            f"expected {expected_group_shape}, received {group_fluxes.shape}."
         )
     filter_names = [str(name) for name in filter_names]
     if len(filter_names) != total.shape[1]:
@@ -2756,6 +3057,10 @@ def summarize_band_component_fractions(
         "bc": sum(arrays[name] for name in BAND_BALMER_PHOTOMETRY_SITES),
         "host": total - agn,
     }
+    # Both sites already include the extrapolated narrow lines. Split in
+    # this draw before taking any quantiles, preserving their covariance.
+    components["narrow"] = arrays["constant_agn_fluxes"]
+    components["broad"] = components["line"] - components["narrow"]
     components["cont"] = agn - components["line"] - components["feii"] - components["bc"]
 
     out = empty_band_component_fraction_summary(bands)
@@ -2769,6 +3074,30 @@ def summarize_band_component_fractions(
         index = indices[0]
         band_total = total[:, index]
         valid = np.isfinite(band_total) & (band_total > 0.0)
+        group = group_fluxes[:, index, :]
+        broad = components["broad"][:, index]
+        if np.any(~np.isfinite(group)) or np.any(~np.isfinite(broad)):
+            raise ValueError(f"Nonfinite posterior broad-line flux for band {band!r}.")
+        # The native broad flux is the difference of two line budgets. Allow
+        # machine-scale cancellation in that difference and projector sums.
+        scale = np.maximum(
+            np.abs(components["line"][:, index]),
+            np.abs(components["narrow"][:, index]),
+        )
+        roundoff = 64.0 * max(budget_epsilon, np.finfo(float).eps) * scale
+        if np.any(group < -roundoff[:, None]) or np.any(broad < -roundoff):
+            raise ValueError(f"Negative posterior broad-line flux for band {band!r}.")
+        group = np.maximum(group, 0.0)
+        group_sum = group.sum(axis=-1)
+        if not np.all(np.isfinite(group_sum)):
+            raise ValueError(f"Nonfinite posterior broad-line flux for band {band!r}.")
+        tolerance = roundoff + 1e-8 * np.maximum(group_sum, np.abs(broad))
+        if not np.all(np.abs(group_sum - broad) <= tolerance):
+            raise ValueError(f"Posterior broad group fluxes do not sum to broad flux for band {band!r}.")
+        # A zero group sum certifies a zero broad flux. Conversely, at
+        # cancellation precision the direct group sum preserves tiny lines.
+        broad = np.where((group_sum == 0.0) | (broad <= roundoff), group_sum, broad)
+        components["broad"][:, index] = broad
         for name, flux in components.items():
             valid_name = valid & np.isfinite(flux[:, index])
             if not np.any(valid_name):
@@ -2778,6 +3107,18 @@ def summarize_band_component_fractions(
             fractions = flux[valid_name, index] / band_total[valid_name]
             median, err, _, _ = legacy.sym_percentile(fractions)
             out[f"f_{name}_psf_{band}"] = float(median)
+            out[f"f_{name}_psf_{band}_err"] = float(err)
+        group_fractions = group[valid] / band_total[valid, None]
+        if not np.all(np.isfinite(group_fractions)):
+            raise ValueError(f"Nonfinite posterior broad group fraction for band {band!r}.")
+        group_means = group_fractions.mean(axis=0)
+        broad_median = out[f"f_broad_psf_{band}"]
+        group_centres = np.zeros_like(group_means)
+        if group_means.sum() > 0.0:
+            group_centres = broad_median * group_means / group_means.sum()
+        for column, name in enumerate(BROAD_GROUP_FRACTION_NAMES):
+            _, err, _, _ = legacy.sym_percentile(group_fractions[:, column])
+            out[f"f_{name}_psf_{band}"] = float(group_centres[column])
             out[f"f_{name}_psf_{band}_err"] = float(err)
     return out
 
@@ -2822,6 +3163,9 @@ def annotate_posterior_bundle(
     event_type="fit",
     source_path=None,
     sampled_agn_options=None,
+    laplace_min_eigenvalue=None,
+    stellar_escaping_uv_specific_rate_scale_gyr_inv=None,
+    stellar_to_nuclear_disk_uv_ratio_scale=None,
 ):
     """Attach QVC provenance after JAXSEDFit has finished writing its bundle."""
     path = verify_new_posterior_bundle(path)
@@ -2835,6 +3179,8 @@ def annotate_posterior_bundle(
         ),
         "dsps_ssp": getattr(args, "dsps_ssp_fn", None),
     }
+    if getattr(args, "spectrum_seeing_path", None):
+        inputs["spectrum_seeing"] = args.spectrum_seeing_path
     record = build_run_record(
         "qvc.spectra.fit_spectra_jaxsedfit_joint",
         args,
@@ -2842,6 +3188,15 @@ def annotate_posterior_bundle(
         input_paths=inputs,
         event_type=event_type,
     )
+    # Record the actual fit configuration, including None in older replays.
+    record["stellar_escaping_uv_specific_rate_scale_gyr_inv"] = (
+        stellar_escaping_uv_specific_rate_scale_gyr_inv
+    )
+    record["stellar_to_nuclear_disk_uv_ratio_scale"] = stellar_to_nuclear_disk_uv_ratio_scale
+    if uses_laplace(args):
+        record["laplace"] = laplace_settings(args)
+        value = np.nan if laplace_min_eigenvalue is None else float(laplace_min_eigenvalue)
+        record["laplace"]["laplace_hessian_min_eigenvalue"] = value if np.isfinite(value) else None
     previous = None
     if source_path:
         try:
@@ -2975,64 +3330,11 @@ def validate_resume_bal_fitter(fitter, path, *, expected_enabled=True):
         )
 
 
-def validate_resume_balmer_continuum_fitter(
-    fitter,
-    path,
-    args,
-    *,
-    redshift,
-):
-    """Require a resume bundle to match the current spectral-coverage BC policy."""
-    config = getattr(fitter, "config", None)
-    spectroscopy = getattr(config, "spectroscopy", None)
-    if spectroscopy is None:
-        spectra = []
-    elif isinstance(spectroscopy, (list, tuple)):
-        spectra = list(spectroscopy)
-    else:
-        spectra = [spectroscopy]
-
-    retained_rest = []
-    z = legacy.safe_float(redshift)
-    if np.isfinite(z) and z > -1.0:
-        for spectrum in spectra:
-            wave_obs = np.asarray(getattr(spectrum, "wave_obs", ()), dtype=float)
-            if wave_obs.size == 0:
-                continue
-            mask = getattr(spectrum, "mask", None)
-            if mask is None:
-                valid = np.ones(wave_obs.shape, dtype=bool)
-            else:
-                valid = np.asarray(mask, dtype=bool)
-                if valid.shape != wave_obs.shape:
-                    raise IncompatibleBalmerContinuumResumeError(
-                        f"Resume bundle {path} has a spectroscopy mask whose shape "
-                        "does not match its wavelength grid."
-                    )
-            valid &= np.isfinite(wave_obs)
-            retained_rest.append(wave_obs[valid] / (1.0 + z))
-
-    wavelength_rest = (
-        np.concatenate(retained_rest) if retained_rest else np.asarray([], dtype=float)
-    )
-    expected_enabled = balmer_continuum_enabled_for_coverage(
-        args,
-        wavelength_rest,
-    )
-    agn = getattr(config, "agn", None)
-    saved_enabled = bool(getattr(agn, "fit_balmer_continuum", False))
-    if saved_enabled != expected_enabled:
-        if wavelength_rest.size:
-            coverage = (
-                f"{np.min(wavelength_rest):.1f}--{np.max(wavelength_rest):.1f} Angstrom"
-            )
-        else:
-            coverage = "no retained valid rest-frame pixels"
+def validate_resume_balmer_continuum_fitter(fitter, path):
+    """Prevent combining posteriors with and without the Balmer continuum."""
+    if not fitter.config.agn.fit_balmer_continuum:
         raise IncompatibleBalmerContinuumResumeError(
-            f"Resume bundle {path} has fit_balmer_continuum={saved_enabled}, but "
-            f"the current coverage policy requires {expected_enabled} for {coverage}. "
-            "BC requires retained rest-frame coverage at or below 3000 Angstrom "
-            "and at or above 4000 Angstrom, and --no-fit-bc always disables it."
+            f"Resume bundle {path} was fitted without the Balmer continuum."
         )
 
 
@@ -3160,6 +3462,8 @@ def _base_result(rec, args, *, execution_mode, resumed_from_path=""):
                 getattr(args, "no_deredden", False)
             ),
             "joint_posterior_draw_source": str(execution_mode),
+            "stellar_escaping_uv_specific_rate_scale_gyr_inv": np.nan,
+            "stellar_to_nuclear_disk_uv_ratio_scale": np.nan,
         }
     )
     # Explicitly requested prediction options: the value used for this row and
@@ -3174,7 +3478,7 @@ def _base_result(rec, args, *, execution_mode, resumed_from_path=""):
     result.update(photometry_exclusion_columns(exclusion, suffix="_sampled"))
     result.update(empty_joint_chi2_summary())
     result.update(empty_spectral_component_fraction_summary())
-    result.update(empty_map_starts_columns(_map_start_count(args)))
+    result.update(empty_map_starts_columns())
     result.update(empty_psf_agn_fraction_summary())
     result.update(empty_band_component_fraction_summary())
     result.update(empty_host_2500_psf_summary())
@@ -3200,13 +3504,17 @@ def _base_result(rec, args, *, execution_mode, resumed_from_path=""):
     )
     result["_joint_psf_photometry_draws"] = None
     result["_joint_psf_photometry_provenance"] = None
+    # --fit-method laplace only: method, settings and Hessian diagnostic.
+    result.update(laplace_fit_columns(args))
     return result
 
 
 def _clear_compact_posterior_payloads(result):
     """Ensure a failed worker row cannot retain a partially built draw payload."""
+    result.pop("_nuts_selection_draws", None)
 
     result.update(empty_spectral_component_fraction_summary())
+    result.update(empty_band_component_fraction_summary())
     result["_psf_agn_fraction_draws"] = np.full(
         (PSF_AGN_FRACTION_DRAW_COUNT, len(PSF_AGN_FRACTION_BANDS)),
         np.nan,
@@ -3240,7 +3548,7 @@ def save_spectrum_figure(fitter, rec, fig_dir):
         / f"z{float(rec['z']):.3f}_{rec['sdss_name']}_spectrum.pdf"
     )
     fig_path.parent.mkdir(parents=True, exist_ok=True)
-    fig = fitter.plot_spectrum(show_plot=False, plot_residual=False)
+    fig = fitter.plot_spectrum(show_plot=False, plot_residual=True)
     if fig is None:
         raise RuntimeError("JAXSEDFit did not return a spectrum figure.")
     try:
@@ -3261,191 +3569,6 @@ def initialization_spectrum_figure_path(fig_dir, rec, stage):
     return Path(fig_dir) / f"{joint_saved_name(rec)}_init_{stage}_spectrum.pdf"
 
 
-DEFAULT_MAP_STARTS = 3
-MAP_START_SEED_STEP = 10
-MAP_STARTS_ALL_NONFINITE_MESSAGE = (
-    "every MAP start ended with a non-finite loss; start 0 was kept and the row is not a good fit"
-)
-# How many bundles of a --resume directory are read to learn the run's --map-starts.
-_RESUME_MAP_STARTS_PROBE = 20
-
-
-def _positive_map_starts(value):
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("--map-starts must be at least 1")
-    return number
-
-
-def _map_start_count(args):
-    """--map-starts of a run (DEFAULT_MAP_STARTS when not set)."""
-    value = getattr(args, "map_starts", None)
-    return DEFAULT_MAP_STARTS if value is None else int(value)
-
-
-def resume_map_starts(resume_dir):
-    """--map-starts recorded in the bundles of a --resume directory; 1 when none is recorded.
-
-    Runs made before several MAP starts became the default record no "map_starts", and
-    their MAP had one start, so a resume refits its fallback rows with one start too.
-    """
-    for path in sorted(Path(resume_dir).glob("*_samples.h5"))[:_RESUME_MAP_STARTS_PROBE]:
-        try:
-            record = read_hdf5_provenance(path)
-        except (OSError, ValueError):
-            continue
-        parsed = ((record or {}).get("module") or {}).get("parsed_args")
-        if not isinstance(parsed, dict):
-            continue
-        value = parsed.get("map_starts")
-        return int(value) if isinstance(value, int) and value >= 1 else 1
-    return 1
-
-
-def empty_map_starts_columns(n_starts):
-    """Catalog columns of the MAP starts, NaN-filled (single start, resumed or failed rows)."""
-    out = {"map_best_start": np.nan, "map_best_seed": np.nan, "map_all_starts_nonfinite": False}
-    out.update({f"map_loss_start{i}": np.nan for i in range(max(1, int(n_starts)))})
-    return out
-
-
-def _final_map_loss(map_result):
-    losses = np.asarray(map_result.get("losses", []), dtype=float).ravel()
-    return float(losses[-1]) if losses.size else np.nan
-
-
-def _jaxsedfit_core():
-    try:
-        import jaxsedfit.fitting.core as core
-    except ImportError:  # flat jaxsedfit package layout
-        import jaxsedfit.core as core
-    return core
-
-
-def reusing_svi_steps(updates):
-    """A drop-in for jaxsedfit's ``core._run_svi_steps`` that reuses one jit-compiled
-    SVI step per model between MAP starts (``updates`` maps model name to the step).
-
-    The model and the data are the same for every start; only the starting values and
-    the random key differ, and those enter through ``svi.init``, not the step.
-    """
-
-    def run_svi_steps(svi, rng_key, num_steps, *, progress_bar=False):
-        import jax
-        from numpyro.infer.svi import SVIRunResult
-
-        state = svi.init(rng_key)
-        name = svi.model.__name__
-        update = updates.get(name)
-        if update is None:
-            update = updates[name] = jax.jit(svi.update)
-        steps = range(int(num_steps))
-        if progress_bar:
-            from tqdm.auto import trange
-
-            steps = trange(int(num_steps))
-        losses = []
-        for _ in steps:
-            state, loss = update(state)
-            losses.append(loss)
-        losses = jax.numpy.stack(losses) if losses else jax.numpy.zeros((0,))
-        return SVIRunResult(svi.get_params(state), state, losses)
-
-    return run_svi_steps
-
-
-def enable_map_starts(fitter, seeds):
-    """Make ``fitter.fit_map`` run once per seed and keep the start with the lowest final loss.
-
-    The loss is the negative log posterior of the MAP optimization. A start with a
-    non-finite final loss (or no steps) is never preferred; when every start is
-    non-finite, start 0 is kept and ``all_nonfinite`` is set (the row is then marked
-    as failed by run_one_fit). Everything after the MAP uses the unchanged
-    ``inference.seed``. With plot_init, the starts run without plotting and the kept
-    start is run once more with plotting, so the initialization figures and the
-    ``init_*`` attributes describe the kept start.
-
-    This relies on private jaxsedfit internals: ``core._run_svi_steps`` (the SVI step
-    loop of every MAP stage, replaced during the starts), ``JAXSEDFit._reset_fit_state``
-    and ``JAXSEDFit._make_result``, and on ``fit``, ``fit_laplace`` and ``fit_nuts``
-    calling ``self.fit_map`` with keyword arguments. Checked against jaxsedfit 041f51f
-    (flat layout) and the package layout (``jaxsedfit.fitting.core``).
-    """
-    core = _jaxsedfit_core()
-    seeds = [int(seed) for seed in seeds]
-    single_fit_map = fitter.fit_map
-
-    def fit_map(*args, **kwargs):
-        inference = fitter.config.inference
-        plot_init = kwargs.pop("plot_init", None)
-        if plot_init is None:
-            output = getattr(fitter.config, "output", None)
-            plot_init = bool(getattr(inference, "plot_init", False) or getattr(output, "plot_init", False))
-        base_seed, original_steps, starts = inference.seed, core._run_svi_steps, []
-        core._run_svi_steps = reusing_svi_steps({})
-        try:
-            for seed in seeds:
-                inference.seed = seed
-                single_fit_map(*args, plot_init=False, **kwargs)
-                starts.append((seed, fitter.map_result))
-            final = np.asarray([_final_map_loss(r) for _, r in starts], dtype=float)
-            finite = np.isfinite(final)
-            best = int(np.argmin(np.where(finite, final, np.inf))) if finite.any() else 0
-            plotted = None
-            if plot_init:
-                inference.seed = seeds[best]
-                plotted = single_fit_map(*args, plot_init=True, **kwargs)
-        finally:
-            inference.seed, core._run_svi_steps = base_seed, original_steps
-        fitter.qvc_map_starts = {
-            "best_start": best,
-            "best_seed": seeds[best],
-            "all_nonfinite": not bool(finite.any()),
-            "starts": [
-                {
-                    "seed": seed,
-                    "loss": float(loss),
-                    "parameters": {k: float(v) for k, v in r["median"].items() if np.ndim(v) == 0},
-                }
-                for (seed, r), loss in zip(starts, final)
-            ],
-        }
-        if plotted is not None:
-            return plotted
-        fitter._reset_fit_state()
-        fitter.map_result = starts[best][1]
-        fitter.samples = {k: np.asarray(v)[None, ...] for k, v in starts[best][1]["median"].items()}
-        fitter.predictive = None
-        return fitter._make_result(method="map")
-
-    fitter.fit_map = fit_map
-
-
-def resolve_map_seeds(args):
-    """MAP start seeds of a run, or None for the single-start MAP.
-
-    --map-starts N gives the seeds --seed + 10 * i (3, 13, 23 for the defaults).
-    N = 1 returns None, so the fitter's own fit_map runs unchanged.
-    """
-    n_starts = _map_start_count(args)
-    if n_starts <= 1:
-        return None
-    seed = int(getattr(args, "seed", 3))
-    return [seed + MAP_START_SEED_STEP * i for i in range(n_starts)]
-
-
-def map_starts_columns(fitter, n_starts):
-    """Catalog columns of a several-start MAP: kept start and seed, each start's final loss."""
-    starts = fitter.qvc_map_starts
-    out = empty_map_starts_columns(max(int(n_starts), len(starts["starts"])))
-    out["map_best_start"] = starts["best_start"]
-    out["map_best_seed"] = starts["best_seed"]
-    out["map_all_starts_nonfinite"] = bool(starts["all_nonfinite"])
-    for index, start in enumerate(starts["starts"]):
-        out[f"map_loss_start{index}"] = start["loss"]
-    return out
-
-
 def fit_with_saved_initialization_plots(fitter, rec, args):
     """Run the fit with residual-free SED plots and saved MAP diagnostics."""
 
@@ -3464,7 +3587,7 @@ def fit_with_saved_initialization_plots(fitter, rec, args):
         # diagnostics. The batch runner must never honor that request: even an
         # unfamiliar future stage title remains non-interactive.
         call_kwargs["show"] = False
-        call_kwargs["plot_residual"] = False
+        call_kwargs["plot_residual"] = True
         call_kwargs["rest_frame"] = True
         if stage is None:
             return original_plot_sed(*call_args, **call_kwargs)
@@ -3487,7 +3610,7 @@ def fit_with_saved_initialization_plots(fitter, rec, args):
         )
         spectrum_figure = fitter.plot_spectrum(
             show_plot=False,
-            plot_residual=False,
+            plot_residual=True,
         )
         if spectrum_figure is None:
             raise RuntimeError(
@@ -3633,25 +3756,29 @@ def run_one_fit(
             args,
             aperture_diameter_arcsec=aperture_diameter_arcsec,
         )
+        uv_scale = getattr(config.galaxy, "stellar_escaping_uv_specific_rate_scale_gyr_inv", None)
+        result["stellar_escaping_uv_specific_rate_scale_gyr_inv"] = legacy.safe_float(uv_scale)
+        ratio_scale = getattr(config.galaxy, "stellar_to_nuclear_disk_uv_ratio_scale", None)
+        result["stellar_to_nuclear_disk_uv_ratio_scale"] = legacy.safe_float(ratio_scale)
         from jaxsedfit import JAXSEDFit
 
         fitter = JAXSEDFit(config)
-        map_seeds = resolve_map_seeds(args)
-        if map_seeds:
-            enable_map_starts(fitter, map_seeds)
         fit_result = fit_with_saved_initialization_plots(fitter, rec, args)
-        if map_seeds:
-            result.update(map_starts_columns(fitter, len(map_seeds)))
+        result.update(laplace_fit_columns(args, fitter))
+        if getattr(fitter, "map_result", None) or getattr(args, "fit_method", None) in ("optax", "optax+nuts", "laplace"):
+            result.update(map_starts_columns(fitter, args.output_dir, rec))
         prediction = predict_catalog_posterior(
             fitter,
             kind="plot",
         )
-        prediction = add_sdss_psf_host_fraction_prediction(prediction)
+        prediction = add_sdss_psf_host_fraction_prediction(
+            prediction, linearized=uses_laplace(args)
+        )
         m2500_samples = posterior_samples_for_m2500(
             fit_result.samples,
             prediction,
         )
-        derived_draws = estimate_joint_hubble_posterior_draws(
+        derived_draws = (linearized_hubble_draws if uses_laplace(args) else estimate_joint_hubble_posterior_draws)(
             m2500_samples,
             rec["z"],
             h0=config.galaxy.cosmology_h0,
@@ -3726,6 +3853,10 @@ def run_one_fit(
         )
         result["joint_posterior_draw_source"] = "fresh_fit"
         if _uses_nuts(config, getattr(fit_result, "method", None)):
+            result["_nuts_selection_draws"] = _nuts_selection_payload(
+                result, prediction, derived_draws, used_phot["filter_name"].tolist(),
+                rec["object_id"], args.seed,
+            )
             try:
                 result.update(
                     summarize_spectral_convergence(
@@ -3770,6 +3901,13 @@ def run_one_fit(
                 rec,
                 event_type=execution_mode,
                 source_path=resumed_from_path or None,
+                stellar_escaping_uv_specific_rate_scale_gyr_inv=uv_scale,
+                stellar_to_nuclear_disk_uv_ratio_scale=ratio_scale,
+                **(
+                    {"laplace_min_eigenvalue": result["laplace_hessian_min_eigenvalue"]}
+                    if uses_laplace(args)
+                    else {}
+                ),
             )
         result["sed_fig_path"] = (
             str(sed_figure_path(args.fig_dir, rec)) if args.save_fig else ""
@@ -3780,14 +3918,11 @@ def run_one_fit(
             else ""
         )
         result["fit_ok"] = True
-        if result.get("map_all_starts_nonfinite") is True:
-            # Start 0 was kept, but no start reached a finite loss: not a good fit.
-            result["fit_ok"] = False
-            result["error_message"] = MAP_STARTS_ALL_NONFINITE_MESSAGE
     except M2500ReconstructionError:
         raise
     except Exception as exc:
         _clear_compact_posterior_payloads(result)
+        result["map_all_starts_nonfinite"] = str(exc) == MAP_STARTS_ALL_NONFINITE_MESSAGE
         result["error_message"] = str(exc)
         if args.verbose:
             traceback.print_exc()
@@ -3840,13 +3975,15 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
         source_path,
         expected_enabled=bal_enabled_for_redshift(args, rec["z"]),
     )
-    validate_resume_balmer_continuum_fitter(
-        fitter,
-        source_path,
-        args,
-        redshift=rec["z"],
-    )
+    validate_resume_balmer_continuum_fitter(fitter, source_path)
     config = fitter.config
+    uv_scale = getattr(config.galaxy, "stellar_escaping_uv_specific_rate_scale_gyr_inv", None)
+    result["stellar_escaping_uv_specific_rate_scale_gyr_inv"] = legacy.safe_float(uv_scale)
+    ratio_scale = getattr(config.galaxy, "stellar_to_nuclear_disk_uv_ratio_scale", None)
+    result["stellar_to_nuclear_disk_uv_ratio_scale"] = legacy.safe_float(ratio_scale)
+    check_resume_fit_method(config, args, source_path)
+    if uses_laplace(args):
+        result["laplace_hessian_min_eigenvalue"] = saved_laplace_min_eigenvalue(source_path)
     saved_name = str(config.observation.object_id)
     expected_name = joint_saved_name(rec)
     if saved_name != expected_name:
@@ -3859,12 +3996,14 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
         fitter,
         kind="plot",
     )
-    prediction = add_sdss_psf_host_fraction_prediction(prediction)
+    prediction = add_sdss_psf_host_fraction_prediction(
+        prediction, linearized=uses_laplace(args)
+    )
     m2500_samples = posterior_samples_for_m2500(
         fitter.samples,
         prediction,
     )
-    derived_draws = estimate_joint_hubble_posterior_draws(
+    derived_draws = (linearized_hubble_draws if uses_laplace(args) else estimate_joint_hubble_posterior_draws)(
         m2500_samples,
         config.observation.redshift,
         h0=config.galaxy.cosmology_h0,
@@ -3941,6 +4080,10 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
     )
     result["joint_posterior_draw_source"] = "resume_bundle_reprocess"
     if _uses_nuts(config):
+        result["_nuts_selection_draws"] = _nuts_selection_payload(
+            result, prediction, derived_draws, config.photometry.filter_names,
+            rec["object_id"], args.seed,
+        )
         try:
             result.update(
                 summarize_spectral_convergence(
@@ -4029,6 +4172,13 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
                 event_type="resume",
                 source_path=source_path,
                 sampled_agn_options=sampled_options,
+                stellar_escaping_uv_specific_rate_scale_gyr_inv=uv_scale,
+                stellar_to_nuclear_disk_uv_ratio_scale=ratio_scale,
+                **(
+                    {"laplace_min_eigenvalue": result["laplace_hessian_min_eigenvalue"]}
+                    if uses_laplace(args)
+                    else {}
+                ),
             )
         )
     else:
@@ -4040,7 +4190,7 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
     if args.save_fig:
         sed_path = sed_figure_path(args.fig_dir, rec)
         sed_path.parent.mkdir(parents=True, exist_ok=True)
-        sed_fig = fitter.plot_sed(output_path=sed_path, show=False, plot_residual=False, rest_frame=True)
+        sed_fig = fitter.plot_sed(output_path=sed_path, show=False, plot_residual=True, rest_frame=True)
         if sed_fig is not None:
             plt.close(sed_fig)
         if not sed_path.is_file():
@@ -4080,6 +4230,7 @@ def run_hybrid_fit(rec, args):
         IncompatibleHostCaptureResumeError,
         IncompatibleBALResumeError,
         IncompatibleBalmerContinuumResumeError,
+        IncompatibleFitMethodResumeError,
         M2500ReconstructionError,
     ):
         raise
@@ -4202,6 +4353,8 @@ def build_records(args):
         # every strict, restartable local resume call. Ordinary hybrid resume
         # still prepares these inputs because it may fall back to a fresh fit.
         return records
+    if getattr(args, "spectrum_seeing_path", None):
+        add_spectrum_seeing(records, args.spectrum_seeing_path)
     phot = load_saved_sed_photometry(args.sed_photometry_path)
     grouped = (
         {str(key): value.to_dict(orient="records") for key, value in phot.groupby("source_id")}
@@ -4292,7 +4445,6 @@ def require_supported_agn_options(args):
 
 def run_fit(args):
     require_supported_agn_options(args)
-    require_reference_chi2_support()
     require_photometry_exclusion_support(args)
     records = build_records(args)
     if not records:
@@ -4341,9 +4493,16 @@ def run_fit(args):
             ),
             "dr16q_catalog": args.dr16q_fits,
             "prepared_resume_records": getattr(args, "resume_records_path", None),
+            **(
+                {"spectrum_seeing": args.spectrum_seeing_path}
+                if getattr(args, "spectrum_seeing_path", None)
+                else {}
+            ),
         },
         event_type="catalog_shard",
     )
+    if uses_laplace(args):
+        provenance["laplace"] = laplace_settings(args)
     validate_m2500_catalog_rows(rows)
     write_joint_fit_results_hdf5(args.fpath_out, rows, provenance=provenance)
     successful = sum(bool(row.get("fit_ok", False)) for row in rows)
@@ -4387,6 +4546,25 @@ def parse_args(argv=None):
             "plate/MJD/fiber and spectrum redshift for every selected object. "
             "When supplied, these values replace the DR16Q spectrum match."
         ),
+    )
+    parser.add_argument(
+        "--spectrum-seeing-path",
+        default=default_spectrum_seeing_path(),
+        help=(
+            "CSV or FITS file with the seeing FWHM of each spectrum (columns "
+            "object_id, plate, mjd, seeing_fwhm in arcsec). Default: "
+            f"{SPECTRUM_SEEING_FILE} in QVC_DATA_DIR. The fit stops if the file is "
+            "missing, or if a selected object is missing, has no positive value or "
+            "is listed with another plate or MJD. Resumed bundles keep the seeing "
+            "they were fitted with; fresh fallback fits use this file."
+        ),
+    )
+    parser.add_argument(
+        "--no-spectrum-seeing",
+        dest="spectrum_seeing_path",
+        action="store_const",
+        const=None,
+        help="Set no spectrum seeing. Only for objects outside the parent sample, such as the demo.",
     )
     parser.add_argument("--output-dir", default="results/jaxsedfit_joint")
     parser.add_argument("--fig-dir", default="plots/jaxsedfit_joint")
@@ -4448,7 +4626,15 @@ def parse_args(argv=None):
     parser.add_argument("--skip", type=int)
     parser.add_argument("--filter_sdss_name", nargs="+")
     parser.add_argument("--filter_object_id", nargs="+")
-    parser.add_argument("--fit-method", choices=("optax", "nuts", "optax+nuts"), default="optax+nuts")
+    parser.add_argument(
+        "--fit-method",
+        choices=("optax", "nuts", "optax+nuts", "laplace"),
+        default="optax+nuts",
+        help=(
+            "optax = MAP only; laplace = the same MAP, then --nuts-samples draws from "
+            "jaxsedfit's Laplace approximation (exact Hessian; no R-hat)."
+        ),
+    )
     parser.add_argument("--dsps-ssp-fn", default="data/ssp_data_continuum_fsps_v3.2_lgmet_age.h5")
     parser.add_argument("--wave-min", type=float, default=1250.0)
     parser.add_argument("--wave-max", type=float, default=8000.0)
@@ -4467,6 +4653,16 @@ def parse_args(argv=None):
             "(default: %(default)s)."
         ),
     )
+    parser.add_argument(
+        "--xla-memory-saving",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help=(
+            "Require the memory-saving XLA flag (--xla_disable_hlo_passes=simplify-while-loops), "
+            "which qvc.spectra.fit_spectra adds at import when QVC_XLA_MEMORY_SAVING=1 is set "
+            "before Python starts; refuse to run when it is not active. Absent: no check."
+        ),
+    )
     parser.add_argument("--spectrum-scale-prior-sigma-dex", type=float, default=0.1)
     parser.add_argument("--line-flux-scale-mjy", type=float, default=0.1)
     parser.add_argument("--optax-steps", type=int, default=4000)
@@ -4474,21 +4670,19 @@ def parse_args(argv=None):
     parser.add_argument("--nuts-warmup", type=int, default=250)
     parser.add_argument("--nuts-samples", type=int, default=250)
     parser.add_argument("--nuts-chains", type=int, default=1)
-    parser.add_argument("--nuts-target-accept", type=float, default=0.9)
-    parser.add_argument("--dense-mass", choices=("blocks", "true", "false"), default="blocks")
-    parser.add_argument("--seed", type=int, default=3)
     parser.add_argument(
-        "--map-starts",
-        type=_positive_map_starts,
-        default=None,
-        help=(
-            "Number of MAP starts, with seeds --seed, --seed+10, --seed+20, ...; the start "
-            "with the lowest final loss is kept and everything after the MAP (NUTS, "
-            "prediction) starts from it. 1 = the single-start MAP used before. Default: "
-            f"{DEFAULT_MAP_STARTS} (seeds 3, 13, 23 with the default --seed); with --resume, "
-            "the value the resumed bundles record, or 1 for runs made before this option."
-        ),
+        "--nuts-target-accept",
+        type=float,
+        default=0.8,
+        help="NUTS target acceptance probability (default: %(default)s).",
     )
+    parser.add_argument(
+        "--dense-mass",
+        choices=("blocks", "true", "false"),
+        default="blocks",
+        help="Adapted mass-matrix structure; jaxsedfit uses it only for NUTS without a MAP start.",
+    )
+    parser.add_argument("--seed", type=int, default=3)
     parser.add_argument("--nproc", type=int, default=1)
     parser.add_argument("--no-deredden", action="store_true")
     parser.add_argument("--progress", action="store_true")
@@ -4524,7 +4718,6 @@ def parse_args(argv=None):
     parser.set_defaults(
         fit_lines=True,
         fit_fe=True,
-        fit_bc=True,
         fit_bal=True,
         save_fig=True,
         save_jaxsedfit_samples=True,
@@ -4617,7 +4810,6 @@ def parse_args(argv=None):
     )
     parser.add_argument("--no-fit-lines", dest="fit_lines", action="store_false")
     parser.add_argument("--no-fit-fe", dest="fit_fe", action="store_false")
-    parser.add_argument("--no-fit-bc", dest="fit_bc", action="store_false")
     parser.add_argument("--no-save-fig", dest="save_fig", action="store_false")
     parser.add_argument("--no-save-jaxsedfit-samples", dest="save_jaxsedfit_samples", action="store_false")
     args = parser.parse_args(argv)
@@ -4659,9 +4851,6 @@ def parse_args(argv=None):
                     f"{resume_records_path}"
                 )
             args.resume_records_path = str(resume_records_path)
-        if args.map_starts is None:
-            args.map_starts = resume_map_starts(resume_dir)
-            print(f"--resume: fallback fits use --map-starts {args.map_starts} (from the resumed run)")
     elif (
         args.resume_only
         or args.allow_unannotated_resume_bundle
@@ -4672,8 +4861,6 @@ def parse_args(argv=None):
             "--resume-only, --allow-unannotated-resume-bundle, "
             "--resume-records-path and --resume-compare-catalog require --resume."
         )
-    if args.map_starts is None:
-        args.map_starts = DEFAULT_MAP_STARTS
     if not args.drop_sub_lyman_photometry and (
         args.sub_lyman_rest_wavelength is not None or args.sub_lyman_max_fraction is not None
     ):
@@ -4693,6 +4880,22 @@ def parse_args(argv=None):
     return args
 
 
+def require_xla_memory_saving():
+    """--xla-memory-saving: check that the memory-saving flag reached XLA_FLAGS at import.
+
+    The flag must be requested with QVC_XLA_MEMORY_SAVING=1 before Python starts;
+    qvc.spectra.fit_spectra then adds it when it sets XLA_FLAGS, before JAX starts.
+    """
+
+    flags = os.environ.get("XLA_FLAGS", "").split()
+    if legacy.XLA_MEMORY_SAVING_FLAG not in flags:
+        raise SystemExit(
+            "--xla-memory-saving: the memory-saving XLA flag is not active; start Python "
+            f"with {legacy.XLA_MEMORY_SAVING_ENV}=1 (setting it later has no effect)."
+        )
+    return " ".join(flags)
+
+
 def main():
     args = parse_args()
     Path(args.output_dir).mkdir(parents=True, exist_ok=True)
@@ -4700,6 +4903,8 @@ def main():
     if args.mode == "download":
         legacy.run_download(args)
     else:
+        if getattr(args, "xla_memory_saving", False):
+            require_xla_memory_saving()
         run_fit(args)
 
 

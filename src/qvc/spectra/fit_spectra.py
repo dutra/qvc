@@ -47,7 +47,28 @@ except ValueError:
     print(f"Invalid NUM_CORES value '{num_cores}', falling back to os.cpu_count().")
     num_cores = os.cpu_count() or 1
 
-os.environ["XLA_FLAGS"] = f"--xla_force_host_platform_device_count={num_cores}"
+# Opt-in memory-saving XLA setting: QVC_XLA_MEMORY_SAVING=1 must be set before Python
+# starts (the JAX backend is initialized during these imports, so a later change of
+# XLA_FLAGS does not reach XLA). Unset (the default), XLA_FLAGS is set exactly as before.
+XLA_MEMORY_SAVING_ENV = "QVC_XLA_MEMORY_SAVING"
+XLA_MEMORY_SAVING_FLAG = "--xla_disable_hlo_passes=simplify-while-loops"
+
+
+def xla_flags_for(num_cores, environ):
+    """XLA_FLAGS this module sets at import."""
+    device_flag = f"--xla_force_host_platform_device_count={num_cores}"
+    if environ.get(XLA_MEMORY_SAVING_ENV, "") != "1":
+        return device_flag
+    # Keep the caller's other flags; replace any device-count flag; add the memory flag once.
+    kept = [
+        flag
+        for flag in environ.get("XLA_FLAGS", "").split()
+        if not flag.startswith("--xla_force_host_platform_device_count=") and flag != XLA_MEMORY_SAVING_FLAG
+    ]
+    return " ".join([*kept, device_flag, XLA_MEMORY_SAVING_FLAG])
+
+
+os.environ["XLA_FLAGS"] = xla_flags_for(num_cores, os.environ)
 os.environ["JAX_PLATFORM_NAME"] = "cpu"
 
 from qvc.hubble.hubble_utils import match_radec, resolve_qvc_data_path
@@ -76,62 +97,31 @@ try:
         build_tied_line_meta_from_linelist,
         reconstruct_posterior_components,
     )
-except ImportError as exc:
-    # jaxqsofit not installed, or an installed jaxqsofit that needs the flat jaxsedfit layout, which
-    # jaxsedfit removed in its package layout (upstream #182): use jaxsedfit's own spectral modules.
-    import importlib.util as _importlib_util
-
-    _jaxsedfit_package_layout = _importlib_util.find_spec("jaxsedfit.spectral_config") is None
-    if exc.name != "jaxqsofit" and not _jaxsedfit_package_layout:
-        raise
-    if not _jaxsedfit_package_layout:
-        from jaxsedfit.spectral_config import (
-            BALConfig,
-            ContinuumConfig,
-            FitConfig,
-            HostConfig,
-            InferenceConfig,
-            LineConfig,
-            Observation,
-            OutputConfig,
-            PreprocessingConfig,
-            PSFPhotometryData,
-            PriorConfig,
-            SpectroscopyData,
-        )
-        from jaxsedfit.spectral_custom_components import normalize_custom_line_components
-        from jaxsedfit.spectral_model import (
-            _broad_line_mask,
-            _evaluate_custom_line_component_jax,
-            _extract_line_table_from_prior_config,
-            _many_gauss_lnlam,
-            build_tied_line_meta_from_linelist,
-            reconstruct_posterior_components,
-        )
-    else:
-        from jaxsedfit.spectral.config import (
-            BALConfig,
-            ContinuumConfig,
-            FitConfig,
-            HostConfig,
-            InferenceConfig,
-            LineConfig,
-            Observation,
-            OutputConfig,
-            PreprocessingConfig,
-            PSFPhotometryData,
-            PriorConfig,
-            SpectroscopyData,
-        )
-        from jaxsedfit.spectral.custom_components import normalize_custom_line_components
-        from jaxsedfit.spectral.model import (
-            _broad_line_mask,
-            _evaluate_custom_line_component_jax,
-            _extract_line_table_from_prior_config,
-            _many_gauss_lnlam,
-            build_tied_line_meta_from_linelist,
-            reconstruct_posterior_components,
-        )
+except ImportError:
+    # Joint fits use the packaged spectral modules when standalone jaxqsofit is absent.
+    from jaxsedfit.spectral.config import (
+        BALConfig,
+        ContinuumConfig,
+        FitConfig,
+        HostConfig,
+        InferenceConfig,
+        LineConfig,
+        Observation,
+        OutputConfig,
+        PreprocessingConfig,
+        PSFPhotometryData,
+        PriorConfig,
+        SpectroscopyData,
+    )
+    from jaxsedfit.spectral.custom_components import normalize_custom_line_components
+    from jaxsedfit.spectral.model import (
+        _broad_line_mask,
+        _evaluate_custom_line_component_jax,
+        _extract_line_table_from_prior_config,
+        _many_gauss_lnlam,
+        build_tied_line_meta_from_linelist,
+        reconstruct_posterior_components,
+    )
 
     class JAXQSOFit:
         """Fail clearly if the retired standalone spectral workflow is invoked."""
@@ -735,12 +725,6 @@ def effective_fit_bal_flag(z):
     return bool(np.isfinite(z) and z > 2.0)
 
 
-def effective_fit_bc_flag(z, requested=True):
-    """Disable Balmer-continuum fitting for high-redshift spectra."""
-    z = safe_float(z)
-    return bool(requested) and (not np.isfinite(z) or z <= 1.5)
-
-
 def estimate_m2500_from_model(q):
     """Estimate reddened and intrinsic apparent mags at rest-frame 2500A from PL draws."""
     if not hasattr(q, "numpyro_samples") or q.numpyro_samples is None:
@@ -1153,7 +1137,6 @@ def compute_derived_results(result, q, args):
     """
     # result["best"] = True
     # result["decomp_host"] = bool(args.decompose_host)
-    # result["BC"] = bool(args.fit_bc)
     # result["poly"] = bool(args.fit_poly)
     # result["npca_qso"] = 10 if args.decompose_host else -1
 
@@ -1736,10 +1719,8 @@ def run_one_fit(rec, args):
         fit_name = f"z{rec['z']:.3f}_{rec['sdss_name']}"
         prior_config = build_default_prior_config(flux, redshift=float(rec["z"]))
         decompose_host_eff = effective_decompose_host_flag(rec["z"], requested=args.decompose_host)
-        fit_bc_eff = effective_fit_bc_flag(rec["z"], requested=args.fit_bc)
         fit_bal_eff = effective_fit_bal_flag(rec["z"])
         result["decompose_host_effective"] = bool(decompose_host_eff)
-        result["fit_bc_effective"] = bool(fit_bc_eff)
         result["fit_bal_effective"] = bool(fit_bal_eff)
         psf_bands_all, psf_mags_all, psf_mag_errs_all = build_psf_photometry_inputs(rec)
         result["bands_used"] = "".join(psf_bands_all)
@@ -1770,6 +1751,8 @@ def run_one_fit(rec, args):
                 plot_diagnostics=args.plot_mcmc_diagnostics,
                 diagnostics_kwargs={"save_fig_path": args.fig_dir},
             )
+            continuum = getattr(getattr(q, "config", None), "continuum", None)
+            result["fit_bc_effective"] = getattr(continuum, "fit_balmer_continuum", np.nan)
             if len(psf_bands_all) > 0 and not bool(getattr(q, "use_psf_phot", False)):
                 raise RuntimeError(
                     f"Saved samples for {fit_name} were fit without PSF photometry, "
@@ -1807,7 +1790,6 @@ def run_one_fit(rec, args):
                 continuum=ContinuumConfig(
                     fit_power_law=args.fit_pl,
                     fit_feii=args.fit_fe,
-                    fit_balmer_continuum=fit_bc_eff,
                     fit_polynomial_tilt=args.fit_poly,
                     fit_reddening=True,
                 ),
@@ -1840,6 +1822,7 @@ def run_one_fit(rec, args):
                 ),
                 prior_config=prior_config_for_fit_config(prior_config),
             )
+            result["fit_bc_effective"] = bool(config.continuum.fit_balmer_continuum)
             q = JAXQSOFit(config)
             fit_result = q.fit(
                 verbose=args.verbose,
@@ -1991,10 +1974,6 @@ def parse_args():
     p.add_argument("--fit-fe", dest="fit_fe", action="store_true")
     p.add_argument("--no-fit-fe", dest="fit_fe", action="store_false")
 
-    p.set_defaults(fit_bc=True)
-    p.add_argument("--fit-bc", dest="fit_bc", action="store_true")
-    p.add_argument("--no-fit-bc", dest="fit_bc", action="store_false")
-
     p.set_defaults(fit_poly=True)
     p.add_argument("--fit-poly", dest="fit_poly", action="store_true")
     p.add_argument("--no-fit-poly", dest="fit_poly", action="store_false")
@@ -2009,7 +1988,7 @@ def parse_args():
     
 
     p.add_argument("--nproc", type=int, default=1, help="Use spawn multiprocessing when nproc > 1.")
-    p.add_argument("--plot-residual", dest="plot_residual", action="store_true", default=False, help="Plot residuals in fit figures.")
+    p.add_argument("--plot-residual", dest="plot_residual", action=argparse.BooleanOptionalAction, default=True, help="Plot residual panels in fit figures (default on; --no-plot-residual turns them off).")
     p.add_argument("--plot_mcmc_diagnostics", action="store_true", default=False, help="Plot trace/corner MCMC diagnostics when posterior samples are available.")
     p.set_defaults(save_fig=True)
     p.add_argument("--save-fig", dest="save_fig", action="store_true")

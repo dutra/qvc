@@ -13,6 +13,7 @@ from tqdm import tqdm
 from qvc.hubble.hubble_utils import populate_sdss_fields
 from qvc.hubble.hubble_utils import resolve_qvc_data_path
 from qvc.provenance import build_run_record
+from qvc.spectra import selection_draws
 from qvc.spectra.catalog_hdf5 import (
     JOINT_PSF_PHOTOMETRY_BANDS,
     JOINT_PSF_PHOTOMETRY_DRAW_COUNT,
@@ -343,6 +344,9 @@ def deduplicate_h5_catalog(catalog, keys):
             catalog.joint_posterior_source_draw_count[keep]
         ),
         joint_posterior_selection_seed=catalog.joint_posterior_selection_seed,
+        nuts_selection_draws=(
+            None if catalog.nuts_selection_draws is None else catalog.nuts_selection_draws[keep]
+        ),
         joint_psf_photometry_draws=catalog.joint_psf_photometry_draws[keep],
         joint_psf_photometry_bands=catalog.joint_psf_photometry_bands,
         joint_psf_photometry_provenance=(
@@ -361,6 +365,7 @@ def load_and_merge_h5(file_list, expected_n=None, dedup_keys=None):
     joint_counts = []
     joint_indices = []
     joint_source_counts = []
+    nuts_draws = []
     joint_psf_photometry = []
     joint_psf_photometry_provenance_records = []
     selection_seed = None
@@ -414,6 +419,7 @@ def load_and_merge_h5(file_list, expected_n=None, dedup_keys=None):
         joint_counts.append(catalog.joint_posterior_valid_count)
         joint_indices.append(catalog.joint_posterior_index)
         joint_source_counts.append(catalog.joint_posterior_source_draw_count)
+        nuts_draws.append(catalog.nuts_selection_draws)
         if catalog.joint_psf_photometry_draws is None:
             raise ValueError(f"Required joint PSF photometry is absent in {path}.")
         if catalog.joint_psf_photometry_bands != JOINT_PSF_PHOTOMETRY_BANDS:
@@ -505,6 +511,7 @@ def load_and_merge_h5(file_list, expected_n=None, dedup_keys=None):
             joint_posterior_index=joint_index_array,
             joint_posterior_source_draw_count=joint_source_count_array,
             joint_posterior_selection_seed=selection_seed,
+            nuts_selection_draws=selection_draws.combine(nuts_draws, joint_source_counts),
             joint_psf_photometry_draws=joint_psf_photometry_array,
             joint_psf_photometry_bands=JOINT_PSF_PHOTOMETRY_BANDS,
             joint_psf_photometry_provenance=(
@@ -550,6 +557,7 @@ def enrich_h5_catalog_rows(catalog, enrichment):
             catalog.joint_posterior_source_draw_count
         ),
         joint_posterior_selection_seed=catalog.joint_posterior_selection_seed,
+        nuts_selection_draws=catalog.nuts_selection_draws,
         joint_psf_photometry_draws=catalog.joint_psf_photometry_draws,
         joint_psf_photometry_bands=catalog.joint_psf_photometry_bands,
         joint_psf_photometry_provenance=(
@@ -910,6 +918,7 @@ def main():
             joint_posterior_selection_seed=(
                 merged_catalog.joint_posterior_selection_seed
             ),
+            nuts_selection_draws=merged_catalog.nuts_selection_draws,
             joint_psf_photometry_draws=(
                 merged_catalog.joint_psf_photometry_draws
             ),

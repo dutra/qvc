@@ -142,6 +142,7 @@ def _fresh_workspace(tmp_path, csv_text="object_id\n1\n2\n"):
     (data_dir / "jul14_master_input_file_chisqgt20_bandwagon_photometry.csv").write_text(
         "object_id\n", encoding="utf-8"
     )
+    (data_dir / "qvc_seeing_master.fits").write_bytes(b"")
 
     fake_bin = root / "fake-bin"
     fake_bin.mkdir()
@@ -316,20 +317,6 @@ def test_sfitspectra_forwards_fit_bal_to_joint_backend(tmp_path):
     assert 'export RESUME_RUN_NAME="old_BAL"' in source
 
 
-def test_sfitspectra_forwards_map_starts_only_when_given(tmp_path):
-    root, script_path, csv_path, _, env = _fresh_workspace(tmp_path)
-
-    result = _run_fresh(
-        root, script_path, env, "--chisq-csv", str(csv_path), "--description", "starts", "--map-starts", "1",
-    )
-
-    assert result.returncode == 0, result.stderr
-    generated = next((root / "hpc_scripts/submit/jaxqsofit").glob("submit_*.sbatch"))
-    source = generated.read_text(encoding="utf-8")
-    assert 'export MAP_STARTS="1"' in source
-    assert 'cmd.extend(["--map-starts", map_starts])' in source
-
-
 def test_sfitspectra_leaves_map_starts_to_the_fitter_by_default(tmp_path):
     root, script_path, csv_path, _, env = _fresh_workspace(tmp_path)
 
@@ -337,23 +324,7 @@ def test_sfitspectra_leaves_map_starts_to_the_fitter_by_default(tmp_path):
 
     assert result.returncode == 0, result.stderr
     generated = next((root / "hpc_scripts/submit/jaxqsofit").glob("submit_*.sbatch"))
-    assert 'export MAP_STARTS=""' in generated.read_text(encoding="utf-8")
-
-
-@pytest.mark.parametrize(
-    ("extra_args", "error_text"),
-    [
-        (("--map-starts", "0"), "--map-starts must be at least 1"),
-        (("--fit-script", "fit_spectra.py", "--map-starts", "2"), "--map-starts is supported only"),
-    ],
-)
-def test_sfitspectra_rejects_bad_map_starts(tmp_path, extra_args, error_text):
-    root, script_path, csv_path, _, env = _fresh_workspace(tmp_path)
-
-    result = _run_fresh(root, script_path, env, "--chisq-csv", str(csv_path), "--description", "x", *extra_args)
-
-    assert result.returncode != 0
-    assert error_text in result.stderr
+    assert "MAP_STARTS" not in generated.read_text(encoding="utf-8")
 
 
 def test_sfitspectra_rejects_fit_bal_with_standalone_backend(tmp_path):
@@ -573,7 +544,6 @@ def test_sfitspectra_retry_requires_original_artifacts_and_sufficient_cpus(tmp_p
         ("--resume", ""),
         ("--fit-script", "fit_spectra.py"),
         ("--fit-bal",),
-        ("--map-starts", "1"),
         ("--line-extrapolation-anchor", "continuum_ew"),
         ("--line-extrapolation-ew-scope", "all"),
         ("--narrow-line-extrapolation", "optical_only"),
@@ -698,7 +668,7 @@ def test_sfitspectra_rejects_line_extrapolation_anchor_with_standalone_backend(t
 @pytest.mark.parametrize(
     "extra, expected",
     [
-        ((), ("500", "500", "1")),
+        ((), ("500", "500", "4")),
         (("--nuts-warmup", "800", "--nuts-samples", "300", "--nuts-chains", "4"), ("800", "300", "4")),
     ],
 )
@@ -724,6 +694,22 @@ def test_sfitspectra_rejects_invalid_nuts_settings(tmp_path, bad):
     assert result.returncode == 2
     assert "expected a positive integer" in result.stderr
     assert _sbatch_calls(calls_path) == []
+
+
+def test_sfitspectra_passes_the_seeing_file_and_refuses_without_it(tmp_path, monkeypatch):
+    root, script_path, csv_path, calls_path, env = _fresh_workspace(tmp_path)
+    args = ("--chisq-csv", str(csv_path), "--description", "seeing")
+    result = _run_fresh(root, script_path, env, *args)
+    assert result.returncode == 0, result.stderr
+    generated = next((root / "hpc_scripts/submit/jaxqsofit").glob("submit_*.sbatch"))
+    assert "--spectrum-seeing-path data/qvc_seeing_master.fits" in generated.read_text(encoding="utf-8")
+
+    calls_path.unlink()
+    (root / "data/qvc_seeing_master.fits").unlink()
+    result = _run_fresh(root, script_path, env, *args)
+    assert result.returncode != 0
+    assert "Spectrum seeing file not found" in result.stderr
+    assert not calls_path.exists()
 
 
 def test_sfitspectra_settings_block_is_unchanged():
@@ -893,6 +879,16 @@ def test_sfitspectra_spectrum_selection_and_cache_dir_default_unchanged(tmp_path
                 "sdss_spectrum_selection_frozen_path"):
         assert inputs[key] is None
     assert not list((root / "hpc_scripts/submit/jaxqsofit").glob("*_sdss_spectrum_selection*"))
+
+
+def test_sfitspectra_job_puts_the_generating_repository_src_first_on_pythonpath(tmp_path):
+    root, script_path, csv_path, _, env = _fresh_workspace(tmp_path)
+    result = _run_fresh(root, script_path, env, "--chisq-csv", str(csv_path), "--description", "pp")
+    assert result.returncode == 0, result.stderr
+    lines = _only_sbatch(root).read_text().splitlines()
+    expected = f'export PYTHONPATH="{root.resolve() / "src"}${{PYTHONPATH:+:$PYTHONPATH}}"'
+    assert lines.count(expected) == 1
+    assert lines.index(expected) < lines.index('"$PYTHON_BIN" - <<\'PY\'')
 
 
 def test_sfitspectra_forwards_a_frozen_spectrum_selection_and_cache_dir(tmp_path, monkeypatch):
@@ -1405,3 +1401,16 @@ def test_sfitspectra_fitter_import_leaves_the_sbatch_environment_unchanged(tmp_p
                         "--sed-photometry-path", "data/phot.csv")
     assert result.returncode == 0, result.stderr
     assert json.loads(env_dump.read_text()) == {"XLA_FLAGS": None, "JAX_PLATFORM_NAME": None, "NUM_CORES": None}
+
+
+@pytest.mark.parametrize("extra, chains", [([], 4), (["--nuts-chains", "1"], 1)])
+def test_production_chain_resources(tmp_path, extra, chains):
+    root, script_path, csv_path, _, env = _fresh_workspace(tmp_path)
+    result = _run_fresh(root, script_path, env, "--chisq-csv", str(csv_path),
+                        "--description", "prod", *extra)
+    assert result.returncode == 0, result.stderr
+    script = _only_sbatch(root).read_text()
+    assert "#SBATCH --ntasks=1" in script
+    assert f"#SBATCH --cpus-per-task={chains}" in script
+    assert f'export NUTS_CHAINS="{chains}"' in script
+    assert "export CHUNK_SIZE=1" in script
