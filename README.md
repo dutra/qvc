@@ -267,6 +267,23 @@ container. Their defaults are 100 optimization steps, 100 warmup steps, and
 For another object, supply its input data and set `DEMO_OBJECT_ID` and
 `QVC_SED_PHOTOMETRY_PATH` to that object's saved broadband table.
 
+### Spectral and photometric fit quality
+
+For each draw the joint wrapper records the sum of squared residuals divided
+by their fitted variances. The spectrum uses the Student t scale including
+jitter. The SED uses the fitted band errors for detected bands only. Masked
+measurements and upper limits do not contribute. Each `*_reduced_chi2`
+is the sum divided by the valid count, without a parameter-count correction.
+The joint value uses the two sums divided by the two counts added together.
+Catalogs report each statistic's median across draws.
+
+The row marker `chi2_definition=fitted_sigma_v1` identifies these diagnostics.
+Some older catalogs used the same column names for fixed-floor values. They
+remain usable without chi-square cuts. To use those cuts, re-predict the
+original bundles with the updated wrapper and JAXSEDFit, using `--resume`
+and `--resume-only`. Re-export any minimal Hubble inputs. Existing numerical
+thresholds have not been recalibrated for the fitted scales.
+
 ### Hubble Diagram Fitting
 
 Resumes the saved fiducial and restricted Hubble posterior checkpoints and regenerates the comparison outputs and plots.

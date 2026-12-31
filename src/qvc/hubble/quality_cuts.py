@@ -26,7 +26,9 @@ WARNING. The combined host fraction and A2500 cut is NOT reliable on the real
 sample. Omega_m rises far more than in any mock, also after the correction, and
 the cause is not established. Do not quote its corrected Omega_m as a result.
 
-Limits tested on 26 Dec 2026 with 1,858 AGNs. Neither chi-square limit is a default.
+Historical limits tested on 26 Dec 2026 with 1,858 AGNs. The historical
+SED statistic used fixed floors. These limits require reassessment for fitted
+scales. Neither chi-square limit is a default.
 
 usable      LOO chi-square <= 1.1 and SED chi-square <= 5.
 not usable  LOO chi-square <= 1 and SED chi-square <= 1.5.
@@ -54,6 +56,8 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.optimize import minimize
 from scipy.special import expit, log_expit, softmax
+
+from qvc.spectra.chi2 import require_fitted_chi2
 
 from qvc.hubble.conditional_population import population_moments
 from qvc.hubble.host_cut import condition_packed, fit_gate
@@ -96,7 +100,9 @@ def fit_quality_cuts(table, loo_max=None, sed_max=None):
     Resolve missing chi-square values before requesting either extra limit.
     """
     cuts = [Cut("magnitudes", magnitude_quality(table).passed)]
-    for column, limit, kind in (("sed_reduced_chi2_ref", sed_max, "independent"),
+    if sed_max is not None:
+        require_fitted_chi2(table)
+    for column, limit, kind in (("sed_reduced_chi2", sed_max, "independent"),
                                 ("loo_chi2_eff", loo_max, "light_curve")):
         if limit is None:
             continue

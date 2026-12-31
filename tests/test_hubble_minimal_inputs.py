@@ -18,7 +18,7 @@ from qvc.hubble.minimal_inputs import (
 )
 
 
-STRING_FIELDS = {"object_id", "sdss_name", "fit_backend", "psd_bpl_ref_band"}
+STRING_FIELDS = {"chi2_definition", "object_id", "sdss_name", "fit_backend", "psd_bpl_ref_band"}
 BOOL_FIELDS = {"fit_ok", "psd_ls_valid", "psd_ls_fixed_valid"}
 
 
@@ -31,6 +31,8 @@ def _write_field(group, name, values):
 
 def _source_values(name, ids):
     size = len(ids)
+    if name == "chi2_definition":
+        return ["fitted_sigma_v1"] * size
     if name == "object_id":
         return ids
     if name == "sdss_name":
@@ -155,3 +157,18 @@ def test_previous_minimal_spectra_format_is_rejected(tmp_path):
         del handle["catalog/" + NOISE_MODEL_FIELD]
     with pytest.raises(ValueError, match="Re-export"):
         read_minimal_spectra_hdf5(output)
+
+def test_archived_v2_can_be_loaded_without_certifying_old_chi2(tmp_path):
+    light, spectra = _write_sources(tmp_path)
+    output = tmp_path / "minimal_spectra.h5"
+    export_minimal_hubble_inputs(light, spectra, tmp_path / "l.h5", output)
+    with h5py.File(output, "r+") as handle:
+        handle.attrs[FORMAT_ATTR] = "qvc_hubble_paper_spectra_v2"
+        manifest = json.loads(handle.attrs[MANIFEST_ATTR])
+        manifest[manifest.index("chi2_definition")] = "reference_spectrum_floor"
+        handle.attrs[MANIFEST_ATTR] = json.dumps(manifest)
+        del handle["catalog/chi2_definition"]
+        handle["catalog/reference_spectrum_floor"] = np.full(2, 0.08)
+    frame = read_minimal_spectra_hdf5(output)
+    assert "chi2_definition" not in frame
+    assert len(frame) == 2

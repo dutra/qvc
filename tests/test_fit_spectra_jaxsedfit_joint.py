@@ -308,11 +308,6 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     assert config.spectroscopy.resolving_power == pytest.approx(2000.0)
     assert config.spectroscopy.aperture_diameter_arcsec == pytest.approx(2.0)
     assert config.spectroscopy.psf_fwhm_arcsec is None
-    if joint.reference_chi2_supported():
-        assert config.likelihood.reference_spectrum_floor == pytest.approx(0.08)
-    else:
-        assert joint._ALLOW_MISSING_REFERENCE_CHI2
-        assert not hasattr(config.likelihood, "reference_spectrum_floor")
     assert config.agn.fit_lines is True
     assert config.agn.tied_lines is True
     assert config.agn.fit_feii is False
@@ -1232,14 +1227,7 @@ def _component_prediction(filter_names):
         "uv_slope": np.zeros(4),
         "pl_cutoff": np.full(4, 100_000.0),
     }
-    prediction.update(
-        {
-            name: np.array([float(index), float(index + 2)])
-            for index, name in enumerate(
-                joint.JOINT_CHI2_SITES + joint.REFERENCE_CHI2_SITES
-            )
-        }
-    )
+    prediction.update(_chi2_prediction())
     prediction.update(_spectral_fraction_prediction())
     return prediction
 
@@ -1577,7 +1565,7 @@ def test_joint_summaries_have_stable_native_schema():
     for band in "ugriz":
         assert fractions[f"f_AGN_psf_{band}"] == pytest.approx(0.7)
         assert fractions[f"f_AGN_psf_{band}_err"] == pytest.approx(0.0)
-    for name in joint.JOINT_CHI2_SITES + joint.REFERENCE_CHI2_SITES:
+    for name in joint.JOINT_CHI2_SITES:
         assert name in chi2
         assert f"{name}_err" in chi2
     assert host_2500["f_host_2500_psf"] == pytest.approx(0.35)
@@ -1995,9 +1983,6 @@ def test_resume_validation_rejects_missing_spatial_scale_capture_fractions(
         config=SimpleNamespace(
             likelihood=SimpleNamespace(
                 use_host_capture_model=True,
-                reference_spectrum_floor=0.08,
-                reference_photometry_floor=0.10,
-                reference_agn_floor=0.15,
             ),
             photometry=SimpleNamespace(
                 filter_names=filter_names,
@@ -2759,9 +2744,6 @@ def _dummy_resume_fitter_cls(rec, prediction, filter_names, agn=None):
             ),
             likelihood=SimpleNamespace(
                 use_host_capture_model=True,
-                reference_spectrum_floor=0.08,
-                reference_photometry_floor=0.10,
-                reference_agn_floor=0.15,
             ),
             agn=SimpleNamespace(**(agn or {})),
             galaxy=SimpleNamespace(cosmology_h0=70.0, cosmology_om0=0.3),
@@ -2966,11 +2948,7 @@ def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_
             return prediction
 
     config = SimpleNamespace(
-        likelihood=SimpleNamespace(
-            reference_spectrum_floor=0.08,
-            reference_photometry_floor=0.10,
-            reference_agn_floor=0.15,
-        ),
+        likelihood=SimpleNamespace(),
         galaxy=SimpleNamespace(cosmology_h0=70.0, cosmology_om0=0.3,
                                stellar_escaping_uv_specific_rate_scale_gyr_inv=.30,
                                stellar_to_nuclear_disk_uv_ratio_scale=.25),
@@ -3585,83 +3563,42 @@ def test_unsupported_option_fails_once_at_start_up(monkeypatch, tmp_path):
     # Without options nothing is required.
     joint.require_supported_agn_options(joint.parse_args(_common_fit_argv(tmp_path)))
 
-def test_reference_chi2_schema_and_provenance():
+
+def _chi2_prediction():
+    p = {}
+    for group, n in (("sed", 3), ("spectroscopy", 5), ("joint", 8)):
+        p[group + "_n_eff"] = np.full(4, n)
+        p[group + "_reduced_chi2"] = np.full(4, 9.0)
+        p[group + "_chi2"] = np.full(4, 9.0 * n)
+    p["spectrum_sigma_tot"] = np.ones((4, 5))
+    p["photometry_sigma_total"] = np.ones((4, 3))
+    return p
+
+
+def test_chi2_requires_fitted_prediction():
     empty = joint.empty_joint_chi2_summary()
-    for name in joint.JOINT_CHI2_SITES + joint.REFERENCE_CHI2_SITES:
-        assert np.isnan(empty[name]) and np.isnan(empty[f"{name}_err"])
-    for field in joint.REFERENCE_CHI2_FLOOR_FIELDS:
-        assert np.isnan(empty[field])
-    config = SimpleNamespace(
-        likelihood=SimpleNamespace(
-            reference_spectrum_floor=0.08,
-            reference_photometry_floor=0.1,
-            reference_agn_floor=0.15,
-        )
-    )
-    assert joint.reference_chi2_provenance(config) == {
-        "reference_spectrum_floor": 0.08,
-        "reference_photometry_floor": 0.1,
-        "reference_agn_floor": 0.15,
-    }
+    assert empty["chi2_definition"] == "fitted_sigma_v1"
+    assert not any("_ref" in name for name in empty)
+    p = _chi2_prediction()
+    with pytest.raises(ValueError, match="fixed-floor"):
+        summarize_joint_chi2(dict(p, spectroscopy_chi2_ref=p["spectroscopy_chi2"]))
+    with pytest.raises(ValueError, match="unweighted"):
+        summarize_joint_chi2(dict(p, joint_n_eff=np.full(4, 6)))
+    del p["photometry_sigma_total"]
+    with pytest.raises(ValueError, match="photometry_sigma_total"):
+        summarize_joint_chi2(p)
 
 
-def test_summarize_joint_chi2_requires_reference_sites(monkeypatch):
-    # The guard of --no-allow-missing-reference-chi2.
-    monkeypatch.setattr(joint, "_ALLOW_MISSING_REFERENCE_CHI2", False)
-    prediction = {name: np.ones(3) for name in joint.JOINT_CHI2_SITES}
-    with pytest.raises(ValueError, match="reference"):
-        summarize_joint_chi2(prediction)
-    prediction.update({name: np.array([1.0, 2.0, 3.0]) for name in joint.REFERENCE_CHI2_SITES})
-    summary = summarize_joint_chi2(prediction)
-    # Posterior-predictive median over draws, as for the fitted-noise sites.
-    assert summary["spectroscopy_reduced_chi2_ref"] == pytest.approx(2.0)
-    assert summary["spectroscopy_reduced_chi2"] == pytest.approx(1.0)
-
-
-def test_require_reference_chi2_support_fails_early_on_old_jaxsedfit(monkeypatch):
-    import dataclasses
-
-    # The guard of --no-allow-missing-reference-chi2.
-    monkeypatch.setattr(joint, "_ALLOW_MISSING_REFERENCE_CHI2", False)
-
-    @dataclasses.dataclass
-    class OldLikelihoodConfig:
-        systematics_width: float = 0.1
-
-    monkeypatch.setitem(sys.modules, "jaxsedfit", SimpleNamespace(LikelihoodConfig=OldLikelihoodConfig))
-    with pytest.raises(SystemExit, match="reference chi-square"):
-        joint.require_reference_chi2_support()
-
-    @dataclasses.dataclass
-    class NewLikelihoodConfig:
-        reference_spectrum_floor: float = 0.08
-        reference_photometry_floor: float = 0.1
-        reference_agn_floor: float = 0.15
-
-    monkeypatch.setitem(sys.modules, "jaxsedfit", SimpleNamespace(LikelihoodConfig=NewLikelihoodConfig))
-    joint.require_reference_chi2_support()
-
-
-def test_apply_reference_spectrum_floor_updates_shared_config():
-    config = SimpleNamespace(likelihood=SimpleNamespace(reference_spectrum_floor=0.08))
-    fitter = SimpleNamespace(config=config, context=SimpleNamespace(fit_config=config), predictive="cached")
-    joint.apply_reference_spectrum_floor(fitter, 0.05)
-    assert config.likelihood.reference_spectrum_floor == 0.05
-    assert fitter.predictive is None
-    joint.apply_reference_spectrum_floor(fitter, None)
-    assert config.likelihood.reference_spectrum_floor == 0.05
-    detached = SimpleNamespace(config=config, context=SimpleNamespace(fit_config=SimpleNamespace()), predictive=None)
-    with pytest.raises(RuntimeError, match="does not share"):
-        joint.apply_reference_spectrum_floor(detached, 0.05)
-
-
-def test_reference_spectrum_floor_cli_default(tmp_path):
-    common = ["--mode", "fit", str(tmp_path / "out.h5"),
-              "--sed-photometry-path", str(tmp_path / "phot.csv"), "--filter_object_id", "1"]
-    assert joint.parse_args(common).reference_spectrum_floor == pytest.approx(0.08)
-    assert joint.parse_args(
-        [*common, "--reference-spectrum-floor", "0.05"]
-    ).reference_spectrum_floor == pytest.approx(0.05)
+def test_joint_chi2_without_sed_detections():
+    p = _chi2_prediction()
+    p["sed_n_eff"][:] = 0
+    p["sed_chi2"][:] = p["sed_reduced_chi2"][:] = np.nan
+    p["joint_n_eff"] = p["spectroscopy_n_eff"]
+    p["joint_chi2"] = p["spectroscopy_chi2"]
+    summary = joint.empty_joint_chi2_summary()
+    summary.update(summarize_joint_chi2(p))
+    assert summary["joint_reduced_chi2"] == pytest.approx(9.0)
+    assert np.isnan(summary["sed_reduced_chi2"])
 
 
 def test_spectrum_snr_median_uses_valid_unmasked_pixels():
@@ -3681,6 +3618,7 @@ def test_compare_resumed_prediction_flags_changed_values(tmp_path):
     pd.DataFrame(
         {
             "object_id": [" 7 ", "8"],
+            "chi2_definition": [joint.CHI2_DEFINITION] * 2,
             "spectroscopy_reduced_chi2": [1.05, 2.0],
             "m_2500_dereddened": [20.0, np.nan],
         }
@@ -3710,10 +3648,11 @@ def test_resumed_fit_fails_when_re_prediction_differs(monkeypatch, tmp_path):
     DummyFitter = _dummy_resume_fitter_cls(rec, prediction, filter_names)
 
     baseline = joint._complete_resumed_fit(rec, args, source, DummyFitter())
-    assert baseline["reference_chi2_source"] == "re-prediction"
-    assert baseline["reference_chi2_jaxsedfit_commit"]
+    assert baseline["chi2_source"] == "re-prediction"
+    assert baseline["chi2_jaxsedfit_commit"]
     catalog = tmp_path / "old_catalog.csv"
-    row = {"object_id": rec["object_id"], **{c: baseline[c] for c in joint.RESUME_COMPARE_COLUMNS}}
+    row = {"object_id": rec["object_id"], "chi2_definition": joint.CHI2_DEFINITION,
+           **{c: baseline[c] for c in joint.RESUME_COMPARE_COLUMNS}}
     pd.DataFrame([row]).to_csv(catalog, index=False)
     joint._RESUME_COMPARE_CACHE.clear()
     args.resume_compare_catalog = str(catalog)
@@ -3933,9 +3872,6 @@ def test_base_result_records_the_sub_lyman_setting(tmp_path):
 def _sub_lyman_likelihood(cut=None, fraction=0.5):
     return SimpleNamespace(
         use_host_capture_model=True,
-        reference_spectrum_floor=0.08,
-        reference_photometry_floor=0.10,
-        reference_agn_floor=0.15,
         exclude_photometry_below_rest_wavelength=cut,
         exclude_photometry_max_fraction_below=fraction,
     )

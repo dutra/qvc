@@ -36,11 +36,6 @@ LAPLACE_COLUMNS = {
 }
 
 
-@pytest.fixture(autouse=True)
-def _allow_missing_reference_chi2(monkeypatch):
-    monkeypatch.setattr(joint, "_ALLOW_MISSING_REFERENCE_CHI2", True)
-
-
 # ---------------------------------------------------------------- wrapper
 
 def test_parse_args_accepts_laplace_and_keeps_the_default(tmp_path):
@@ -152,8 +147,7 @@ def test_fresh_laplace_fit_fills_the_catalog_from_the_draws(monkeypatch, tmp_pat
 
     config = SimpleNamespace(
         inference=SimpleNamespace(method="laplace", num_chains=1),
-        likelihood=SimpleNamespace(reference_spectrum_floor=0.08, reference_photometry_floor=0.10,
-                                   reference_agn_floor=0.15),
+        likelihood=SimpleNamespace(),
         galaxy=SimpleNamespace(cosmology_h0=70.0, cosmology_om0=0.3),
     )
     used_phot = pd.DataFrame({"filter_name": filter_names})

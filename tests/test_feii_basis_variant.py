@@ -26,11 +26,6 @@ def _has_desi_nmf():
     return "desi_nmf" in FEII_BUILTIN_TEMPLATE_NAMES
 
 
-@pytest.fixture(autouse=True)
-def _allow_missing_reference_chi2(monkeypatch):
-    monkeypatch.setattr(joint, "_ALLOW_MISSING_REFERENCE_CHI2", True)
-
-
 def _variant(tmp_path, name):
     path = tmp_path / f"feii_{name}.json"
     path.write_text(json.dumps({"comment": "test", "set": {"agn.feii_template.name": name}}))

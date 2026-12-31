@@ -1,14 +1,6 @@
-"""Compare Tier-1 chi-square cuts on the stored and the reference statistic.
+"""Inspect historical catalogs containing both stored and reference chi-square.
 
-The stored chi-square columns use the fit's likelihood variance; the reference
-(``*_ref``) columns use a fixed variance (see
-:data:`qvc.hubble.cuts.REFERENCE_CHI2_CUT_COLUMNS`). Switching a cut from one
-statistic to the other is meant to be assessed on data, one cut at a time.
-This module counts, at the same threshold, how many objects pass each cut on
-either statistic, and for the whole Tier-1 selection how many pass with all
-cuts on the stored statistic, all on the reference one, and the configuration
-actually used. It also reports the rank correlation of the two statistics and
-the reference threshold that keeps the stored pass fraction.
+This standalone archive comparison does not participate in QVC selection.
 
 Command line::
 
@@ -25,12 +17,13 @@ import pandas as pd
 
 from qvc.hubble.cuts import (
     JAXSEDFIT_JOINT_REDUCED_CHI2_MAX,
-    REFERENCE_CHI2_CUT_COLUMNS,
     SED_REDUCED_CHI2_MAX,
     SPECTROSCOPY_REDUCED_CHI2_MAX,
 )
 
-CUT_COLUMNS = tuple(REFERENCE_CHI2_CUT_COLUMNS)
+from qvc.spectra.chi2 import CHI2_COLUMNS as CUT_COLUMNS
+
+REFERENCE_CHI2_CUT_COLUMNS = {column: column + "_ref" for column in CUT_COLUMNS}
 DEFAULT_THRESHOLDS = {
     "sed_reduced_chi2": SED_REDUCED_CHI2_MAX,
     "spectroscopy_reduced_chi2": SPECTROSCOPY_REDUCED_CHI2_MAX,
