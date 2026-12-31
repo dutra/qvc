@@ -26,6 +26,53 @@ def _priors(model="FlatLambdaCDM", **kw):
     return OrderedDict((k, tuple(float(v) for v in pri[k])) for k in labels), labels
 
 
+def test_nuts_cpu_settings_respect_affinity(monkeypatch):
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {3, 5}, raising=False)
+    monkeypatch.setenv("NUM_CORES", "8")
+    monkeypatch.setenv("QVC_NUTS_CHAINS", "2")
+    monkeypatch.delenv("QVC_NUTS_THREADS_PER_CHAIN", raising=False)
+    monkeypatch.setenv("QVC_NUTS_PARALLEL", "1")
+    assert N.nuts_settings_from_env()["threads_per_chain"] == 1
+    assert N._cpu_sets(2, 1) == [[3], [5]]
+    monkeypatch.setenv("QVC_NUTS_PARALLEL", "0")
+    assert N.nuts_settings_from_env()["threads_per_chain"] == 2
+    assert N._cpu_sets(2, 2, parallel=False) == [[3, 5], [3, 5]]
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: {3}, raising=False)
+    assert N.nuts_settings_from_env()["threads_per_chain"] == 1
+    assert N._cpu_sets(2, 1, parallel=False) == [[3], [3]]
+    with pytest.raises(ValueError, match="2 concurrent chains"):
+        N._cpu_sets(2, 1, parallel=True)
+    with pytest.raises(ValueError, match="1 concurrent chains"):
+        N._cpu_sets(2, 2, parallel=False)
+
+
+def test_sequential_nuts_restores_affinity_on_chain_failure(monkeypatch):
+    affinity = {3, 5}
+
+    def set_affinity(pid, cpus):
+        affinity.clear()
+        affinity.update(cpus)
+
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: affinity.copy(), raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", set_affinity, raising=False)
+
+    settings = N.nuts_settings_from_env()
+    settings.update(chains=2, threads_per_chain=1, parallel=False, reparam_h0="0")
+    calls = []
+
+    def fail_second_chain(payload):
+        calls.append(payload["cpus"])
+        os.sched_setaffinity(0, payload["cpus"])
+        if payload["chain"] == 1:
+            raise RuntimeError("chain failed")
+
+    monkeypatch.setattr(N, "run_one_chain", fail_second_chain)
+    with pytest.raises(RuntimeError, match="chain failed"):
+        N.run_nuts({"z": np.asarray([1.0])}, "FlatLambdaCDM", {}, [], settings=settings)
+    assert calls == [[3], [3]]
+    assert affinity == {3, 5}
+
+
 def test_sampler_selection_default_is_dynesty(monkeypatch):
     from qvc.hubble.hubble_nss import sampler_class_from_env
     sentinel = object()
@@ -137,7 +184,10 @@ def test_adapter_runs_tiny_fit_and_feeds_the_dynesty_path(monkeypatch, tmp_path)
     s = N.NutsDynestyAdapter(log_likelihood, None, len(labels), logl_kwargs=logl_kwargs,
                              ptform_kwargs=dict(priors=priors, model_labels=labels),
                              rstate=np.random.default_rng(1), blob=False)
+    original_affinity = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
     res = s.run_nested(dlogz_init=0.01)
+    if original_affinity is not None:
+        assert os.sched_getaffinity(0) == original_affinity
     assert res.samples.shape == (200, len(labels))
     assert np.argmax(res.logl) == 0
     weights = np.exp(res.logwt - res.logz[-1])
@@ -164,9 +214,19 @@ def test_nuts_checkpoint_preserves_chains_without_evidence(monkeypatch, tmp_path
     for name, value in dict(QVC_HUBBLE_SAMPLER="nuts", QVC_HUBBLE_BLOBS="recompute",
                             QVC_NUTS_CHAINS="2", QVC_NUTS_WARMUP="8", QVC_NUTS_SAMPLES="10",
                             QVC_NUTS_MAX_TREE_DEPTH="3", QVC_NUTS_PARALLEL="0",
+                            QVC_NUTS_THREADS_PER_CHAIN="1",
                             QVC_NUTS_INIT_DRAWS="8", QVC_NUTS_INIT_OPT="1").items():
         monkeypatch.setenv(name, value)
-    df, result = _run_pipeline(monkeypatch, tmp_path)
+    original_affinity = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+    try:
+        if original_affinity is not None:
+            os.sched_setaffinity(0, {min(original_affinity)})
+        df, result = _run_pipeline(monkeypatch, tmp_path)
+        if original_affinity is not None:
+            assert os.sched_getaffinity(0) == {min(original_affinity)}
+    finally:
+        if original_affinity is not None:
+            os.sched_setaffinity(0, original_affinity)
     assert np.isnan(result[4]) and np.isnan(result[5])
     path, = (tmp_path / "results").rglob("*.h5")
     saved = load_chains(str(path))

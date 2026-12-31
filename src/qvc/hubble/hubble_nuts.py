@@ -61,9 +61,13 @@ def _env_float(name, default):
 
 def nuts_settings_from_env(num_cores=None):
     chains = _env_int("QVC_NUTS_CHAINS", 4)
+    parallel = bool(_env_int("QVC_NUTS_PARALLEL", 1))
+    available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     if num_cores is None:
-        num_cores = _env_int("NUM_CORES", os.cpu_count() or 1)
-    threads = _env_int("QVC_NUTS_THREADS_PER_CHAIN", max(1, int(num_cores) // max(1, chains)))
+        num_cores = _env_int("NUM_CORES", available)
+    concurrent_chains = max(1, chains) if parallel else 1
+    default_threads = max(1, min(int(num_cores), available) // concurrent_chains)
+    threads = _env_int("QVC_NUTS_THREADS_PER_CHAIN", default_threads)
     reparam = os.environ.get("QVC_NUTS_REPARAM_H0", "auto").strip().lower() or "auto"
     if reparam not in ("auto", "0", "1"):
         raise ValueError(f"QVC_NUTS_REPARAM_H0 must be auto, 0 or 1, got {reparam!r}.")
@@ -76,7 +80,7 @@ def nuts_settings_from_env(num_cores=None):
         max_tree_depth=_env_int("QVC_NUTS_MAX_TREE_DEPTH", 10),
         dense_mass=bool(_env_int("QVC_NUTS_DENSE_MASS", 1)),
         threads_per_chain=threads,
-        parallel=bool(_env_int("QVC_NUTS_PARALLEL", 1)),
+        parallel=parallel,
         init_draws=_env_int("QVC_NUTS_INIT_DRAWS", 64),
         init_opt=_env_int("QVC_NUTS_INIT_OPT", 4),
         seed=None if not seed_raw else int(seed_raw),
@@ -354,13 +358,16 @@ def run_one_chain(payload):
 # ---------------------------------------------------------------------------
 # Several chains
 # ---------------------------------------------------------------------------
-def _cpu_sets(n_chains, threads_per_chain):
+def _cpu_sets(n_chains, threads_per_chain, *, parallel=True):
     if not hasattr(os, "sched_getaffinity"):
         return [None] * n_chains
     avail = sorted(os.sched_getaffinity(0))
-    need = n_chains * threads_per_chain
+    concurrent_chains = n_chains if parallel else 1
+    need = concurrent_chains * threads_per_chain
     if need > len(avail):
-        raise ValueError(f"NUTS: {n_chains} chains x {threads_per_chain} threads = {need} > {len(avail)} allowed CPUs.")
+        raise ValueError(f"NUTS: {concurrent_chains} concurrent chains x {threads_per_chain} threads = {need} > {len(avail)} allowed CPUs.")
+    if not parallel:
+        return [avail[:threads_per_chain]] * n_chains
     return [avail[c * threads_per_chain:(c + 1) * threads_per_chain] for c in range(n_chains)]
 
 
@@ -378,7 +385,8 @@ def run_nuts(static, cosmo_model, priors, labels, *, early_de_guard=False, only_
         if reparam and not (only_agn and h0_free):
             raise ValueError("QVC_NUTS_REPARAM_H0=1 needs an AGN-only fit with a free H0.")
     n_chains = int(s["chains"])
-    cpus = _cpu_sets(n_chains, int(s["threads_per_chain"]))
+    parallel = s["parallel"] and n_chains > 1
+    cpus = _cpu_sets(n_chains, int(s["threads_per_chain"]), parallel=parallel)
     base = dict(static=static, cosmo_model=cosmo_model, priors=dict(priors), labels=labels,
                 early_de_guard=bool(early_de_guard), reparam_h0=reparam, settings=s,
                 selection=selection, distance_mode=distance_mode)
@@ -388,11 +396,16 @@ def run_nuts(static, cosmo_model, priors, labels, *, early_de_guard=False, only_
          f"{s['threads_per_chain']} thread(s) per chain, parallel {s['parallel']}, H0 reparametrization {reparam}, "
          f"N = {np.asarray(static['z']).size} objects, seed {seed}")
     t0 = time.time()
-    if s["parallel"] and n_chains > 1:
+    if parallel:
         with multiprocessing.get_context("spawn").Pool(processes=n_chains) as pool:
             chains = pool.map(run_one_chain, payloads)
     else:
-        chains = [run_one_chain(p) for p in payloads]
+        original_affinity = os.sched_getaffinity(0) if cpus[0] else None
+        try:
+            chains = [run_one_chain(p) for p in payloads]
+        finally:
+            if original_affinity is not None:
+                os.sched_setaffinity(0, original_affinity)
     wall = time.time() - t0
     chains = sorted(chains, key=lambda r: r["chain"])
     site_names = sampled_site_names(priors, labels, reparam_h0=reparam)
