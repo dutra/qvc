@@ -440,15 +440,13 @@ class EivJaxLikelihood:
             zero = 0.0 * ms
             a = E._adaptive_gh_log(jnp, f, ms, mt, c_ss + zero, c_tt + zero, c_st + zero, g, q["lnw1"], q["ds"],
                                    q["dt"], start=start, nd=q["nd"])
-            return logsumexp(a.reshape(a.shape[:-2] + (-1,)), axis=-1)
-        l11 = jnp.sqrt(c_ss)
-        l21 = c_st / l11
-        l22 = jnp.sqrt(jnp.maximum(c_tt - l21 * l21, 0.0))
+            return jnp.minimum(logsumexp(a.reshape(a.shape[:-2] + (-1,)), axis=-1), 0.0)
+        l11, l21, l22 = E._chol2(jnp, c_ss, c_tt, c_st)
         ex = (Ellipsis, None, None)
         s_ = ms[ex] + jnp.asarray(l11)[ex] * g[:, None]
         t_ = mt[ex] + jnp.asarray(l21)[ex] * g[:, None] + jnp.asarray(l22)[ex] * g[None, :]
         a = f(s_, t_) + q["lnw2"]
-        return logsumexp(a.reshape(a.shape[:-2] + (-1,)), axis=-1)
+        return jnp.minimum(logsumexp(a.reshape(a.shape[:-2] + (-1,)), axis=-1), 0.0)
 
     def _sel_means(self, o, sc, offs_or_mean):
         tbar = sc["tau0"] + sc["tau_l"] * (o["cP"] + offs_or_mean) + sc["tau_z"] * o["zeta"]

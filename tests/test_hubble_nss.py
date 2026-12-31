@@ -47,7 +47,7 @@ def test_unset_selects_dynesty_unchanged(monkeypatch):
         assert N.sampler_class_from_env(sentinel) is sentinel
     monkeypatch.setenv(N.SAMPLER_ENV, "nss")
     assert N.sampler_class_from_env(sentinel) is N.NssDynestyAdapter
-    monkeypatch.setenv(N.SAMPLER_ENV, "nuts")
+    monkeypatch.setenv(N.SAMPLER_ENV, "unknown")
     with pytest.raises(ValueError):
         N.sampler_class_from_env(sentinel)
 
