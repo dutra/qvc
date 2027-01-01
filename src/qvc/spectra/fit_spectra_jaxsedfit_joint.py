@@ -1494,17 +1494,24 @@ def add_spectrum_seeing(records, path):
 
 
 def _time_averaged_measurements(phot):
-    """Preserve explicit measurement semantics and derive missing SDSS flags."""
-    sdss_names = {f"{band}_sdss" for band in legacy.SDSS_BANDS}
+    """Use explicit flags or the number of distinct retained epochs per measurement."""
     flags = []
     for row in phot.itertuples(index=False):
-        count = legacy.safe_float(getattr(row, "n_epochs", None))
+        epochs = getattr(row, "n_epochs", None)
+        count = legacy.safe_float(epochs)
+        if not pd.isna(epochs) and (
+            isinstance(epochs, (bool, np.bool_))
+            or not np.isfinite(count)
+            or count < 1
+            or not count.is_integer()
+        ):
+            raise ValueError("n_epochs must be a positive integer or missing.")
         flag = getattr(row, "time_averaged", None)
         if pd.isna(flag):
-            flag = row.filter_name in sdss_names and count > 1 and count.is_integer()
+            flag = count > 1
         elif not isinstance(flag, (bool, np.bool_)):
             raise ValueError("time_averaged must be a boolean or missing.")
-        elif flag and np.isfinite(count) and count <= 1:
+        elif flag and count == 1:
             raise ValueError("time_averaged=True requires multiple epochs.")
         flags.append(bool(flag))
     return flags
@@ -4857,7 +4864,10 @@ def parse_args(argv=None):
         "--sed-photometry-path",
         help=(
             "Saved long-form SED table. Requires source_id/object_id, "
-            "filter_name, flux_mjy, and flux_err_mjy."
+            "filter_name, flux_mjy, and flux_err_mjy. For any survey, provide "
+            "a time_averaged boolean or n_epochs, the number of distinct "
+            "retained observing epochs for that measurement (not exposures). "
+            "Without either, ordinary photometric errors apply."
         ),
     )
     parser.add_argument(
@@ -4866,7 +4876,7 @@ def parse_args(argv=None):
             "Optional experiment-only long-form table containing exactly one "
             "finite, positive ugriz SDSS PSF flux and error per selected object. "
             "These rows replace the default QVC light-curve means. Supply "
-            "time_averaged booleans or the retained n_epochs per band. Without "
+            "time_averaged booleans or n_epochs (distinct retained visits). Without "
             "either, rows use ordinary photometric errors."
         ),
     )

@@ -256,18 +256,26 @@ and prepares the stellar templates and dust maps. SDSS ugriz photometry comes
 from the object's light-curve means. No additional SED download is needed.
 To install just these inputs, run `python -m qvc.setup_data --spectra`.
 
-For SDSS means over multiple epochs, the joint fit estimates one shared
-positive fractional width per object (Normal prior centred on 5% with a
+Means over multiple epochs across all surveys share one fitted positive
+fractional width `s_mean` per object (Normal prior centred on 5% with a
 2% standard deviation, truncated at zero). Its contribution in quadrature
 with the measurement error replaces the usual total systematic, AGN template
 and epoch variability terms. The likelihood, residuals and χ² use the
 same errors. Single visits and unmarked catalog measurements keep the
 ordinary error model.
 
-The default light curves provide the number of retained epochs per band.
+For any survey, set the boolean `time_averaged` per measurement in the
+SED table. If the flag is missing, QVC treats a measurement as a mean
+when `n_epochs` exceeds one. This field counts distinct observing epochs
+retained in that measurement. Several exposures may form one visit, so
+exposure counts do not qualify. An explicit flag takes precedence. A
+known count must be a positive integer and a marked mean requires at
+least two epochs if the count is supplied. With neither field, the
+measurement keeps ordinary errors.
+
+The default SDSS light curves provide the number of retained epochs per band.
 Rows supplied through `--sdss-psf-photometry-path` replace these measurements
-and their epoch counts. Supply a boolean `time_averaged` per row or the
-retained `n_epochs` for a mean. An explicit boolean takes precedence.
+and their epoch counts. The same rules apply to these rows.
 When a visit is removed from a mean, update its flux, error and count together.
 
 Default outputs:

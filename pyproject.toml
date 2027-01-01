@@ -18,7 +18,7 @@ dependencies = [
     "jaxlib==0.12.1",
     "jaxopt",
     "equinox==0.13.8",
-    "jaxsedfit @ git+https://github.com/dutra/jaxsedfit.git@0ed21a5eea58b6257980a0225ad3de53f092c7cf",
+    "jaxsedfit @ git+https://github.com/dutra/jaxsedfit.git@c44eab11d943884a1603c5aef295c6856352693c",
     "eztaox @ git+https://github.com/dutra/EzTaoX.git@dc054d2a3a216aecceb66456ab71b2e8e7174f2d",
     "matplotlib==3.10.0",
     "numpy==2.3.1",

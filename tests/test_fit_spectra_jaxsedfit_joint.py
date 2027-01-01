@@ -224,10 +224,24 @@ def test_override_epoch_counts_replace_lc_provenance_per_band(tmp_path):
     path = tmp_path / "overrides.csv"
     rows.to_csv(path, index=False)
     rec["_joint_sdss_psf_photometry"] = joint.load_sdss_psf_photometry_overrides(path).to_dict("records")
-    other = pd.DataFrame({"filter_name": ["W1", "i_sdss"], "n_epochs": [5, 20]})
+    other = pd.DataFrame({"filter_name": ["W1", "i_sdss"], "n_epochs": [3, 20]})
     used = add_qvc_psf_photometry(rec, other)
     assert used.filter_name.tolist() == ["W1", *rows.filter_name]
-    assert used.time_averaged.tolist() == [False, True, False, False, True, False]
+    assert used.time_averaged.tolist() == [True, True, False, False, True, False]
+
+
+def test_repeat_filter_uses_row_metadata_and_ignores_exposure_counts():
+    rows = pd.DataFrame({"filter_name": ["W1"] * 4, "n_exposures": [3] * 4})
+    assert joint._time_averaged_measurements(rows) == [False] * 4
+    rows["n_epochs"] = [3, 3, None, None]
+    rows["time_averaged"] = [None, False, True, None]
+    assert joint._time_averaged_measurements(rows) == [True, False, True, False]
+
+
+@pytest.mark.parametrize("count", [1.5, 0, -1, np.inf, True, "many"])
+def test_invalid_retained_epoch_count(count):
+    with pytest.raises(ValueError, match="n_epochs"):
+        joint._time_averaged_measurements(pd.DataFrame({"filter_name": ["W1"], "n_epochs": [count]}))
 
 
 def test_explicit_temporal_metadata_takes_precedence():
@@ -419,7 +433,7 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     )
     config_with_aperture, _ = joint.build_joint_config(
         record,
-        nir_phot,
+        nir_phot.assign(time_averaged=True, n_epochs=np.nan),
         lam=np.array([3000.0, 4000.0, 5000.0]),
         flux=np.array([1.0, 1.1, 1.2]),
         err=np.array([0.1, 0.1, 0.1]),
@@ -427,6 +441,7 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
         args=args,
         aperture_diameter_arcsec=2.0,
     )
+    assert config_with_aperture.photometry.time_averaged_mask == (True, False, True, True, True, True)
     aperture_by_filter = dict(
         zip(
             config_with_aperture.photometry.filter_names,
@@ -1799,7 +1814,7 @@ def test_broad_group_float32_budget_roundoff_and_correlated_draws():
 def test_catalog_summary_combines_latent_and_deterministic_scalar_sites():
     samples = {
         "pl_slope": np.array([-1.9, -1.7]),
-        "s_sdss": np.array([0.04, 0.06]),
+        "s_mean": np.array([0.04, 0.06]),
         "latent_vector": np.ones((2, 3)),
     }
     prediction = {
@@ -1814,8 +1829,8 @@ def test_catalog_summary_combines_latent_and_deterministic_scalar_sites():
     assert result["fracAGN_5100_fit"] == pytest.approx(0.7)
     assert result["formed_stellar_mass"] == pytest.approx(1.1e10)
     assert "pl_slope_err" in result
-    assert result["s_sdss"] == pytest.approx(0.05)
-    assert result["s_sdss_err"] > 0.0
+    assert result["s_mean"] == pytest.approx(0.05)
+    assert result["s_mean_err"] > 0.0
     assert "fracAGN_5100_fit_err" in result
     assert "formed_stellar_mass_err" in result
     assert "latent_vector" not in result
