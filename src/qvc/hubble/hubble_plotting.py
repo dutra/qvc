@@ -58,10 +58,9 @@ from qvc.hubble.hubble_model import (
     resolve_model_option_flags,
 )
 from qvc.hubble.hubble_likelihood import sigma_lens_from_dc, sigma_mu_from_z_err
+from qvc.spectra.chi2 import CHI2_COLUMNS, has_fitted_chi2
 from qvc.hubble.cuts import (
     AGN_TIER1_FIT_QUALITY_CUTS,
-    REFERENCE_CHI2_CUT_COLUMNS,
-    chi2_cut_statistics,
     LIGHT_CURVE_N_POINTS_EXCLUDED_BANDS,
     light_curve_point_count_series,
 )
@@ -1372,9 +1371,9 @@ def plot_tier1_cuts_vs_redshift(
     """Plot current spectra (top) and light-curve (bottom) Tier-1 cuts."""
 
     spectra_columns = (
-        ("sed_reduced_chi2", r"SED $\chi^2_\nu$"),
-        ("spectroscopy_reduced_chi2", r"Spectroscopy $\chi^2_\nu$"),
-        ("joint_reduced_chi2", r"Joint $\chi^2_\nu$"),
+        ("sed_reduced_chi2", r"SED $\chi^2/N$"),
+        ("spectroscopy_reduced_chi2", r"Spectroscopy $\chi^2/N$"),
+        ("joint_reduced_chi2", r"Joint $\chi^2/N$"),
         ("m_2500_dereddened_rhat", r"$m_{2500,\rm dered}$ R-hat"),
         ("m_2500_attenuated_model_rhat", r"$m_{2500,\rm atten}$ R-hat"),
     )
@@ -1411,24 +1410,17 @@ def plot_tier1_cuts_vs_redshift(
 
     def _plot_panel(axis, column, title, color):
         threshold = thresholds.get(column)
-        # Plot the column the Tier-1 cut applies to: the reference
-        # chi-square when it is selected for this cut and present.
-        reference_column = REFERENCE_CHI2_CUT_COLUMNS.get(column)
-        if (
-            reference_column is not None
-            and reference_column in df.columns
-            and chi2_cut_statistics()[column] == "reference"
-        ):
-            column = reference_column
-            title = f"{title} (ref)"
         axis.set_title(title, fontsize=12, pad=7)
         axis.set_xlabel("Redshift", fontsize=11)
         axis.set_xlim(0.0, 5.0)
         axis.set_yscale("log")
 
-        if column not in df.columns or threshold is None:
+        archived = column in CHI2_COLUMNS and column in df and not has_fitted_chi2(df)
+        if column not in df.columns or threshold is None or archived:
             axis.set_ylim(0.5, 5.0)
             message = "Column missing" if column not in df.columns else "Cut disabled"
+            if archived:
+                message = "Fitted-scale statistic unavailable"
             axis.text(0.5, 0.5, message, transform=axis.transAxes,
                       ha="center", va="center", color="0.4")
             return

@@ -105,7 +105,8 @@ def test_light_curve_cut_correction_recovers_a_known_mean():
 def test_fit_quality_cuts_use_one_spectral_gate_then_optional_limits():
     table = dict(m_2500_dereddened=[16., 19., 28.],
                  m_2500_attenuated_model=[20., 19., 28.],
-                 loo_chi2_eff=[.9, 1.2, 1.], sed_reduced_chi2_ref=[.3, 1., 7.])
+                 loo_chi2_eff=[.9, 1.2, 1.], sed_reduced_chi2=[.3, 1., 7.],
+                 chi2_definition=["fitted_sigma_v1"] * 3)
     mag, = qc.fit_quality_cuts(table)
     assert (mag.name, mag.kind) == ("magnitudes", "independent")
     np.testing.assert_array_equal(mag.passed, [True, True, False])

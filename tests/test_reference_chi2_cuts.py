@@ -1,4 +1,4 @@
-"""Tier-1 chi-square cuts on the stored or the fixed-definition reference chi-square."""
+"""Only fitted-scale chi-square is selectable. Legacy comparisons remain offline."""
 
 import numpy as np
 import pandas as pd
@@ -6,127 +6,14 @@ import pytest
 
 from qvc.hubble import chi2_statistic_comparison as comparison
 from qvc.hubble import hubble_utils
-from qvc.hubble.cuts import (
-    ALLOW_FITTED_NOISE_CHI2_ENV,
-    ALLOW_MISSING_REFERENCE_CHI2_ENV,
-    REFERENCE_FLOOR_ENV,
-    AGN_TIER1_FIT_QUALITY_CUTS,
-    CHI2_CUT_STATISTIC_ENV,
-    REFERENCE_CHI2_CUT_COLUMNS,
-    chi2_cut_statistics,
-    resolve_chi2_cut_columns,
-)
+from qvc.hubble.cuts import AGN_TIER1_FIT_QUALITY_CUTS, resolve_chi2_cut_columns
+from qvc.hubble.chi2_statistic_comparison import REFERENCE_CHI2_CUT_COLUMNS
+from qvc.spectra.chi2 import CHI2_DEFINITION
 
 from test_hubble_load_plots import _minimal_agn_frame, _patch_load_agn_plotters
 
 STORED = list(REFERENCE_CHI2_CUT_COLUMNS)
-REFERENCE = list(REFERENCE_CHI2_CUT_COLUMNS.values())
-OTHER = ["loo_chi2_eff", "m_2500_dereddened_rhat"]
 SED, SPEC, JOINT = STORED
-
-
-@pytest.fixture(autouse=True)
-def _clean_env(monkeypatch):
-    for name in (
-        *CHI2_CUT_STATISTIC_ENV.values(),
-        ALLOW_FITTED_NOISE_CHI2_ENV,
-        ALLOW_MISSING_REFERENCE_CHI2_ENV,
-        *(env for env, _default in REFERENCE_FLOOR_ENV.values()),
-    ):
-        monkeypatch.delenv(name, raising=False)
-
-
-def _columns(cuts):
-    return [column for column, _lower, _upper in cuts]
-
-
-def _used(choices):
-    return {cut: choice["column"] for cut, choice in choices.items()}
-
-
-def test_statistic_defaults_and_validation(monkeypatch):
-    assert chi2_cut_statistics() == {cut: "reference" for cut in STORED}
-    monkeypatch.setenv("QVC_CUT_SED_CHI2_STATISTIC", "Stored")
-    assert chi2_cut_statistics()[SED] == "stored"
-    monkeypatch.setenv("QVC_CUT_JOINT_CHI2_STATISTIC", "fitted")
-    with pytest.raises(ValueError, match="QVC_CUT_JOINT_CHI2_STATISTIC"):
-        chi2_cut_statistics()
-    with pytest.raises(ValueError, match="Unknown chi-square cut"):
-        chi2_cut_statistics({"loo_chi2_eff": "stored"})
-
-
-def test_reference_columns_replace_all_three_with_same_thresholds():
-    cuts, choices = resolve_chi2_cut_columns(
-        STORED + REFERENCE + ["frac_jitter"] + OTHER, AGN_TIER1_FIT_QUALITY_CUTS
-    )
-    assert _used(choices) == REFERENCE_CHI2_CUT_COLUMNS
-    stored_bounds = {c: (lo, hi) for c, lo, hi in AGN_TIER1_FIT_QUALITY_CUTS}
-    inverse = {v: k for k, v in REFERENCE_CHI2_CUT_COLUMNS.items()}
-    for column, lower, upper in cuts:
-        assert (lower, upper) == stored_bounds[inverse.get(column, column)]
-    assert not set(STORED) & set(_columns(cuts))
-    assert len(cuts) == len(AGN_TIER1_FIT_QUALITY_CUTS)
-
-
-def test_each_cut_can_use_either_statistic_independently():
-    columns = STORED + REFERENCE + ["frac_jitter"] + OTHER
-    cuts, choices = resolve_chi2_cut_columns(
-        columns,
-        AGN_TIER1_FIT_QUALITY_CUTS,
-        statistics={SED: "stored"},
-    )
-    assert _used(choices) == {SED: SED, SPEC: REFERENCE_CHI2_CUT_COLUMNS[SPEC], JOINT: REFERENCE_CHI2_CUT_COLUMNS[JOINT]}
-    # Stored SED in a fitted-noise catalogue needs no override (definition unchanged) ...
-    assert choices[SED]["statistic"] == "stored"
-    # ... stored spectroscopy/joint do.
-    for cut in (SPEC, JOINT):
-        with pytest.raises(ValueError, match="fitted spectral noise model"):
-            resolve_chi2_cut_columns(columns, AGN_TIER1_FIT_QUALITY_CUTS, statistics={cut: "stored"})
-        _cuts, allowed = resolve_chi2_cut_columns(
-            columns, AGN_TIER1_FIT_QUALITY_CUTS, statistics={cut: "stored"}, allow_fitted_noise_chi2=True
-        )
-        assert allowed[cut]["column"] == cut
-
-
-def test_catalogue_without_jitter_uses_stored_columns_silently():
-    cuts, choices = resolve_chi2_cut_columns(STORED + OTHER, AGN_TIER1_FIT_QUALITY_CUTS)
-    assert cuts == list(AGN_TIER1_FIT_QUALITY_CUTS)
-    assert _used(choices) == {cut: cut for cut in STORED}
-    _cuts, stored = resolve_chi2_cut_columns(
-        STORED + OTHER, AGN_TIER1_FIT_QUALITY_CUTS, statistics={cut: "stored" for cut in STORED}
-    )
-    assert _used(stored) == {cut: cut for cut in STORED}
-
-
-@pytest.mark.parametrize("marker", ["frac_jitter", "add_jitter", "frac_fe_jitter"])
-def test_fitted_noise_catalogue_without_reference_raises_for_spectral_cuts(marker):
-    with pytest.raises(ValueError, match="fitted spectral noise model") as error:
-        resolve_chi2_cut_columns(STORED + [marker] + OTHER, AGN_TIER1_FIT_QUALITY_CUTS)
-    assert SPEC in str(error.value) and JOINT in str(error.value)
-    assert "sed_reduced_chi2 (" not in str(error.value)
-
-
-def test_fitted_noise_catalogue_can_be_allowed_explicitly(monkeypatch):
-    columns = STORED + ["frac_jitter"] + OTHER
-    cuts, choices = resolve_chi2_cut_columns(
-        columns, AGN_TIER1_FIT_QUALITY_CUTS, allow_fitted_noise_chi2=True
-    )
-    assert cuts == list(AGN_TIER1_FIT_QUALITY_CUTS)
-    assert "fitted-noise" in choices[SPEC]["reason"]
-    assert "SED definition unchanged" in choices[SED]["reason"]
-    monkeypatch.setenv(ALLOW_FITTED_NOISE_CHI2_ENV, "1")
-    resolve_chi2_cut_columns(columns, AGN_TIER1_FIT_QUALITY_CUTS)
-    monkeypatch.setenv(ALLOW_FITTED_NOISE_CHI2_ENV, "maybe")
-    with pytest.raises(ValueError, match=ALLOW_FITTED_NOISE_CHI2_ENV):
-        resolve_chi2_cut_columns(columns, AGN_TIER1_FIT_QUALITY_CUTS)
-
-
-def test_partial_reference_columns_raise():
-    with pytest.raises(ValueError, match="only some reference"):
-        resolve_chi2_cut_columns(STORED + REFERENCE[:1], AGN_TIER1_FIT_QUALITY_CUTS)
-
-
-# --- comparison --------------------------------------------------------------
 
 
 def _comparison_frame():
@@ -245,146 +132,33 @@ def _load(tmp_path, monkeypatch, frame, tier="1"):
     )
 
 
-def _reference_frame():
-    frame = _minimal_agn_frame(n=4)
-    frame["object_id"] = ["keep", "stored-high", "ref-high", "sed-ref-high"]
-    frame["frac_jitter"] = 0.004
-    for stored, reference in REFERENCE_CHI2_CUT_COLUMNS.items():
-        frame[reference] = frame[stored]
-    frame.loc[1, SPEC] = 10.0
-    frame.loc[2, REFERENCE_CHI2_CUT_COLUMNS[SPEC]] = 10.0
-    frame.loc[3, REFERENCE_CHI2_CUT_COLUMNS[SED]] = 10.0
-    _add_floors(frame)
-    return frame
+@pytest.mark.parametrize("tier", ["none", "0"])
+def test_archive_without_chi2_cut_remains_readable(tmp_path, monkeypatch, tier):
+    frame = _minimal_agn_frame(n=3).drop(columns="chi2_definition")
+    selected, _ = _load(tmp_path, monkeypatch, frame, tier=tier)
+    assert len(selected) == len(frame)
 
 
-def _add_floors(frame, spectrum=0.08, photometry=0.10, agn=0.15):
-    frame["reference_spectrum_floor"] = spectrum
-    frame["reference_photometry_floor"] = photometry
-    frame["reference_agn_floor"] = agn
-    return frame
+def test_tier1_uses_only_fitted_statistics(tmp_path, monkeypatch):
+    frame = _minimal_agn_frame(n=3)
+    frame["object_id"] = ["keep", "high", "missing"]
+    frame[SPEC] = [0.7, 2.0, np.nan]
+    frame[SPEC + "_ref"] = [2.0, 0.4, 0.2]
+    selected, _ = _load(tmp_path, monkeypatch, frame)
+    assert list(selected.object_id) == ["keep"]
 
 
-def test_load_agn_data_cuts_on_reference_columns_and_reports_comparison(tmp_path, monkeypatch):
-    selected, _parent = _load(tmp_path, monkeypatch, _reference_frame())
-    assert selected["object_id"].tolist() == ["keep", "stored-high"]
-    report = (tmp_path / "cut_summary.txt").read_text()
-    assert "spectroscopy_reduced_chi2_ref" in report
-    assert "stored vs reference" in report
-    assert "all stored" in report and "all reference" in report and "used" in report
-    cut_table = pd.read_csv(tmp_path / "plots" / "cuts" / "tier1_chi2_statistic_comparison.csv")
-    spec = cut_table.set_index("cut").loc[SPEC]
-    assert (spec["pass_stored"], spec["pass_reference"], spec["pass_both"]) == (3, 3, 2)
-    selection = pd.read_csv(tmp_path / "plots" / "cuts" / "tier1_chi2_selection_comparison.csv")
-    kept = dict(zip(selection["configuration"], selection["kept"]))
-    assert kept == {"all stored": 3, "all reference": 2, "used": 2}
-
-
-def test_load_agn_data_stored_sed_statistic_needs_no_override(tmp_path, monkeypatch):
-    monkeypatch.setenv("QVC_CUT_SED_CHI2_STATISTIC", "stored")
-    selected, _parent = _load(tmp_path, monkeypatch, _reference_frame())
-    assert selected["object_id"].tolist() == ["keep", "stored-high", "sed-ref-high"]
-    kept = dict(
-        pd.read_csv(tmp_path / "plots" / "cuts" / "tier1_chi2_selection_comparison.csv")[
-            ["configuration", "kept"]
-        ].values
-    )
-    assert kept["used"] == 3
-
-
-def test_load_agn_data_stored_spectral_statistic_needs_override(tmp_path, monkeypatch):
-    monkeypatch.setenv("QVC_CUT_SPECTROSCOPY_CHI2_STATISTIC", "stored")
-    with pytest.raises(ValueError, match="fitted spectral noise model"):
-        _load(tmp_path, monkeypatch, _reference_frame())
-    monkeypatch.setenv(ALLOW_FITTED_NOISE_CHI2_ENV, "1")
-    selected, _parent = _load(tmp_path, monkeypatch, _reference_frame())
-    assert selected["object_id"].tolist() == ["keep", "ref-high"]
-
-
-def test_load_agn_data_rejects_fitted_noise_catalogue_without_reference(tmp_path, monkeypatch):
-    frame = _minimal_agn_frame(n=2)
-    frame["frac_jitter"] = 0.004
-    with pytest.raises(ValueError, match="reference"):
-        _load(tmp_path, monkeypatch, frame)
-
-
-def test_load_agn_data_keeps_stored_columns_for_old_catalogues(tmp_path, monkeypatch):
-    frame = _minimal_agn_frame(n=2)
-    frame["object_id"] = ["keep", "stored-high"]
-    frame.loc[1, SPEC] = 10.0
-    selected, _parent = _load(tmp_path, monkeypatch, frame)
-    assert selected["object_id"].tolist() == ["keep"]
-    assert not (tmp_path / "plots" / "cuts" / "tier1_chi2_statistic_comparison.csv").exists()
-
-
-# --- review fixes ---------------------------------------------------------------
-
-
-def _ref_values_frame(n=3):
-    frame = pd.DataFrame({"z": np.linspace(0.5, 2.0, n), "frac_jitter": 0.004})
-    for stored, reference in REFERENCE_CHI2_CUT_COLUMNS.items():
-        frame[stored] = 1.0
-        frame[reference] = 1.0
-    return _add_floors(frame)
-
-
-def test_noise_model_marker_alone_marks_a_fitted_noise_catalogue():
-    frame = pd.DataFrame({c: [1.0] for c in STORED})
-    frame["spectral_noise_model"] = ["fitted_jitter"]
-    with pytest.raises(ValueError, match="fitted spectral noise model"):
+@pytest.mark.parametrize("marker", [None, "fixed_floor", np.nan])
+def test_rejects_uncertified_chi2(marker):
+    frame = _comparison_frame()
+    if marker is not None:
+        frame["chi2_definition"] = marker
+    with pytest.raises(ValueError, match="Re-predict"):
         resolve_chi2_cut_columns(frame, AGN_TIER1_FIT_QUALITY_CUTS)
-    frame["spectral_noise_model"] = ["fixed_floor"]
-    _cuts, choices = resolve_chi2_cut_columns(frame, AGN_TIER1_FIT_QUALITY_CUTS)
-    assert _used(choices) == {c: c for c in STORED}
-    frame["spectral_noise_model"] = ["mystery"]
-    with pytest.raises(ValueError, match="Unknown spectral_noise_model"):
-        resolve_chi2_cut_columns(frame, AGN_TIER1_FIT_QUALITY_CUTS)
+    resolve_chi2_cut_columns(frame, [("loo_chi2_eff", None, 1.0)])
 
 
-def test_missing_reference_values_with_finite_stored_raise_and_are_counted():
-    frame = _ref_values_frame(3)
-    frame.loc[1, REFERENCE_CHI2_CUT_COLUMNS[SPEC]] = np.nan
-    with pytest.raises(ValueError, match="no reference value") as error:
-        resolve_chi2_cut_columns(frame, AGN_TIER1_FIT_QUALITY_CUTS)
-    assert "'spectroscopy_reduced_chi2': 1" in str(error.value)
-    _cuts, choices = resolve_chi2_cut_columns(
-        frame, AGN_TIER1_FIT_QUALITY_CUTS, allow_missing_reference_chi2=True
-    )
-    assert choices[SPEC]["missing_reference"] == 1
-    assert choices[SED]["missing_reference"] == 0
-    # A row where both are missing is a plain chi-square failure, not a mismatch.
-    frame = _ref_values_frame(3)
-    frame.loc[1, [SPEC, REFERENCE_CHI2_CUT_COLUMNS[SPEC]]] = np.nan
-    resolve_chi2_cut_columns(frame, AGN_TIER1_FIT_QUALITY_CUTS)
-
-
-def test_reference_floors_must_match_and_are_recorded(monkeypatch):
-    frame = _ref_values_frame(3)
-    _cuts, choices = resolve_chi2_cut_columns(frame, AGN_TIER1_FIT_QUALITY_CUTS)
-    assert choices["reference_floors"] == {
-        "reference_spectrum_floor": 0.08,
-        "reference_photometry_floor": 0.10,
-        "reference_agn_floor": 0.15,
-    }
-    frame.loc[2, "reference_spectrum_floor"] = 0.05
-    with pytest.raises(ValueError, match="reference_spectrum_floor: 1 row"):
-        resolve_chi2_cut_columns(frame, AGN_TIER1_FIT_QUALITY_CUTS)
-    frame["reference_spectrum_floor"] = 0.05
-    monkeypatch.setenv("QVC_CUT_REFERENCE_SPECTRUM_FLOOR", "0.05")
-    _cuts, choices = resolve_chi2_cut_columns(frame, AGN_TIER1_FIT_QUALITY_CUTS)
-    assert choices["reference_floors"]["reference_spectrum_floor"] == 0.05
-    missing = _ref_values_frame(2).drop(columns=["reference_agn_floor"])
-    with pytest.raises(ValueError, match="reference_agn_floor column missing"):
-        resolve_chi2_cut_columns(missing, AGN_TIER1_FIT_QUALITY_CUTS)
-    # Floors are not checked when every cut uses the stored statistic.
-    resolve_chi2_cut_columns(
-        missing.drop(columns=["frac_jitter"]),
-        AGN_TIER1_FIT_QUALITY_CUTS,
-        statistics={c: "stored" for c in STORED},
-    )
-
-
-def _spectra_csv(path, ids, *, reference):
+def _spectra_csv(path, ids, *, certified):
     rows = {
         "object_id": ids,
         "fit_ok": [True] * len(ids),
@@ -395,46 +169,39 @@ def _spectra_csv(path, ids, *, reference):
         "m_2500_attenuated_model_err": [0.1] * len(ids),
         "frac_jitter": [0.004] * len(ids),
     }
-    for stored, ref in REFERENCE_CHI2_CUT_COLUMNS.items():
+    for stored in STORED:
         rows[stored] = [1.0] * len(ids)
-        if reference:
-            rows[ref] = [1.0] * len(ids)
-    if reference:
-        rows.update(
-            reference_spectrum_floor=[0.08] * len(ids),
-            reference_photometry_floor=[0.10] * len(ids),
-            reference_agn_floor=[0.15] * len(ids),
-        )
+    if certified:
+        rows["chi2_definition"] = [CHI2_DEFINITION] * len(ids)
     pd.DataFrame(rows).to_csv(path, index=False)
     return path
 
 
 def test_mixed_spectra_versions_are_not_dropped_silently(tmp_path):
-    new = _spectra_csv(tmp_path / "new.csv", ["a", "b"], reference=True)
-    old = _spectra_csv(tmp_path / "old.csv", ["c"], reference=False)
+    new = _spectra_csv(tmp_path / "new.csv", ["a", "b"], certified=True)
+    old = _spectra_csv(tmp_path / "old.csv", ["c"], certified=False)
     merged = hubble_utils.populate_spectra_fit(pd.DataFrame({"object_id": ["a", "b", "c"]}), [new, old])
-    with pytest.raises(ValueError, match="no reference value"):
+    with pytest.raises(ValueError, match="Re-predict"):
         resolve_chi2_cut_columns(merged, AGN_TIER1_FIT_QUALITY_CUTS)
 
 
 def test_stale_light_curve_copies_do_not_steer_the_choice(tmp_path, capsys):
-    spectra = _spectra_csv(tmp_path / "old_fixed.csv", ["a"], reference=False)
+    spectra = _spectra_csv(tmp_path / "old_fixed.csv", ["a"], certified=False)
     frame = pd.read_csv(spectra).drop(columns=["frac_jitter"])
     frame.to_csv(spectra, index=False)
     light_curve = pd.DataFrame(
         {
             "object_id": ["a"],
-            "spectroscopy_reduced_chi2_ref": [0.5],
+            "chi2_definition": [CHI2_DEFINITION],
             "frac_jitter": [0.01],
-            "reference_spectrum_floor": [0.08],
         }
     )
     merged = hubble_utils.populate_spectra_fit(light_curve, [spectra])
-    assert "spectroscopy_reduced_chi2_ref" not in merged.columns
+    assert "chi2_definition" not in merged.columns
     assert "frac_jitter" not in merged.columns
     assert "Dropping spectral fit-quality columns" in capsys.readouterr().out
-    _cuts, choices = resolve_chi2_cut_columns(merged, AGN_TIER1_FIT_QUALITY_CUTS)
-    assert _used(choices) == {c: c for c in STORED}
+    with pytest.raises(ValueError, match="Re-predict"):
+        resolve_chi2_cut_columns(merged, AGN_TIER1_FIT_QUALITY_CUTS)
 
 
 def test_joint_definitions_compare_stored_reference_and_mixed():

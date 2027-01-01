@@ -14,12 +14,9 @@ import pandas as pd
 
 
 LIGHT_CURVE_FORMAT = "qvc_hubble_paper_light_curve_v1"
-# v2: carries the reference chi-square columns and the explicit per-row
-# ``spectral_noise_model`` marker. v1 files are rejected: written before the
-# marker existed, they cannot tell a fitted-noise catalogue from a fixed-floor
-# one, so the Tier-1 chi-square cuts could silently use the wrong statistic.
-SPECTRA_FORMAT = "qvc_hubble_paper_spectra_v2"
-PREVIOUS_SPECTRA_FORMATS = ("qvc_hubble_paper_spectra_v1",)
+# v3 distinguishes fitted-scale diagnostics from historical namesakes.
+SPECTRA_FORMAT = "qvc_hubble_paper_spectra_v3"
+PREVIOUS_SPECTRA_FORMATS = ("qvc_hubble_paper_spectra_v1", "qvc_hubble_paper_spectra_v2")
 NOISE_MODEL_FIELD = "spectral_noise_model"
 FITTED_NOISE_SOURCE_FIELDS = ("frac_jitter", "add_jitter", "frac_fe_jitter")
 FORMAT_ATTR = "qvc_hubble_paper_input_format"
@@ -103,14 +100,7 @@ SPECTRA_FIELDS = (
     "joint_reduced_chi2",
     "m_2500_dereddened_rhat",
     "m_2500_attenuated_model_rhat",
-    # Reference chi-square and the fitted-noise marker used to choose the
-    # Tier-1 chi-square columns (see qvc.hubble.cuts.resolve_chi2_cut_columns).
-    "sed_reduced_chi2_ref",
-    "spectroscopy_reduced_chi2_ref",
-    "joint_reduced_chi2_ref",
-    "reference_spectrum_floor",
-    "reference_photometry_floor",
-    "reference_agn_floor",
+    "chi2_definition",
     "frac_jitter",
     "spectrum_snr_median",
     # Sub-Lyman photometry exclusion the SED chi-square was predicted with
@@ -130,6 +120,7 @@ SPECTRA_FIELDS = (
     "photometry_filters_excluded",
 )
 OPTIONAL_SPECTRA_FIELDS = (
+    "chi2_definition",
     "photometry_exclusion_rest_wavelength",
     "photometry_exclusion_max_fraction",
     "fit_method",
@@ -137,12 +128,6 @@ OPTIONAL_SPECTRA_FIELDS = (
     "photometry_filters_excluded",
     "pl_slope",
     "pl_slope_err",
-    "sed_reduced_chi2_ref",
-    "spectroscopy_reduced_chi2_ref",
-    "joint_reduced_chi2_ref",
-    "reference_spectrum_floor",
-    "reference_photometry_floor",
-    "reference_agn_floor",
     "frac_jitter",
     "spectrum_snr_median",
 )
@@ -359,14 +344,23 @@ def read_minimal_spectra_hdf5(path):
 
     with h5py.File(path, "r") as handle:
         actual_format = str(handle.attrs.get(FORMAT_ATTR, ""))
-        if actual_format in PREVIOUS_SPECTRA_FORMATS:
-            raise ValueError(
-                f"Minimal spectra file {path} uses {actual_format!r}, written before "
-                "the spectral noise-model marker; it cannot tell whether its "
-                "chi-square uses a fitted spectral jitter. Re-export it from the "
-                f"spectra catalogue ({SPECTRA_FORMAT!r})."
+        # Archived v2 data remain useful without a chi-square selection. Keep
+        # their original manifest check but never infer fitted-scale provenance.
+        schema = SPECTRA_FIELDS
+        if actual_format == "qvc_hubble_paper_spectra_v2":
+            position = SPECTRA_FIELDS.index("chi2_definition")
+            schema = (
+                *SPECTRA_FIELDS[:position],
+                "sed_reduced_chi2_ref", "spectroscopy_reduced_chi2_ref", "joint_reduced_chi2_ref",
+                "reference_spectrum_floor", "reference_photometry_floor", "reference_agn_floor",
+                *SPECTRA_FIELDS[position + 1:],
             )
-        if actual_format != SPECTRA_FORMAT:
+        elif actual_format in PREVIOUS_SPECTRA_FORMATS:
+            raise ValueError(
+                f"Minimal spectra file {path} uses {actual_format!r} without fitted-scale provenance. "
+                "Re-export from a catalog re-predicted with fitted likelihood scales."
+            )
+        elif actual_format != SPECTRA_FORMAT:
             raise ValueError(
                 f"Unsupported minimal spectra format {actual_format!r}; "
                 f"expected {SPECTRA_FORMAT!r}."
@@ -376,7 +370,7 @@ def read_minimal_spectra_hdf5(path):
         catalog = handle["catalog"]
         actual_fields = tuple(catalog.keys())
         required = (*REQUIRED_SPECTRA_FIELDS, NOISE_MODEL_FIELD)
-        allowed = (*SPECTRA_FIELDS, NOISE_MODEL_FIELD)
+        allowed = (*schema, NOISE_MODEL_FIELD)
         if not set(required).issubset(actual_fields) or not set(actual_fields).issubset(allowed):
             missing = sorted(set(required) - set(actual_fields))
             extra = sorted(set(actual_fields) - set(allowed))
@@ -384,7 +378,7 @@ def read_minimal_spectra_hdf5(path):
                 f"Minimal spectra field manifest mismatch; missing={missing}, extra={extra}."
             )
         encoded_manifest = json.loads(str(handle.attrs.get(MANIFEST_ATTR, "[]")))
-        expected_manifest = [field for field in SPECTRA_FIELDS if field in catalog] + [
+        expected_manifest = [field for field in schema if field in catalog] + [
             NOISE_MODEL_FIELD
         ]
         if encoded_manifest != expected_manifest:

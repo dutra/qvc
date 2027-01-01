@@ -26,19 +26,11 @@ from scipy import stats
 from tqdm import tqdm
 from scipy.stats import gaussian_kde
 
-from qvc.hubble.chi2_statistic_comparison import (
-    compare_cut_statistics,
-    compare_joint_definitions,
-    compare_selection,
-    render_comparison,
-)
+from qvc.spectra.chi2 import CHI2_COLUMNS
 from qvc.hubble.cuts import (
     FITTED_SPECTRAL_NOISE_COLUMNS,
-    REFERENCE_CHI2_CUT_COLUMNS,
-    REFERENCE_FLOOR_ENV,
     SPECTRAL_NOISE_MODEL_COLUMN,
     resolve_chi2_cut_columns,
-    summarize_chi2_cut_choices,
     ALLOW_MISSING_SCALAR_CUT_COLUMNS,
     FIT_METHOD_COLUMN,
     NO_CHAIN_EXEMPT_RHAT_COLUMNS,
@@ -126,10 +118,9 @@ STRICT_UPPER_BOUND_SCALAR_CUT_COLUMNS = frozenset({EBV_GAL_PLUS_EBV_AGN_COLUMN})
 # may provide them.
 SPECTRAL_DIAGNOSTIC_COLUMNS = frozenset(
     {
-        *REFERENCE_CHI2_CUT_COLUMNS,
-        *REFERENCE_CHI2_CUT_COLUMNS.values(),
+        *CHI2_COLUMNS,
+        "chi2_definition",
         *FITTED_SPECTRAL_NOISE_COLUMNS,
-        *REFERENCE_FLOOR_ENV,
         SPECTRAL_NOISE_MODEL_COLUMN,
     }
 )
@@ -986,10 +977,7 @@ def populate_spectra_fit(
     conflicting_columns = sorted(
         (set(spectra.columns) & set(df.columns)) - {"object_id"}
     )
-    # Spectral fit-quality and noise-model columns must come from the spectra
-    # file only: a stale copy in the light-curve file (for example reference
-    # chi-square or jitter columns from an earlier fit) would otherwise steer
-    # the Tier-1 chi-square column choice.
+    # A light-curve copy cannot certify the spectrum's chi-square definition.
     stale_spectral_columns = sorted(
         column
         for column in df.columns
@@ -1547,7 +1535,6 @@ def load_agn_data(file_path, populate_sdss=False, cut_tier="2",
     if exclude_object_ids_csv is None:
         exclude_object_ids_csv = []
     cut_rows = []
-    chi2_comparison_tables = []
 
     def _record_cut(
         step,
@@ -1587,7 +1574,7 @@ def load_agn_data(file_path, populate_sdss=False, cut_tier="2",
         report_path = Path(cut_report_path)
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(
-            "\n\n".join([table_text, *chi2_comparison_tables]) + "\n",
+            table_text + "\n",
             encoding="utf-8",
         )
         diagnostics_path = report_path.parent / "diagnostics" / "cut_diagnostics_by_z.csv"
@@ -2723,35 +2710,6 @@ def load_agn_data(file_path, populate_sdss=False, cut_tier="2",
         tier1_cuts, tier1_chi2_choices = resolve_chi2_cut_columns(
             df, build_tier1_cuts()
         )
-        print(f"Tier-1 chi-square columns: {summarize_chi2_cut_choices(tier1_chi2_choices)}.")
-        # Always compare with the other statistic when both are present, at
-        # the same thresholds, before the cuts remove anything.
-        chi2_cut_comparison = compare_cut_statistics(df)
-        if chi2_cut_comparison:
-            chi2_selection_comparison = compare_selection(
-                df, build_tier1_cuts(), tier1_cuts
-            )
-            chi2_joint_definitions = compare_joint_definitions(df)
-            comparison_text = render_comparison(
-                chi2_cut_comparison,
-                chi2_selection_comparison,
-                chi2_joint_definitions,
-            )
-            print(comparison_text)
-            chi2_comparison_tables.append(comparison_text)
-            os.makedirs(cuts_plot_dir, exist_ok=True)
-            pd.DataFrame(chi2_cut_comparison).to_csv(
-                os.path.join(cuts_plot_dir, "tier1_chi2_statistic_comparison.csv"),
-                index=False,
-            )
-            pd.DataFrame(chi2_joint_definitions).to_csv(
-                os.path.join(cuts_plot_dir, "tier1_joint_chi2_definitions.csv"),
-                index=False,
-            )
-            pd.DataFrame(chi2_selection_comparison).to_csv(
-                os.path.join(cuts_plot_dir, "tier1_chi2_selection_comparison.csv"),
-                index=False,
-            )
         df = _apply_scalar_cut_group(df, tier1_cuts, tier="1")
         if coverage_requested:
             # The class is defined from the filters each fit actually used, so

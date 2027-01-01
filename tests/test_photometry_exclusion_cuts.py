@@ -7,18 +7,13 @@ import pytest
 
 from qvc.hubble.cuts import (
     AGN_TIER1_FIT_QUALITY_CUTS,
-    ALLOW_FITTED_NOISE_CHI2_ENV,
-    ALLOW_MISSING_REFERENCE_CHI2_ENV,
     ALLOW_MIXED_PHOTOMETRY_EXCLUSION_ENV,
-    CHI2_CUT_STATISTIC_ENV,
-    REFERENCE_CHI2_CUT_COLUMNS,
-    REFERENCE_FLOOR_ENV,
     check_photometry_exclusion_settings,
-    expected_reference_floors,
     photometry_exclusion_settings,
     resolve_chi2_cut_columns,
 )
 from qvc.hubble.minimal_inputs import export_minimal_hubble_inputs, read_minimal_spectra_hdf5
+from qvc.spectra.chi2 import CHI2_COLUMNS, CHI2_DEFINITION
 from qvc.spectra.merge_results import load_and_merge_h5
 
 from test_hubble_minimal_inputs import _write_sources
@@ -30,20 +25,13 @@ FRAC = "photometry_exclusion_max_fraction"
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for name in (
-        *CHI2_CUT_STATISTIC_ENV.values(),
-        ALLOW_FITTED_NOISE_CHI2_ENV,
-        ALLOW_MISSING_REFERENCE_CHI2_ENV,
-        ALLOW_MIXED_PHOTOMETRY_EXCLUSION_ENV,
-        *(env for env, _default in REFERENCE_FLOOR_ENV.values()),
-    ):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv(ALLOW_MIXED_PHOTOMETRY_EXCLUSION_ENV, raising=False)
 
 
 def _catalog(wavelengths, fractions=None, n_old=2):
     n = n_old if wavelengths is None else len(wavelengths)
-    frame = {column: np.ones(n) for column in (*REFERENCE_CHI2_CUT_COLUMNS, *REFERENCE_CHI2_CUT_COLUMNS.values())}
-    frame.update({field: np.full(n, value) for field, value in expected_reference_floors().items()})
+    frame = {column: np.ones(n) for column in CHI2_COLUMNS}
+    frame["chi2_definition"] = CHI2_DEFINITION
     frame["frac_jitter"] = np.full(n, 0.02)
     if wavelengths is not None:
         frame[WAVE] = np.asarray(wavelengths, dtype=float)
@@ -97,7 +85,7 @@ def _shard_frame(object_id, **extra):
             "fit_backend": ["jaxsedfit_joint"],
             "z": [2.5],
             "n_photometry": [16],
-            "sed_reduced_chi2_ref": [1.5],
+            "sed_reduced_chi2": [1.5],
             **{key: [value] for key, value in extra.items()},
         }
     )

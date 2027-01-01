@@ -60,11 +60,20 @@ First, create and activate a Python environment. We recommend Conda (https://www
 conda create -n jaxcpu -c conda-forge python=3.12.11 pip
 conda activate jaxcpu
 pip install -e .
-pip install --force-reinstall --no-deps "jaxsedfit @ git+https://github.com/dutra/jaxsedfit.git@30c06c32dd108d6f70c5d2a09d38087c33fb1c74"
 ```
 
-The HMsoft branch pins JAXSEDFit to the verified native HMsoft implementation. The
-final command reinstalls that exact revision when updating an existing environment.
+QVC pins the JAXSEDFit revision in [pyproject.toml](pyproject.toml).
+When updating an existing environment, reinstall that exact revision with
+
+```bash
+pip install --force-reinstall --no-deps "$(python -c '
+import tomllib
+with open("pyproject.toml", "rb") as f:
+    deps = tomllib.load(f)["project"]["dependencies"]
+print(next(dep for dep in deps if dep.startswith("jaxsedfit @ ")))
+')"
+```
+
 Catalog manifests record the installed revision for provenance.
 
 Run the published Hubble replication workflow:
@@ -247,6 +256,28 @@ and prepares the stellar templates and dust maps. SDSS ugriz photometry comes
 from the object's light-curve means. No additional SED download is needed.
 To install just these inputs, run `python -m qvc.setup_data --spectra`.
 
+Means over multiple epochs across all surveys share one fitted positive
+fractional width `s_mean` per object (Normal prior centred on 5% with a
+2% standard deviation, truncated at zero). Its contribution in quadrature
+with the measurement error replaces the usual total systematic, AGN template
+and epoch variability terms. The likelihood, residuals and χ² use the
+same errors. Single visits and unmarked catalog measurements keep the
+ordinary error model.
+
+For any survey, set the boolean `time_averaged` per measurement in the
+SED table. If the flag is missing, QVC treats a measurement as a mean
+when `n_epochs` exceeds one. This field counts distinct observing epochs
+retained in that measurement. Several exposures may form one visit, so
+exposure counts do not qualify. An explicit flag takes precedence. A
+known count must be a positive integer and a marked mean requires at
+least two epochs if the count is supplied. With neither field, the
+measurement keeps ordinary errors.
+
+The default SDSS light curves provide the number of retained epochs per band.
+Rows supplied through `--sdss-psf-photometry-path` replace these measurements
+and their epoch counts. The same rules apply to these rows.
+When a visit is removed from a mean, update its flux, error and count together.
+
 Default outputs:
 
 - `results/data/spectra/demo.h5`: fit catalog.
@@ -266,6 +297,23 @@ container. Their defaults are 100 optimization steps, 100 warmup steps, and
 100 posterior draws in one chain. Set `DEMO_PREFIX` to keep separate runs.
 For another object, supply its input data and set `DEMO_OBJECT_ID` and
 `QVC_SED_PHOTOMETRY_PATH` to that object's saved broadband table.
+
+### Spectral and photometric fit quality
+
+For each draw the joint wrapper records the sum of squared residuals divided
+by their fitted variances. The spectrum uses the Student t scale including
+jitter. The SED uses the fitted band errors for detected bands only. Masked
+measurements and upper limits do not contribute. Each `*_reduced_chi2`
+is the sum divided by the valid count, without a parameter-count correction.
+The joint value uses the two sums divided by the two counts added together.
+Catalogs report each statistic's median across draws.
+
+The row marker `chi2_definition=fitted_sigma_v1` identifies these diagnostics.
+Some older catalogs used the same column names for fixed-floor values. They
+remain usable without chi-square cuts. To use those cuts, re-predict the
+original bundles with the updated wrapper and JAXSEDFit, using `--resume`
+and `--resume-only`. Re-export any minimal Hubble inputs. Existing numerical
+thresholds have not been recalibrated for the fitted scales.
 
 ### Hubble Diagram Fitting
 

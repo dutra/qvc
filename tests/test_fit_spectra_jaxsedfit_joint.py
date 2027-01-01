@@ -212,6 +212,51 @@ def test_qvc_psf_photometry_replaces_saved_sdss_and_includes_z():
     assert actual_fwhm == joint.SDSS_STATIC_PSF_FWHM_ARCSEC
 
 
+def test_override_epoch_counts_replace_lc_provenance_per_band(tmp_path):
+    rec = _record_with_ugriz()
+    rec.update({f"psf_n_epochs_{band}": 20 for band in "ugriz"})
+    rows = pd.DataFrame({
+        "object_id": rec["object_id"],
+        "filter_name": [f"{band}_sdss" for band in "zirgu"],
+        "flux_mjy": 1.0, "flux_err_mjy": 0.1,
+        "n_epochs": [5, 1, None, 2, 1],
+    })
+    path = tmp_path / "overrides.csv"
+    rows.to_csv(path, index=False)
+    rec["_joint_sdss_psf_photometry"] = joint.load_sdss_psf_photometry_overrides(path).to_dict("records")
+    other = pd.DataFrame({"filter_name": ["W1", "i_sdss"], "n_epochs": [3, 20]})
+    used = add_qvc_psf_photometry(rec, other)
+    assert used.filter_name.tolist() == ["W1", *rows.filter_name]
+    assert used.time_averaged.tolist() == [True, True, False, False, True, False]
+
+
+def test_repeat_filter_uses_row_metadata_and_ignores_exposure_counts():
+    rows = pd.DataFrame({"filter_name": ["W1"] * 4, "n_exposures": [3] * 4})
+    assert joint._time_averaged_measurements(rows) == [False] * 4
+    rows["n_epochs"] = [3, 3, None, None]
+    rows["time_averaged"] = [None, False, True, None]
+    assert joint._time_averaged_measurements(rows) == [True, False, True, False]
+
+
+@pytest.mark.parametrize("count", [1.5, 0, -1, np.inf, True, "many"])
+def test_invalid_retained_epoch_count(count):
+    with pytest.raises(ValueError, match="n_epochs"):
+        joint._time_averaged_measurements(pd.DataFrame({"filter_name": ["W1"], "n_epochs": [count]}))
+
+
+def test_explicit_temporal_metadata_takes_precedence():
+    phot = pd.DataFrame({
+        "filter_name": ["W1", "u_sdss", "r_sdss", "i_sdss"],
+        "n_epochs": [5, 2, None, 3],
+        "time_averaged": [True, False, True, None],
+    })
+    assert joint._time_averaged_measurements(phot) == [True, False, True, True]
+    with pytest.raises(ValueError, match="multiple epochs"):
+        joint._time_averaged_measurements(phot.assign(n_epochs=1))
+    with pytest.raises(ValueError, match="boolean"):
+        joint._time_averaged_measurements(phot.assign(time_averaged="False"))
+
+
 def test_sdss_override_replaces_qvc_means_without_changing_values():
     override = joint.load_sdss_psf_photometry_overrides(
         REPO_ROOT / "experiments/j013453_sdss_dr16_psf_photometry.ecsv"
@@ -257,6 +302,7 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     pytest.importorskip("jaxsedfit")
     record = {
         **_record_with_ugriz(),
+        **{f"psf_n_epochs_{band}": n for n, band in enumerate("ugriz", 1)},
         "sdss_name": "000000.00+000000.0",
         "z": 2.0,
         "ra": 0.0,
@@ -305,14 +351,10 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     )
 
     assert len(used_phot) == 5
+    assert config.photometry.time_averaged == [False, True, True, True, True]
     assert config.spectroscopy.resolving_power == pytest.approx(2000.0)
     assert config.spectroscopy.aperture_diameter_arcsec == pytest.approx(2.0)
     assert config.spectroscopy.psf_fwhm_arcsec is None
-    if joint.reference_chi2_supported():
-        assert config.likelihood.reference_spectrum_floor == pytest.approx(0.08)
-    else:
-        assert joint._ALLOW_MISSING_REFERENCE_CHI2
-        assert not hasattr(config.likelihood, "reference_spectrum_floor")
     assert config.agn.fit_lines is True
     assert config.agn.tied_lines is True
     assert config.agn.fit_feii is False
@@ -391,7 +433,7 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
     )
     config_with_aperture, _ = joint.build_joint_config(
         record,
-        nir_phot,
+        nir_phot.assign(time_averaged=True, n_epochs=np.nan),
         lam=np.array([3000.0, 4000.0, 5000.0]),
         flux=np.array([1.0, 1.1, 1.2]),
         err=np.array([0.1, 0.1, 0.1]),
@@ -399,6 +441,7 @@ def test_build_joint_config_uses_current_jaxsedfit_spectral_api(tmp_path):
         args=args,
         aperture_diameter_arcsec=2.0,
     )
+    assert config_with_aperture.photometry.time_averaged_mask == (True, False, True, True, True, True)
     aperture_by_filter = dict(
         zip(
             config_with_aperture.photometry.filter_names,
@@ -1232,14 +1275,7 @@ def _component_prediction(filter_names):
         "uv_slope": np.zeros(4),
         "pl_cutoff": np.full(4, 100_000.0),
     }
-    prediction.update(
-        {
-            name: np.array([float(index), float(index + 2)])
-            for index, name in enumerate(
-                joint.JOINT_CHI2_SITES + joint.REFERENCE_CHI2_SITES
-            )
-        }
-    )
+    prediction.update(_chi2_prediction())
     prediction.update(_spectral_fraction_prediction())
     return prediction
 
@@ -1577,7 +1613,7 @@ def test_joint_summaries_have_stable_native_schema():
     for band in "ugriz":
         assert fractions[f"f_AGN_psf_{band}"] == pytest.approx(0.7)
         assert fractions[f"f_AGN_psf_{band}_err"] == pytest.approx(0.0)
-    for name in joint.JOINT_CHI2_SITES + joint.REFERENCE_CHI2_SITES:
+    for name in joint.JOINT_CHI2_SITES:
         assert name in chi2
         assert f"{name}_err" in chi2
     assert host_2500["f_host_2500_psf"] == pytest.approx(0.35)
@@ -1778,7 +1814,7 @@ def test_broad_group_float32_budget_roundoff_and_correlated_draws():
 def test_catalog_summary_combines_latent_and_deterministic_scalar_sites():
     samples = {
         "pl_slope": np.array([-1.9, -1.7]),
-        "s_sdss": np.array([0.04, 0.06]),
+        "s_mean": np.array([0.04, 0.06]),
         "latent_vector": np.ones((2, 3)),
     }
     prediction = {
@@ -1793,8 +1829,8 @@ def test_catalog_summary_combines_latent_and_deterministic_scalar_sites():
     assert result["fracAGN_5100_fit"] == pytest.approx(0.7)
     assert result["formed_stellar_mass"] == pytest.approx(1.1e10)
     assert "pl_slope_err" in result
-    assert result["s_sdss"] == pytest.approx(0.05)
-    assert result["s_sdss_err"] > 0.0
+    assert result["s_mean"] == pytest.approx(0.05)
+    assert result["s_mean_err"] > 0.0
     assert "fracAGN_5100_fit_err" in result
     assert "formed_stellar_mass_err" in result
     assert "latent_vector" not in result
@@ -1995,9 +2031,6 @@ def test_resume_validation_rejects_missing_spatial_scale_capture_fractions(
         config=SimpleNamespace(
             likelihood=SimpleNamespace(
                 use_host_capture_model=True,
-                reference_spectrum_floor=0.08,
-                reference_photometry_floor=0.10,
-                reference_agn_floor=0.15,
             ),
             photometry=SimpleNamespace(
                 filter_names=filter_names,
@@ -2759,9 +2792,6 @@ def _dummy_resume_fitter_cls(rec, prediction, filter_names, agn=None):
             ),
             likelihood=SimpleNamespace(
                 use_host_capture_model=True,
-                reference_spectrum_floor=0.08,
-                reference_photometry_floor=0.10,
-                reference_agn_floor=0.15,
             ),
             agn=SimpleNamespace(**(agn or {})),
             galaxy=SimpleNamespace(cosmology_h0=70.0, cosmology_om0=0.3),
@@ -2966,11 +2996,7 @@ def test_fresh_fit_writes_same_diagnostic_schema_and_v2_bundle(monkeypatch, tmp_
             return prediction
 
     config = SimpleNamespace(
-        likelihood=SimpleNamespace(
-            reference_spectrum_floor=0.08,
-            reference_photometry_floor=0.10,
-            reference_agn_floor=0.15,
-        ),
+        likelihood=SimpleNamespace(),
         galaxy=SimpleNamespace(cosmology_h0=70.0, cosmology_om0=0.3,
                                stellar_escaping_uv_specific_rate_scale_gyr_inv=.30,
                                stellar_to_nuclear_disk_uv_ratio_scale=.25),
@@ -3585,83 +3611,42 @@ def test_unsupported_option_fails_once_at_start_up(monkeypatch, tmp_path):
     # Without options nothing is required.
     joint.require_supported_agn_options(joint.parse_args(_common_fit_argv(tmp_path)))
 
-def test_reference_chi2_schema_and_provenance():
+
+def _chi2_prediction():
+    p = {}
+    for group, n in (("sed", 3), ("spectroscopy", 5), ("joint", 8)):
+        p[group + "_n_eff"] = np.full(4, n)
+        p[group + "_reduced_chi2"] = np.full(4, 9.0)
+        p[group + "_chi2"] = np.full(4, 9.0 * n)
+    p["spectrum_sigma_tot"] = np.ones((4, 5))
+    p["photometry_sigma_total"] = np.ones((4, 3))
+    return p
+
+
+def test_chi2_requires_fitted_prediction():
     empty = joint.empty_joint_chi2_summary()
-    for name in joint.JOINT_CHI2_SITES + joint.REFERENCE_CHI2_SITES:
-        assert np.isnan(empty[name]) and np.isnan(empty[f"{name}_err"])
-    for field in joint.REFERENCE_CHI2_FLOOR_FIELDS:
-        assert np.isnan(empty[field])
-    config = SimpleNamespace(
-        likelihood=SimpleNamespace(
-            reference_spectrum_floor=0.08,
-            reference_photometry_floor=0.1,
-            reference_agn_floor=0.15,
-        )
-    )
-    assert joint.reference_chi2_provenance(config) == {
-        "reference_spectrum_floor": 0.08,
-        "reference_photometry_floor": 0.1,
-        "reference_agn_floor": 0.15,
-    }
+    assert empty["chi2_definition"] == "fitted_sigma_v1"
+    assert not any("_ref" in name for name in empty)
+    p = _chi2_prediction()
+    with pytest.raises(ValueError, match="fixed-floor"):
+        summarize_joint_chi2(dict(p, spectroscopy_chi2_ref=p["spectroscopy_chi2"]))
+    with pytest.raises(ValueError, match="unweighted"):
+        summarize_joint_chi2(dict(p, joint_n_eff=np.full(4, 6)))
+    del p["photometry_sigma_total"]
+    with pytest.raises(ValueError, match="photometry_sigma_total"):
+        summarize_joint_chi2(p)
 
 
-def test_summarize_joint_chi2_requires_reference_sites(monkeypatch):
-    # The guard of --no-allow-missing-reference-chi2.
-    monkeypatch.setattr(joint, "_ALLOW_MISSING_REFERENCE_CHI2", False)
-    prediction = {name: np.ones(3) for name in joint.JOINT_CHI2_SITES}
-    with pytest.raises(ValueError, match="reference"):
-        summarize_joint_chi2(prediction)
-    prediction.update({name: np.array([1.0, 2.0, 3.0]) for name in joint.REFERENCE_CHI2_SITES})
-    summary = summarize_joint_chi2(prediction)
-    # Posterior-predictive median over draws, as for the fitted-noise sites.
-    assert summary["spectroscopy_reduced_chi2_ref"] == pytest.approx(2.0)
-    assert summary["spectroscopy_reduced_chi2"] == pytest.approx(1.0)
-
-
-def test_require_reference_chi2_support_fails_early_on_old_jaxsedfit(monkeypatch):
-    import dataclasses
-
-    # The guard of --no-allow-missing-reference-chi2.
-    monkeypatch.setattr(joint, "_ALLOW_MISSING_REFERENCE_CHI2", False)
-
-    @dataclasses.dataclass
-    class OldLikelihoodConfig:
-        systematics_width: float = 0.1
-
-    monkeypatch.setitem(sys.modules, "jaxsedfit", SimpleNamespace(LikelihoodConfig=OldLikelihoodConfig))
-    with pytest.raises(SystemExit, match="reference chi-square"):
-        joint.require_reference_chi2_support()
-
-    @dataclasses.dataclass
-    class NewLikelihoodConfig:
-        reference_spectrum_floor: float = 0.08
-        reference_photometry_floor: float = 0.1
-        reference_agn_floor: float = 0.15
-
-    monkeypatch.setitem(sys.modules, "jaxsedfit", SimpleNamespace(LikelihoodConfig=NewLikelihoodConfig))
-    joint.require_reference_chi2_support()
-
-
-def test_apply_reference_spectrum_floor_updates_shared_config():
-    config = SimpleNamespace(likelihood=SimpleNamespace(reference_spectrum_floor=0.08))
-    fitter = SimpleNamespace(config=config, context=SimpleNamespace(fit_config=config), predictive="cached")
-    joint.apply_reference_spectrum_floor(fitter, 0.05)
-    assert config.likelihood.reference_spectrum_floor == 0.05
-    assert fitter.predictive is None
-    joint.apply_reference_spectrum_floor(fitter, None)
-    assert config.likelihood.reference_spectrum_floor == 0.05
-    detached = SimpleNamespace(config=config, context=SimpleNamespace(fit_config=SimpleNamespace()), predictive=None)
-    with pytest.raises(RuntimeError, match="does not share"):
-        joint.apply_reference_spectrum_floor(detached, 0.05)
-
-
-def test_reference_spectrum_floor_cli_default(tmp_path):
-    common = ["--mode", "fit", str(tmp_path / "out.h5"),
-              "--sed-photometry-path", str(tmp_path / "phot.csv"), "--filter_object_id", "1"]
-    assert joint.parse_args(common).reference_spectrum_floor == pytest.approx(0.08)
-    assert joint.parse_args(
-        [*common, "--reference-spectrum-floor", "0.05"]
-    ).reference_spectrum_floor == pytest.approx(0.05)
+def test_joint_chi2_without_sed_detections():
+    p = _chi2_prediction()
+    p["sed_n_eff"][:] = 0
+    p["sed_chi2"][:] = p["sed_reduced_chi2"][:] = np.nan
+    p["joint_n_eff"] = p["spectroscopy_n_eff"]
+    p["joint_chi2"] = p["spectroscopy_chi2"]
+    summary = joint.empty_joint_chi2_summary()
+    summary.update(summarize_joint_chi2(p))
+    assert summary["joint_reduced_chi2"] == pytest.approx(9.0)
+    assert np.isnan(summary["sed_reduced_chi2"])
 
 
 def test_spectrum_snr_median_uses_valid_unmasked_pixels():
@@ -3681,6 +3666,7 @@ def test_compare_resumed_prediction_flags_changed_values(tmp_path):
     pd.DataFrame(
         {
             "object_id": [" 7 ", "8"],
+            "chi2_definition": [joint.CHI2_DEFINITION] * 2,
             "spectroscopy_reduced_chi2": [1.05, 2.0],
             "m_2500_dereddened": [20.0, np.nan],
         }
@@ -3710,10 +3696,11 @@ def test_resumed_fit_fails_when_re_prediction_differs(monkeypatch, tmp_path):
     DummyFitter = _dummy_resume_fitter_cls(rec, prediction, filter_names)
 
     baseline = joint._complete_resumed_fit(rec, args, source, DummyFitter())
-    assert baseline["reference_chi2_source"] == "re-prediction"
-    assert baseline["reference_chi2_jaxsedfit_commit"]
+    assert baseline["chi2_source"] == "re-prediction"
+    assert baseline["chi2_jaxsedfit_commit"]
     catalog = tmp_path / "old_catalog.csv"
-    row = {"object_id": rec["object_id"], **{c: baseline[c] for c in joint.RESUME_COMPARE_COLUMNS}}
+    row = {"object_id": rec["object_id"], "chi2_definition": joint.CHI2_DEFINITION,
+           **{c: baseline[c] for c in joint.RESUME_COMPARE_COLUMNS}}
     pd.DataFrame([row]).to_csv(catalog, index=False)
     joint._RESUME_COMPARE_CACHE.clear()
     args.resume_compare_catalog = str(catalog)
@@ -3933,9 +3920,6 @@ def test_base_result_records_the_sub_lyman_setting(tmp_path):
 def _sub_lyman_likelihood(cut=None, fraction=0.5):
     return SimpleNamespace(
         use_host_capture_model=True,
-        reference_spectrum_floor=0.08,
-        reference_photometry_floor=0.10,
-        reference_agn_floor=0.15,
         exclude_photometry_below_rest_wavelength=cut,
         exclude_photometry_max_fraction_below=fraction,
     )

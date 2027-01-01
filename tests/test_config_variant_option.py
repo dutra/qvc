@@ -1,4 +1,4 @@
-"""--config-variant, --allow-missing-reference-chi2 and --xla-memory-saving (wrapper and launcher).
+"""--config-variant, --xla-memory-saving (wrapper and launcher).
 
 Fresh fits use the packaged full response. Explicit variants replace it.
 """
@@ -35,14 +35,8 @@ def _config_args(tmp_path, **extra):
         fit_method="optax", optax_steps=10, optax_lr=5.0e-3, plot_init=False, seed=3, nuts_warmup=10,
         nuts_samples=10, nuts_chains=1, nuts_target_accept=0.9, dense_mass="blocks",
         output_dir=tmp_path / "results", fig_dir=tmp_path / "figures", save_fig=False,
-        save_jaxsedfit_samples=False, reference_spectrum_floor=0.08, **extra,
+        save_jaxsedfit_samples=False, **extra,
     )
-
-
-@pytest.fixture(autouse=True)
-def _allow_missing_reference_chi2(monkeypatch):
-    """The jaxsedfit these options are run with (upstream main line) has no reference chi-square."""
-    monkeypatch.setattr(joint, "_ALLOW_MISSING_REFERENCE_CHI2", True)
 
 
 def _build(tmp_path):
@@ -94,7 +88,6 @@ def test_default_full_response(tmp_path):
     assert cfg.inference.staged_map and not hasattr(cfg.inference, "map_screen_starts")
     assert cfg.likelihood.fit_spectrum_agn_variability
     assert cfg.likelihood.fit_agn_variability_responsivity
-    assert args.allow_missing_reference_chi2 is True  # on by default: the production jaxsedfit lacks it
 
 
 @pytest.mark.parametrize("section, name", [
@@ -402,7 +395,7 @@ def test_launcher_forwards_a_frozen_variant_and_the_flags(tmp_path, monkeypatch)
     variant = tmp_path / "variant.json"
     variant.write_text(json.dumps({"comment": "x", "set": {"likelihood.spectrum_student_t_df": 30.0}}))
     root, script_path, result = _launch(tmp_path, "--config-variant", str(variant),
-                                        "--allow-missing-reference-chi2", "--xla-memory-saving",
+                                        "--xla-memory-saving",
                                         "--fit-method", "optax")
     assert 'export QVC_XLA_MEMORY_SAVING="1"\n' in L._only_sbatch(root).read_text()
     assert result.returncode == 0, result.stderr
@@ -414,7 +407,7 @@ def test_launcher_forwards_a_frozen_variant_and_the_flags(tmp_path, monkeypatch)
     assert not os.access(frozen, os.W_OK)
     command = L._generated_fit_command(root, script_path, generated, monkeypatch)
     assert command[command.index("--config-variant") + 1] == str(frozen)
-    assert "--allow-missing-reference-chi2" in command and "--xla-memory-saving" in command
+    assert "--xla-memory-saving" in command
     assert command[command.index("--fit-method") + 1] == "optax" and command.count("--fit-method") == 1
     inputs = L._submission_inputs(generated)
     import hashlib

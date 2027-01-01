@@ -66,6 +66,7 @@ def _minimal_agn_frame(n=10):
             "m_2500_dereddened_err": np.full(n, 0.01),
             "m_2500_attenuated_model": np.linspace(20.0, 21.0, n),
             "m_2500_attenuated_model_err": np.full(n, 0.01),
+            "chi2_definition": ["fitted_sigma_v1"] * n,
             "sed_reduced_chi2": np.full(n, 1.0),
             "spectroscopy_reduced_chi2": np.full(n, 1.0),
             "joint_reduced_chi2": np.full(n, 1.0),

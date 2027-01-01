@@ -22,14 +22,22 @@ def mag_limits(observed, predictions, ref_mag, *, snr):
     observed = np.asarray(observed)
     strong = np.isfinite(observed) & (np.asarray(snr) >= 3.0)
     display = observed[strong] if strong.sum() >= 10 else observed
-    spans = [_central_span(display)] + [_central_span(p) for p in predictions]
-    low = min([ref_mag - 0.5] + [a for a, _ in spans])
-    high = max([ref_mag + 0.25] + [b for _, b in spans])
-
-    # Near-zero flux can give arbitrarily faint formal magnitudes.
-    low = max(low, ref_mag - 3.6)
-    high = min(high, ref_mag + 2.95)
-    pad = max(0.18, 0.125 * (high - low))
+    # Bound the panel by measured points and fitted centres. A latent reference
+    # level may sit well outside the observed range of a long-timescale fit.
+    low, high = _central_span(display)
+    # Include isolated detections within the usual magnitude window. More
+    # extreme excursions still get the existing edge markers.
+    visible = display[(display >= ref_mag - 3.6) & (display <= ref_mag + 2.95)]
+    if visible.size:
+        low, high = min(low, visible.min()), max(high, visible.max())
+    for prediction in predictions:
+        values = np.asarray(prediction)
+        values = values[np.isfinite(values)]
+        if values.size:
+            low, high = min(low, values.min()), max(high, values.max())
+    if not np.isfinite([low, high]).all():
+        low, high = ref_mag - 0.5, ref_mag + 0.25
+    pad = max(0.10, 0.06 * (high - low))
     return low - pad, high + pad
 
 

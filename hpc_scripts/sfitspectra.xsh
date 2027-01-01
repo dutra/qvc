@@ -576,16 +576,6 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
-    "--allow-missing-reference-chi2",
-    action="store_true",
-    default=argparse.SUPPRESS,
-    help=(
-        "Pass --allow-missing-reference-chi2 to fit_spectra_jaxsedfit_joint.py (fit "
-        "with a jaxsedfit without the reference chi-square; *_chi2_ref columns NaN). "
-        "Absent: not passed."
-    ),
-)
-parser.add_argument(
     "--fit-method",
     choices=("optax", "nuts", "optax+nuts", "laplace"),
     default=argparse.SUPPRESS,
@@ -763,7 +753,6 @@ fresh_run_options = (
     "--resume-compare-catalog",
     "--allow-resume-without-submission-record",
     "--config-variant",
-    "--allow-missing-reference-chi2",
     "--xla-memory-saving",
     "--fit-method",
     "--pjrt-nproc",
@@ -930,7 +919,6 @@ if getattr(cli_args, "config_variant", None) is not None:
     config_variant_path = str(variant_file)
     config_variant_sha256 = hashlib.sha256(config_variant_bytes).hexdigest()
 for flag, attr in (
-    ("--allow-missing-reference-chi2", "allow_missing_reference_chi2"),
     ("--xla-memory-saving", "xla_memory_saving"),
 ):
     if getattr(cli_args, attr, False):

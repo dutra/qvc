@@ -47,6 +47,7 @@ from qvc.provenance import (
 from tqdm import tqdm
 
 from qvc.spectra import selection_draws
+from qvc.spectra.chi2 import CHI2_DEFINITION, CHI2_COLUMNS, require_fitted_chi2
 from qvc.spectra import fit_spectra as legacy
 from qvc.spectra.catalog_hdf5 import (
     ALPHA_NU_BLUE_WAVELENGTH_ANGSTROM,
@@ -528,33 +529,6 @@ JOINT_CHI2_SITES = (
     "joint_n_eff",
     "joint_reduced_chi2",
 )
-# Fixed-definition chi-square sites (jaxsedfit ``*_chi2_ref``). Their variance
-# does not depend on any fitted noise parameter, so a threshold on them keeps
-# one meaning across noise models and signal-to-noise; the Hubble Tier-1 cuts
-# use them when present.
-REFERENCE_CHI2_SITES = (
-    "sed_chi2_ref",
-    "sed_reduced_chi2_ref",
-    "spectroscopy_chi2_ref",
-    "spectroscopy_n_ref",
-    "spectroscopy_reduced_chi2_ref",
-    "joint_chi2_ref",
-    "joint_n_ref",
-    "joint_reduced_chi2_ref",
-)
-# LikelihoodConfig fields holding the reference variance floors, recorded on
-# every row as provenance.
-REFERENCE_CHI2_FLOOR_FIELDS = (
-    "reference_spectrum_floor",
-    "reference_photometry_floor",
-    "reference_agn_floor",
-)
-DEFAULT_REFERENCE_SPECTRUM_FLOOR = 0.08
-# Set by run_fit from --allow-missing-reference-chi2: with a jaxsedfit that lacks
-# the reference chi-square (for example upstream main), fit without it and leave
-# the *_chi2_ref columns and floors NaN. On by default (the production jaxsedfit
-# lacks it); --no-allow-missing-reference-chi2 makes the guard refuse.
-_ALLOW_MISSING_REFERENCE_CHI2 = True
 # Scalar deterministic sites that the legacy CSV writer received in-memory
 # from JAXSEDFit, but compact v2 posterior bundles intentionally do not retain.
 # Requesting them during prediction lets resume jobs reproduce the same flat
@@ -1519,6 +1493,30 @@ def add_spectrum_seeing(records, path):
         rec["_joint_spectrum_seeing_arcsec"] = float(value)
 
 
+def _time_averaged_measurements(phot):
+    """Use explicit flags or the number of distinct retained epochs per measurement."""
+    flags = []
+    for row in phot.itertuples(index=False):
+        epochs = getattr(row, "n_epochs", None)
+        count = legacy.safe_float(epochs)
+        if not pd.isna(epochs) and (
+            isinstance(epochs, (bool, np.bool_))
+            or not np.isfinite(count)
+            or count < 1
+            or not count.is_integer()
+        ):
+            raise ValueError("n_epochs must be a positive integer or missing.")
+        flag = getattr(row, "time_averaged", None)
+        if pd.isna(flag):
+            flag = count > 1
+        elif not isinstance(flag, (bool, np.bool_)):
+            raise ValueError("time_averaged must be a boolean or missing.")
+        elif flag and count == 1:
+            raise ValueError("time_averaged=True requires multiple epochs.")
+        flags.append(bool(flag))
+    return flags
+
+
 def add_qvc_psf_photometry(rec, phot):
     """Add selected ugriz fluxes with static, typical SDSS PSF FWHMs."""
     phot = phot.copy()
@@ -1542,6 +1540,7 @@ def add_qvc_psf_photometry(rec, phot):
                 {
                     "source_id": str(rec["object_id"]),
                     "catalog": "qvc_light_curve",
+                    "n_epochs": rec.get(f"psf_n_epochs_{band}"),
                     "band": band,
                     "filter_name": f"{band}_sdss",
                     "flux_mjy": float(ab_mag_to_mjy(mag)),
@@ -1560,6 +1559,8 @@ def add_qvc_psf_photometry(rec, phot):
             )
     if rows:
         phot = pd.concat([phot, pd.DataFrame(rows)], ignore_index=True, sort=False)
+    # A catalog override cannot inherit the light curve's epoch count.
+    phot["time_averaged"] = _time_averaged_measurements(phot)
     limit_values = phot.get(
         "is_upper_limit", pd.Series(False, index=phot.index)
     ).to_numpy()
@@ -1672,6 +1673,7 @@ def build_joint_config(
             fluxes=phot["flux_mjy"].astype(float).tolist(),
             errors=phot["flux_err_mjy"].astype(float).tolist(),
             is_upper_limit=phot["is_upper_limit"].astype(bool).tolist(),
+            time_averaged=phot["time_averaged"].tolist(),
             psf_fwhm_arcsec=psf_fwhm,
             aperture_diameter_arcsec=aperture_diameter,
             photometry_method=methods,
@@ -1720,15 +1722,6 @@ def build_joint_config(
             use_host_capture_model=True,
             systematics_width=args.photometry_systematics,
             spectrum_student_t_df=args.spectrum_student_t_df,
-            **(
-                {}
-                if _ALLOW_MISSING_REFERENCE_CHI2 and not reference_chi2_supported()
-                else {
-                    "reference_spectrum_floor": float(
-                        getattr(args, "reference_spectrum_floor", DEFAULT_REFERENCE_SPECTRUM_FLOOR)
-                    )
-                }
-            ),
             fit_spectrum_scale=True,
             spectrum_scale_prior_sigma_dex=args.spectrum_scale_prior_sigma_dex,
             # Passed only when requested, so default fits keep working with
@@ -2102,35 +2095,39 @@ def summarize_spectral_component_fractions(prediction, redshift):
 
 
 def summarize_joint_chi2(prediction):
-    """Summarize the required chi-square sites, fixed-noise and their reference aliases.
-
-    Each column is the posterior-predictive median over draws (``_err`` its
-    symmetric percentile half-width), the same convention for both families.
-    """
-    sites = JOINT_CHI2_SITES + REFERENCE_CHI2_SITES
-    if _ALLOW_MISSING_REFERENCE_CHI2 and not any(name in prediction for name in REFERENCE_CHI2_SITES):
-        sites = JOINT_CHI2_SITES
-    missing = [name for name in sites if name not in prediction]
+    """Summarize each fitted-scale statistic over the predictive draws."""
+    if any(key.endswith("_chi2_ref") for key in prediction):
+        raise ValueError("Retired fixed-floor chi-square prediction. Re-predict with updated JAXSEDFit.")
+    required = JOINT_CHI2_SITES + ("spectrum_sigma_tot", "photometry_sigma_total")
+    missing = [name for name in required if name not in prediction]
     if missing:
-        raise ValueError(
-            "JAXSEDFit prediction lacks required chi-square sites: "
-            f"{missing}. The reference (*_ref) sites need a jaxsedfit with "
-            "LikelihoodConfig.reference_spectrum_floor."
-        )
-    return summarize_samples({name: prediction[name] for name in sites})
+        raise ValueError(f"JAXSEDFit prediction lacks required chi-square sites: {missing}")
+    # Check the joint definition before taking medians. In general a sum of
+    # marginal medians is different from the median of the per-draw sums.
+    groups = ("sed", "spectroscopy")
+    counts = {group: np.asarray(prediction[f"{group}_n_eff"]) for group in groups}
+    n = sum(counts.values())
+    total = sum(
+        np.where(counts[group] > 0, prediction[f"{group}_chi2"], 0.0)
+        for group in groups
+    )
+    for suffix, expected in (("n_eff", n), ("chi2", np.where(n > 0, total, np.nan))):
+        if not np.allclose(expected, prediction[f"joint_{suffix}"], rtol=1e-6, atol=1e-8, equal_nan=True):
+            raise ValueError(f"Expected unweighted joint_{suffix} from JAXSEDFit.")
+    return summarize_samples({name: prediction[name] for name in JOINT_CHI2_SITES})
 
 
 def empty_joint_chi2_summary():
     """Return a stable value/error schema for joint-fit chi-square fields."""
     out = {
         key: np.nan
-        for name in JOINT_CHI2_SITES + REFERENCE_CHI2_SITES
+        for name in JOINT_CHI2_SITES
         for key in (name, f"{name}_err")
     }
-    out.update({field: np.nan for field in REFERENCE_CHI2_FLOOR_FIELDS})
+    out["chi2_definition"] = CHI2_DEFINITION
     out["spectrum_snr_median"] = np.nan
-    out["reference_chi2_source"] = ""
-    out["reference_chi2_jaxsedfit_commit"] = ""
+    out["chi2_source"] = ""
+    out["chi2_jaxsedfit_commit"] = ""
     out["resume_compare_catalog"] = ""
     out["resume_prediction_mismatch"] = ""
     return out
@@ -2447,15 +2444,6 @@ def saved_laplace_min_eigenvalue(source_path):
         return np.nan
 
 
-def reference_chi2_provenance(config):
-    """Return the reference-chi-square variance floors a prediction used."""
-    likelihood = config.likelihood
-    return {
-        field: float(getattr(likelihood, field, np.nan) if _ALLOW_MISSING_REFERENCE_CHI2 else getattr(likelihood, field))
-        for field in REFERENCE_CHI2_FLOOR_FIELDS
-    }
-
-
 def spectrum_snr_median(config):
     """Median per-pixel flux/error of the fitted spectrum (NaN if unavailable).
 
@@ -2478,24 +2466,6 @@ def spectrum_snr_median(config):
     if not np.any(valid):
         return np.nan
     return float(np.median(flux[valid] / err[valid]))
-
-
-def apply_reference_spectrum_floor(fitter, floor):
-    """Set the spectral reference floor of a loaded posterior before prediction.
-
-    The floor enters only the ``*_chi2_ref`` deterministic sites, never the
-    likelihood, so saved draws can be re-predicted with any value.
-    """
-    if floor is None:
-        return fitter
-    if fitter.context.fit_config is not fitter.config:
-        raise RuntimeError(
-            "Cannot change reference_spectrum_floor of a loaded posterior: the "
-            "model context does not share the fitter config."
-        )
-    fitter.config.likelihood.reference_spectrum_floor = float(floor)
-    fitter.predictive = None
-    return fitter
 
 
 # Re-predicted values compared with the resumed run's catalogue; equal draws
@@ -2522,6 +2492,8 @@ def _resume_compare_rows(path):
         from qvc.hubble.chi2_statistic_comparison import read_catalog
 
         frame = read_catalog(path)
+        if set(CHI2_COLUMNS).intersection(frame.columns):
+            require_fitted_chi2(frame)
         if "object_id" not in frame.columns:
             raise ValueError(f"Resume comparison catalogue {path} has no object_id column.")
         frame["object_id"] = frame["object_id"].astype(str).str.strip()
@@ -2551,48 +2523,14 @@ def compare_resumed_prediction(result, rows, *, object_id, columns=RESUME_COMPAR
     return problems
 
 
-def reference_chi2_origin(execution_mode):
-    """Provenance of the reference chi-square columns of one row."""
+def chi2_origin(execution_mode):
+    """Provenance of the fitted chi-square columns of one row."""
     dependency = runtime_state().get("dependencies", {}).get("JAXSEDFit", {})
     git = dependency.get("git", {}) if isinstance(dependency, dict) else {}
     return {
-        "reference_chi2_source": "re-prediction" if execution_mode == "resumed" else "fit",
-        "reference_chi2_jaxsedfit_commit": str(git.get("commit", "")).strip() or "unavailable",
+        "chi2_source": "re-prediction" if execution_mode == "resumed" else "fit",
+        "chi2_jaxsedfit_commit": str(git.get("commit", "")).strip() or "unavailable",
     }
-
-
-def reference_chi2_supported():
-    """True when the installed jaxsedfit has every reference chi-square floor field."""
-    import dataclasses
-
-    from jaxsedfit import LikelihoodConfig
-
-    fields = {field.name for field in dataclasses.fields(LikelihoodConfig)}
-    return all(name in fields for name in REFERENCE_CHI2_FLOOR_FIELDS)
-
-
-def require_reference_chi2_support():
-    """Fail once, before any object, if jaxsedfit cannot report reference chi2."""
-    import dataclasses
-
-    from jaxsedfit import LikelihoodConfig
-
-    fields = {field.name for field in dataclasses.fields(LikelihoodConfig)}
-    missing = [name for name in REFERENCE_CHI2_FLOOR_FIELDS if name not in fields]
-    if missing and _ALLOW_MISSING_REFERENCE_CHI2:
-        print(
-            "WARNING: the installed jaxsedfit lacks the reference chi-square "
-            f"({missing}); --allow-missing-reference-chi2 leaves the *_chi2_ref columns NaN.",
-            flush=True,
-        )
-        return
-    if missing:
-        raise SystemExit(
-            "The installed jaxsedfit does not report the fixed-definition "
-            "reference chi-square (*_chi2_ref) used by the Hubble quality cuts "
-            f"(LikelihoodConfig lacks {missing}). Install a jaxsedfit with the "
-            "reference chi-square diagnostics."
-        )
 
 
 def empty_psf_agn_fraction_summary(bands=PSF_AGN_FRACTION_BANDS):
@@ -4176,8 +4114,7 @@ def run_one_fit(
         result.update(summarize_catalog_posterior(fit_result.samples, prediction))
         result.update(summarize_spectral_component_fractions(prediction, rec["z"]))
         result.update(summarize_joint_chi2(prediction))
-        result.update(reference_chi2_provenance(config))
-        result.update(reference_chi2_origin("fresh"))
+        result.update(chi2_origin("fresh"))
         result["spectrum_snr_median"] = spectrum_snr_median(config)
         result.update(summarize_host_2500_psf(prediction))
         (
@@ -4357,7 +4294,6 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
             result[field] = current_options[field]
             result[f"{field}_sampled"] = sampled_options[field]
     fitter.predictive = None
-    apply_reference_spectrum_floor(fitter, getattr(args, "reference_spectrum_floor", None))
     validate_resume_host_capture_fitter(fitter, source_path)
     validate_resume_bal_fitter(
         fitter,
@@ -4408,8 +4344,7 @@ def _complete_resumed_fit(rec, args, source_path, fitter, *, sampled_options=Non
         summarize_spectral_component_fractions(prediction, config.observation.redshift)
     )
     result.update(summarize_joint_chi2(prediction))
-    result.update(reference_chi2_provenance(config))
-    result.update(reference_chi2_origin("resumed"))
+    result.update(chi2_origin("resumed"))
     result["spectrum_snr_median"] = spectrum_snr_median(config)
     result.update(summarize_host_2500_psf(prediction))
     (
@@ -4838,10 +4773,7 @@ def require_supported_agn_options(args):
 
 
 def run_fit(args):
-    global _ALLOW_MISSING_REFERENCE_CHI2
-    _ALLOW_MISSING_REFERENCE_CHI2 = bool(getattr(args, "allow_missing_reference_chi2", True))
     require_supported_agn_options(args)
-    require_reference_chi2_support()
     require_photometry_exclusion_support(args)
     records = build_records(args)
     if not records:
@@ -4932,7 +4864,10 @@ def parse_args(argv=None):
         "--sed-photometry-path",
         help=(
             "Saved long-form SED table. Requires source_id/object_id, "
-            "filter_name, flux_mjy, and flux_err_mjy."
+            "filter_name, flux_mjy, and flux_err_mjy. For any survey, provide "
+            "a time_averaged boolean or n_epochs, the number of distinct "
+            "retained observing epochs for that measurement (not exposures). "
+            "Without either, ordinary photometric errors apply."
         ),
     )
     parser.add_argument(
@@ -4940,7 +4875,9 @@ def parse_args(argv=None):
         help=(
             "Optional experiment-only long-form table containing exactly one "
             "finite, positive ugriz SDSS PSF flux and error per selected object. "
-            "When supplied, these rows replace the default QVC light-curve means."
+            "These rows replace the default QVC light-curve means. Supply "
+            "time_averaged booleans or n_epochs (distinct retained visits). Without "
+            "either, rows use ordinary photometric errors."
         ),
     )
     parser.add_argument(
@@ -5045,29 +4982,6 @@ def parse_args(argv=None):
     parser.add_argument("--sed-n-wave", type=int, default=512)
     parser.add_argument("--photometry-systematics", type=float, default=0.08)
     parser.add_argument("--spectrum-student-t-df", type=float, default=5.0)
-    parser.add_argument(
-        "--reference-spectrum-floor",
-        type=float,
-        default=DEFAULT_REFERENCE_SPECTRUM_FLOOR,
-        help=(
-            "Fractional model floor w of the fixed-definition spectral chi-square "
-            "(spectroscopy_reduced_chi2_ref, variance err**2 + (w*model)**2) "
-            "that the Hubble Tier-1 cuts use. Diagnostic only: it does not enter "
-            "the likelihood. On --resume the saved draws are re-predicted with it "
-            "(default: %(default)s)."
-        ),
-    )
-    parser.add_argument(
-        "--allow-missing-reference-chi2",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "Fit with a jaxsedfit that lacks the fixed-definition reference chi-square "
-            "(the production jaxsedfit lacks it): the *_chi2_ref columns and floors are "
-            "NaN. On by default; --no-allow-missing-reference-chi2 refuses to fit "
-            "without it."
-        ),
-    )
     parser.add_argument(
         "--config-variant",
         metavar="PATH",
